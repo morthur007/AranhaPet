@@ -28,6 +28,11 @@ run_gate runtime cargo run --release --locked -p spider-runtime -- suite scenari
 run_gate golden python3 tools/check_stage31_baseline.py --world "$out/suite/scenario-summary.csv"
 run_gate scale cargo run --release --locked -p spider-bridge --example scale_probe -- "$out/bridge"
 
+cargo run --release --locked -p spider-runtime --example run_probe -- --quality \
+    > "$out/quality.csv" 2> "$out/quality.log" || {
+    echo 'status=QUALITY_PROBE_FAILED' | tee -a "$out/status.txt"
+    exit 1
+}
 probe_status=0
 cargo run --release --locked -p spider-runtime --example run_probe \
     > "$out/run-envelope.csv" 2> "$out/run-envelope.log" || probe_status=$?
