@@ -389,7 +389,7 @@ impl Simulation {
 
     /// Um tick de corpo + marcha + IK + invariantes.
     pub fn step(&mut self, desired_v: f64, desired_omega: f64) -> Result<FrameReport, String> {
-        self.step_internal(desired_v, desired_omega, None)
+        self.step_internal(desired_v, desired_omega, None, false)
     }
 
     /// Experimental: advance one stationary recentering tick with a tighter
@@ -426,7 +426,65 @@ impl Simulation {
         {
             return Err("invalid stationary turn preference".into());
         }
-        self.step_internal(0.0, desired_omega, Some(preferred_group))
+        self.step_internal(0.0, desired_omega, Some(preferred_group), false)
+    }
+
+    /// Inspect the triggers on the next stationary yaw tick without changing
+    /// the simulation. Each tuple is (group, needs_step, can_start, emergency).
+    pub fn turn_group_triggers(
+        &self,
+        desired_omega: f64,
+    ) -> Result<Vec<(String, bool, bool, bool)>, String> {
+        if self.body.vel.abs() > 1e-8 || self.active_group().is_some() {
+            return Err("turn trigger inspection requires stationary stance".into());
+        }
+        let mut candidate = self.clone();
+        candidate
+            .body
+            .update(0.0, desired_omega, self.dt, self.body_limits)
+            .map_err(|e| format!("erro no corpo: {}", body_error_text(e)))?;
+        Ok(candidate
+            .group_order
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    candidate.group_needs_step(name),
+                    candidate.group_can_start(name, self.tick + 1),
+                    candidate.group_reach_emergency(name),
+                )
+            })
+            .collect())
+    }
+
+    /// Experimental first-swing priority. Once any normal trigger fires, the
+    /// requested group takes the step if eligible. No fallback is allowed.
+    /// The caller must return to `step` once the first swing starts.
+    /// An inadmissible tick is rejected atomically; no hidden yaw is applied.
+    pub fn step_with_strict_turn_group(
+        &mut self,
+        desired_omega: f64,
+        preferred_group: &str,
+    ) -> Result<FrameReport, String> {
+        if self.body.vel.abs() > 1e-8
+            || self.active_group().is_some()
+            || !desired_omega.is_finite()
+            || desired_omega.abs() <= 1e-8
+            || desired_omega.abs() > self.body_limits.max_omega
+            || !self.group_order.iter().any(|name| name == preferred_group)
+        {
+            return Err("invalid strict stationary turn entry".into());
+        }
+        let mut candidate = self.clone();
+        let frame = candidate.step_internal(0.0, desired_omega, Some(preferred_group), true)?;
+        if !frame.violations.is_empty() {
+            return Err(format!(
+                "strict turn tick {} rejected: {:?}",
+                frame.tick, frame.violations
+            ));
+        }
+        *self = candidate;
+        Ok(frame)
     }
 
     fn step_internal(
@@ -434,6 +492,7 @@ impl Simulation {
         desired_v: f64,
         desired_omega: f64,
         preferred_group: Option<&str>,
+        strict_first: bool,
     ) -> Result<FrameReport, String> {
         let next_tick = self.tick + 1;
         let previous: Vec<(Vec2, bool)> = self
@@ -483,7 +542,19 @@ impl Simulation {
         }
 
         if self.active_group().is_none() {
-            if let Some(group) = preferred_group.filter(|group| {
+            if let Some(group) = preferred_group.filter(|_| strict_first) {
+                if self.group_order.iter().any(|name| self.group_needs_step(name)) {
+                    if !self.group_can_start(group, next_tick) {
+                        return Err(format!("strict first swing blocked at tick {next_tick}: {group}"));
+                    }
+                    if self.group_order.iter().any(|name| {
+                        name != group && self.group_reach_emergency(name)
+                    }) {
+                        return Err(format!("strict first swing would defer another reach emergency at tick {next_tick}"));
+                    }
+                    self.start_group(group, next_tick)?;
+                }
+            } else if let Some(group) = preferred_group.filter(|group| {
                 self.group_needs_step(group) && self.group_can_start(group, next_tick)
             }) {
                 self.start_group(group, next_tick)?;
@@ -618,6 +689,19 @@ impl Simulation {
         // O grupo oposto inteiro deve estar em stance: nunca há balanço simultâneo.
         self.legs.iter().all(|leg| {
             group.leg_names.iter().any(|name| name == &leg.config.name) || leg.mode.is_stance()
+        })
+    }
+
+    fn group_reach_emergency(&self, group_name: &str) -> bool {
+        self.legs.iter().any(|leg| {
+            if leg.config.group != group_name {
+                return false;
+            }
+            let hip = leg.hip_world(self.body.pos, self.body.heading);
+            let d_hip = leg.foot_world().dist(hip);
+            let min_reach = (leg.config.l1 - leg.config.l2).abs() + 1e-9;
+            d_hip >= leg.max_reach() - self.gait.emergency_margin
+                || d_hip <= min_reach + self.gait.emergency_margin
         })
     }
 
@@ -1096,6 +1180,67 @@ mod tests {
         sim.step(45.0, 0.0).expect("walk");
         let before = sim.clone();
         assert!(sim.step_precise_turn_prepare(1e-9).is_err());
+        assert_eq!(sim, before);
+    }
+
+    #[test]
+    fn strict_turn_never_falls_back_at_the_residual_entries() {
+        for (speed, ticks) in [(35.0, 60), (45.0, 120)] {
+            for omega in [0.01, 0.08, 0.3] {
+                let mut sim = residual_turn_entry(speed, ticks);
+                let mut first = None;
+                for _ in 0..4000 {
+                    let before = sim.clone();
+                    let triggers = sim.turn_group_triggers(omega).expect("triggers");
+                    assert_eq!(sim, before);
+                    let frame = sim.step_with_strict_turn_group(omega, "A").expect("strict entry");
+                    assert!(frame.violations.is_empty());
+                    assert!(frame.body.pos.dist(before.body.pos) < 1e-9);
+                    if frame.active_group.is_some() {
+                        assert!(triggers.iter().any(|(_, needs, _, _)| *needs));
+                        first = frame.active_group;
+                        break;
+                    }
+                }
+                assert_eq!(first.as_deref(), Some("A"), "{speed}/{ticks}/{omega}");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_first_swing_respects_cooldown_atomically() {
+        let mut sim = residual_turn_entry(35.0, 60);
+        for _ in 0..600 {
+            let triggers = sim.turn_group_triggers(0.3).expect("triggers");
+            if triggers.iter().any(|(_, needs, _, _)| *needs) {
+                let tick = sim.tick;
+                for leg in &mut sim.legs {
+                    if leg.config.group == "A" {
+                        leg.last_transition_tick = Some(tick);
+                    }
+                }
+                let before = sim.clone();
+                assert!(sim.step_with_strict_turn_group(0.3, "A").is_err());
+                assert_eq!(sim, before);
+                return;
+            }
+            sim.step_with_strict_turn_group(0.3, "A").expect("approach trigger");
+        }
+        panic!("no first swing trigger");
+    }
+
+    #[test]
+    fn strict_turn_rejects_active_swing_without_mutating_state() {
+        let mut sim = simulation();
+        for _ in 0..600 {
+            let frame = sim.step_with_strict_turn_group(0.3, "A").expect("entry");
+            if frame.active_group.is_some() {
+                break;
+            }
+        }
+        assert!(sim.active_group().is_some());
+        let before = sim.clone();
+        assert!(sim.step_with_strict_turn_group(-0.3, "B").is_err());
         assert_eq!(sim, before);
     }
 
