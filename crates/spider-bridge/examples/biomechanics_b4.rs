@@ -52,7 +52,12 @@ fn pose_line(out: &mut impl Write, frame: &Frame3D) -> std::io::Result<()> {
     write!(
         out,
         ",\"angles\":[{:.9},{:.9},{:.9},{:.9},{:.9}],\"issues\":{},\"legs\":[",
-        b.yaw, b.pitch, b.roll, b.abdomen_pitch, b.abdomen_yaw, frame.issues.len()
+        b.yaw,
+        b.pitch,
+        b.roll,
+        b.abdomen_pitch,
+        b.abdomen_yaw,
+        frame.issues.len()
     )?;
     for (i, leg) in frame.legs.iter().enumerate() {
         if i > 0 {
@@ -151,11 +156,16 @@ impl Trial {
         if let Some(c) = self.candidate {
             let roots = spider_core::biomechanics::compact_generic(c.outer, c.inner);
             for leg in &pose.legs {
-                let root = roots.iter().find(|r| r.name == leg.name).ok_or("missing root")?;
+                let root = roots
+                    .iter()
+                    .find(|r| r.name == leg.name)
+                    .ok_or("missing root")?;
                 if let Ok(g) = leg.geometry {
                     if g.joints[0].dist(pose.body.transform(root.local)) > 1e-7
                         || g.joints[7].dist(leg.target) > 1e-7
-                        || g.joints.windows(2).zip(leg.anatomy.lengths)
+                        || g.joints
+                            .windows(2)
+                            .zip(leg.anatomy.lengths)
                             .any(|(p, l)| (p[0].dist(p[1]) - l).abs() > 1e-7 * l.max(1.0))
                     {
                         self.root_issues += 1;
@@ -176,7 +186,8 @@ impl Trial {
         if let Some(out) = &mut self.poses {
             out.flush().map_err(|e| e.to_string())?;
         }
-        self.audit.write_joints(writer(&self.path.join("joints.csv"))?)
+        self.audit
+            .write_joints(writer(&self.path.join("joints.csv"))?)
     }
 }
 
@@ -205,9 +216,11 @@ impl Ensemble {
             if pose.tick != first.tick
                 || pose.body != first.body
                 || pose.legs.len() != first.legs.len()
-                || pose.legs.iter().zip(&first.legs).any(|(a, b)| {
-                    a.name != b.name || a.target != b.target || a.stance != b.stance
-                })
+                || pose
+                    .legs
+                    .iter()
+                    .zip(&first.legs)
+                    .any(|(a, b)| a.name != b.name || a.target != b.target || a.stance != b.stance)
             {
                 return Err(format!("contact/body mismatch at {}", frame.tick));
             }
@@ -258,7 +271,9 @@ fn case(
         max_speed: 0.0,
     };
     let result = run(&mut e);
-    let hash = result.as_ref().map_or_else(|_| String::new(), |h| format!("{h:016x}"));
+    let hash = result
+        .as_ref()
+        .map_or_else(|_| String::new(), |h| format!("{h:016x}"));
     if let Err(error) = &result {
         fs::write(path.join("runtime-error.txt"), error).map_err(|e| e.to_string())?;
         totals.planar_fail += 1;
@@ -326,7 +341,10 @@ fn curve_replay(
             let frame = motor.step(&mut sim, intent)?;
             observe(&frame)?;
             if !frame.violations.is_empty() {
-                return Err(format!("curve planar violations at {}: {:?}", frame.tick, frame.violations));
+                return Err(format!(
+                    "curve planar violations at {}: {:?}",
+                    frame.tick, frame.violations
+                ));
             }
         }
     }
@@ -344,7 +362,10 @@ fn scenario_cases(ctx: &Context<'_>, csv: &mut Writer, totals: &mut Totals) -> R
         if path.extension().and_then(|s| s.to_str()) != Some("ron") {
             continue;
         }
-        let id = path.file_stem().and_then(|s| s.to_str()).ok_or("invalid scenario name")?;
+        let id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid scenario name")?;
         if id == "z_tie_rejected" {
             continue;
         }
@@ -353,21 +374,47 @@ fn scenario_cases(ctx: &Context<'_>, csv: &mut Writer, totals: &mut Totals) -> R
         if original.run_mirror {
             scenarios.push((
                 format!("{id}_mirror"),
-                mirror_scenario(&original, spider_bridge::canonical_reach().max(ctx.species.envelope().extent()))?,
+                mirror_scenario(
+                    &original,
+                    spider_bridge::canonical_reach().max(ctx.species.envelope().extent()),
+                )?,
             ));
         }
         for (name, s) in scenarios {
             case(ctx, &name, csv, totals, |e| {
                 let extent = ctx.species.envelope().extent();
-                let baseline = run_scenario_observed(&s, ctx.species.loaded().clone(), extent, |_, _, _, _, _| Ok(()));
-                let observed = run_scenario_observed(&s, ctx.species.loaded().clone(), extent, |f, _, _, _, d| e.tick(f, d));
+                let baseline = run_scenario_observed(
+                    &s,
+                    ctx.species.loaded().clone(),
+                    extent,
+                    |_, _, _, _, _| Ok(()),
+                );
+                let observed = run_scenario_observed(
+                    &s,
+                    ctx.species.loaded().clone(),
+                    extent,
+                    |f, _, _, _, d| e.tick(f, d),
+                );
                 let (baseline, observed) = match (baseline, observed) {
                     (Ok(a), Ok(b)) => (a, b),
-                    (a, b) => return Err(format!("scenario baseline: {:?}; observed: {:?}", a.err(), b.err())),
+                    (a, b) => {
+                        return Err(format!(
+                            "scenario baseline: {:?}; observed: {:?}",
+                            a.err(),
+                            b.err()
+                        ))
+                    }
                 };
-                fs::write(ctx.out.join(&name).join("runtime-report.txt"), &observed.report).map_err(|e| e.to_string())?;
-                if baseline.metrics != observed.metrics || !observed.metrics.violations.is_empty()
-                    || e.trials.iter().any(|t| t.audit.frames != observed.metrics.ticks)
+                fs::write(
+                    ctx.out.join(&name).join("runtime-report.txt"),
+                    &observed.report,
+                )
+                .map_err(|e| e.to_string())?;
+                if baseline.metrics != observed.metrics
+                    || !observed.metrics.violations.is_empty()
+                    || e.trials
+                        .iter()
+                        .any(|t| t.audit.frames != observed.metrics.ticks)
                 {
                     return Err("planar metrics, violations or frame count mismatch".into());
                 }
@@ -381,7 +428,10 @@ fn scenario_cases(ctx: &Context<'_>, csv: &mut Writer, totals: &mut Totals) -> R
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let output = args.next().unwrap_or_else(|| "artifacts/stage22-b4".into());
-    let ticks = args.next().map_or(Ok(10000_usize), |v| v.parse()).map_err(|e| e.to_string())?;
+    let ticks = args
+        .next()
+        .map_or(Ok(10000_usize), |v| v.parse())
+        .map_err(|e| e.to_string())?;
     let record = args.next().unwrap_or_else(|| "curve-cw".into());
     if ticks == 0 || args.next().is_some() {
         return Err("usage: biomechanics_b4 [out] [fuzz_ticks] [record_id]".into());
@@ -393,7 +443,12 @@ fn main() -> Result<(), String> {
     }
     let species = CanonicalSpecies::load(Path::new("species/generic.ron"))?;
     let limits = AuditLimits::load(Path::new("species/biomechanics/generic.ron"))?;
-    let ctx = Context { species: &species, limits, out, record: &record };
+    let ctx = Context {
+        species: &species,
+        limits,
+        out,
+        record: &record,
+    };
     let mut csv = writer(&out.join("comparison.csv"))?;
     writeln!(csv, "case,profile,planar_hash,case_pass,different_frames,transport_ticks,max_body_speed,root_issues,{}", Audit::HEADER).map_err(|e| e.to_string())?;
     let mut totals = Totals::default();
@@ -404,7 +459,13 @@ fn main() -> Result<(), String> {
             let observed = curve_replay(&species, sign, |f| e.tick(f, Vec2::ZERO));
             let (baseline, observed) = match (baseline, observed) {
                 (Ok(a), Ok(b)) => (a, b),
-                (a, b) => return Err(format!("curve baseline: {:?}; observed: {:?}", a.err(), b.err())),
+                (a, b) => {
+                    return Err(format!(
+                        "curve baseline: {:?}; observed: {:?}",
+                        a.err(),
+                        b.err()
+                    ))
+                }
             };
             if baseline != observed || e.trials.iter().any(|t| t.audit.frames != 1681) {
                 return Err("curve replay hash/count mismatch".into());
@@ -415,27 +476,63 @@ fn main() -> Result<(), String> {
     scenario_cases(&ctx, &mut csv, &mut totals)?;
     for seed in SEEDS {
         for pace in [Pace::Walk, Pace::Run] {
-            case(&ctx, &format!("fuzz-{pace:?}-{seed}"), &mut csv, &mut totals, |e| {
-                let extent = species.envelope().extent();
-                let baseline = fuzz_with_pace(seed, ticks, species.loaded(), extent, Some(pace), |_, _, _| Ok(()));
-                let observed = fuzz_with_pace(seed, ticks, species.loaded(), extent, Some(pace), |_, f, _| e.tick(f, Vec2::ZERO));
-                let (baseline, observed) = match (baseline, observed) {
-                    (Ok(a), Ok(b)) => (a, b),
-                    (a, b) => return Err(format!("fuzz baseline: {:?}; observed: {:?}", a.err(), b.err())),
-                };
-                if baseline != observed || e.trials.iter().any(|t| t.audit.frames != ticks as u64) {
-                    return Err("fuzz hash/count mismatch".into());
-                }
-                Ok(observed)
-            })?;
+            case(
+                &ctx,
+                &format!("fuzz-{pace:?}-{seed}"),
+                &mut csv,
+                &mut totals,
+                |e| {
+                    let extent = species.envelope().extent();
+                    let baseline = fuzz_with_pace(
+                        seed,
+                        ticks,
+                        species.loaded(),
+                        extent,
+                        Some(pace),
+                        |_, _, _| Ok(()),
+                    );
+                    let observed = fuzz_with_pace(
+                        seed,
+                        ticks,
+                        species.loaded(),
+                        extent,
+                        Some(pace),
+                        |_, f, _| e.tick(f, Vec2::ZERO),
+                    );
+                    let (baseline, observed) = match (baseline, observed) {
+                        (Ok(a), Ok(b)) => (a, b),
+                        (a, b) => {
+                            return Err(format!(
+                                "fuzz baseline: {:?}; observed: {:?}",
+                                a.err(),
+                                b.err()
+                            ))
+                        }
+                    };
+                    if baseline != observed
+                        || e.trials.iter().any(|t| t.audit.frames != ticks as u64)
+                    {
+                        return Err("fuzz hash/count mismatch".into());
+                    }
+                    Ok(observed)
+                },
+            )?;
         }
     }
-    let coverage = totals.cases == 26 && totals.planar_fail == 0 && totals.transport > 0
-        && totals.roll > 0.15 && totals.speed >= 199.0
-        && PROFILES.iter().all(|(id, _)| out.join(&record).join(id).join("poses.jsonl").is_file());
+    let coverage = totals.cases == 26
+        && totals.planar_fail == 0
+        && totals.transport > 0
+        && totals.roll > 0.15
+        && totals.speed >= 199.0
+        && PROFILES
+            .iter()
+            .all(|(id, _)| out.join(&record).join(id).join("poses.jsonl").is_file());
     let full = coverage && ticks >= 10000 && totals.pass[0] == totals.cases;
     let selected = if full {
-        PROFILES.iter().enumerate().skip(1)
+        PROFILES
+            .iter()
+            .enumerate()
+            .skip(1)
             .find(|(i, _)| totals.pass[*i] == totals.cases)
             .map_or("none", |(_, (id, _))| *id)
     } else {
@@ -443,7 +540,10 @@ fn main() -> Result<(), String> {
     };
     let mut summary = format!("status={}\ncases={}\nplanar_or_structural_failures={}\nfuzz_ticks={}\ntransport_ticks={}\nmax_roll_deg={:.9}\nmax_body_speed={:.9}\nrecord={}\ncoverage={}\nselected_for_review={}\n", if selected != "none" { "PASS_COMPACT_SAMPLED_PENDING_REVIEW" } else if coverage && ticks < 10000 { "DIAGNOSTIC_SHORT" } else { "REVIEW_REQUIRED" }, totals.cases, totals.planar_fail, ticks, totals.transport, totals.roll, totals.speed, record, coverage, selected);
     for (i, (id, _)) in PROFILES.iter().enumerate() {
-        summary.push_str(&format!("{id}_pass={}/{}\n{id}_frames={}\n", totals.pass[i], totals.cases, totals.frames[i]));
+        summary.push_str(&format!(
+            "{id}_pass={}/{}\n{id}_frames={}\n",
+            totals.pass[i], totals.cases, totals.frames[i]
+        ));
     }
     fs::write(out.join("summary.txt"), &summary).map_err(|e| e.to_string())?;
     print!("{summary}");

@@ -29,8 +29,7 @@ pub fn compact_generic(outer: f64, inner: f64) -> Vec<LegAttachment> {
     let mut roots = Vec::with_capacity(8);
     for (side, sign) in [("L", -1.0), ("R", 1.0)] {
         for (i, x) in [27.0_f64, 9.0, -9.0, -27.0].into_iter().enumerate() {
-            let y = sign * 0.96 * PROSOMA_RADII.y
-                * (1.0 - (x / PROSOMA_RADII.x).powi(2)).sqrt();
+            let y = sign * 0.96 * PROSOMA_RADII.y * (1.0 - (x / PROSOMA_RADII.x).powi(2)).sqrt();
             roots.push(LegAttachment {
                 name: format!("{side}{}", i + 1),
                 local: Vec3::new(x, y, 0.0),

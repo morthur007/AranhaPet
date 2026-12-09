@@ -1,7 +1,10 @@
 //! Experimental one-tick preflight for the standalone motor. No navigation,
 //! support transport, or automatic integration with Runtime at this stage.
 use crate::spatial_audit::{Audit, AuditLimits};
-use spider_core::{biomechanics::{Frame3D, Shadow3D}, FrameReport, Simulation, Vec2};
+use spider_core::{
+    biomechanics::{Frame3D, Shadow3D},
+    FrameReport, Simulation, Vec2,
+};
 use spider_world::motor::{MotorController, MotorIntent};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,16 +40,29 @@ fn preview(
     let mut observer = observer.clone();
     let planar = motor.step(&mut simulation, intent)?;
     if !planar.violations.is_empty() {
-        return Err(format!("planar tick {}: {:?}", planar.tick, planar.violations));
+        return Err(format!(
+            "planar tick {}: {:?}",
+            planar.tick, planar.violations
+        ));
     }
     let spatial = observer.observe(&planar, simulation.dt, Vec2::ZERO)?;
     let mut audit = Audit::default();
     let mut evidence = Vec::new();
     audit.observe(&spatial, limits, simulation.dt, &mut evidence)?;
     if !audit.passed() {
-        return Err(format!("spatial tick {}: {}", planar.tick, String::from_utf8_lossy(&evidence)));
+        return Err(format!(
+            "spatial tick {}: {}",
+            planar.tick,
+            String::from_utf8_lossy(&evidence)
+        ));
     }
-    Ok(Candidate { simulation, motor, observer, planar, spatial })
+    Ok(Candidate {
+        simulation,
+        motor,
+        observer,
+        planar,
+        spatial,
+    })
 }
 
 /// Commit exactly one successful tick. On failure of the requested command,
@@ -74,5 +90,9 @@ pub fn guarded_step(
     *simulation = chosen.simulation;
     *motor = chosen.motor;
     *observer = chosen.observer;
-    Ok(GuardedFrame { planar: chosen.planar, spatial: chosen.spatial, disposition })
+    Ok(GuardedFrame {
+        planar: chosen.planar,
+        spatial: chosen.spatial,
+        disposition,
+    })
 }

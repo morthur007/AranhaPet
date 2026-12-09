@@ -15,9 +15,21 @@ pub struct CompactCandidate {
 }
 
 pub const CANDIDATES: [CompactCandidate; 3] = [
-    CompactCandidate { id: "compact145-110", outer: 1.45, inner: 1.10 },
-    CompactCandidate { id: "compact150-115", outer: 1.50, inner: 1.15 },
-    CompactCandidate { id: "compact155-120", outer: 1.55, inner: 1.20 },
+    CompactCandidate {
+        id: "compact145-110",
+        outer: 1.45,
+        inner: 1.10,
+    },
+    CompactCandidate {
+        id: "compact150-115",
+        outer: 1.50,
+        inner: 1.15,
+    },
+    CompactCandidate {
+        id: "compact155-120",
+        outer: 1.55,
+        inner: 1.20,
+    },
 ];
 
 pub fn constraints(limits: AuditLimits) -> LegConstraints {
