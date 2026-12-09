@@ -1,7 +1,7 @@
 //! Stateful, read-only observer of canonical frames. Transport is explicit.
 use super::{
-    segment_distance, solve_leg, solve_leg_bounded, Anatomy, LegConstraints, LegGeometry,
-    LegAttachment, LegRequest, SolveError, prosoma_radius,
+    prosoma_radius, segment_distance, solve_leg, solve_leg_bounded, Anatomy, LegConstraints, LegGeometry,
+    LegAttachment, LegRequest, SolveError,
 };
 use crate::{vec3::Vec3, FrameReport, Vec2};
 

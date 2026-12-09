@@ -12,6 +12,7 @@ pub mod motor_model;
 pub mod preview;
 pub mod scale;
 pub mod spatial_audit;
+pub mod spatial_guard;
 pub mod species;
 
 pub use scale::{

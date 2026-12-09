@@ -200,7 +200,7 @@ impl Ensemble {
             .collect::<Result<Vec<_>, _>>()?;
         let first = &poses[0];
         // All profiles must retain the identical contacts/body state. Only
-        // segment lengths and solutions are allowed to differ.
+        // anatomical roots, lengths and solutions are allowed to differ.
         for pose in &poses[1..] {
             if pose.tick != first.tick
                 || pose.body != first.body
@@ -212,8 +212,8 @@ impl Ensemble {
                 return Err(format!("contact/body mismatch at {}", frame.tick));
             }
         }
-        for candidate in 1..poses.len() {
-            if poses[candidate] != poses[0] {
+        for (candidate, pose) in poses.iter().enumerate().skip(1) {
+            if pose != first {
                 self.trials[candidate].different_frames += 1;
             }
         }
