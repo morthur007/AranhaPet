@@ -87,7 +87,7 @@ pub struct ScenarioArtifacts {
 
 /// Upper bound for the discrete integrator, which moves at the new speed.
 /// Each sample must be reachable from both endpoint velocities.
-fn attainable_distance(ticks: u64, end_speed: f64, config: &NavConfig) -> f64 {
+pub fn attainable_distance(ticks: u64, end_speed: f64, config: &NavConfig) -> f64 {
     let dv = config.max_accel * DT;
     (1..=ticks)
         .map(|i| {
@@ -585,7 +585,7 @@ pub fn run_scenario_observed_with_body(
     } else {
         0.0
     };
-    let gate_efficiency = if nav_config.v_cruise > 45.0 {
+    let gate_efficiency = if scenario.attainable_efficiency {
         attainable_efficiency
     } else {
         translation_efficiency_own
@@ -879,6 +879,23 @@ pub fn fuzz_world_observed(
     body_extent: f64,
     mut observe: impl FnMut(&spider_core::FrameReport) -> Result<(), String>,
 ) -> Result<u64, String> {
+    fuzz_with_pace(seed, ticks, species, body_extent, None, |_, frame, _| {
+        observe(frame)
+    })
+}
+
+pub fn fuzz_with_pace(
+    seed: u64,
+    ticks: usize,
+    species: &LoadedSpecies,
+    body_extent: f64,
+    pace: Option<crate::Pace>,
+    mut observe: impl FnMut(
+        &Simulation,
+        &spider_core::FrameReport,
+        &ControlOutput,
+    ) -> Result<(), String>,
+) -> Result<u64, String> {
     if !body_extent.is_finite() || body_extent < 0.0 {
         return Err("invalid body extent".into());
     }
@@ -1011,6 +1028,13 @@ pub fn fuzz_world_observed(
         DT,
     )?;
     let mut runtime = Runtime::new(&species.nav, &simulation)?;
+    let mut speed_limit = species.nav.v_cruise;
+    if let Some(pace) = pace {
+        runtime.set_pace(pace)?;
+        if pace == crate::Pace::Run {
+            speed_limit = crate::RUN_CANDIDATE;
+        }
+    }
     let mut previous_feet = simulation
         .legs
         .iter()
@@ -1122,7 +1146,7 @@ pub fn fuzz_world_observed(
             ));
         }
 
-        observe(&frame)?;
+        observe(&simulation, &frame, &output)?;
         if !frame.violations.is_empty() {
             return Err(format!(
                 "invariante da marcha no fuzz tick {tick}: {:?}; nav_state={:?}, v_des={:.6}, omega_des={:.6}, body_pos=({:.6},{:.6}), heading={:.6}, vel={:.6}, goal_s={:.6}, path={:?}",
@@ -1153,13 +1177,7 @@ pub fn fuzz_world_observed(
                 output.omega_des,
             ));
         }
-        if !body_displacement_is_valid(
-            before_body,
-            frame.body.pos,
-            Vec2::ZERO,
-            species.nav.v_cruise,
-            DT,
-        ) {
+        if !body_displacement_is_valid(before_body, frame.body.pos, Vec2::ZERO, speed_limit, DT) {
             return Err(format!(
                 "teleporte/deslocamento excessivo no fuzz tick {tick}"
             ));

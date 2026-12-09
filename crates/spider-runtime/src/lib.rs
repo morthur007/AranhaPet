@@ -79,6 +79,8 @@ pub fn running_config(config: &NavConfig, sim: &Simulation) -> Option<NavConfig>
         return None;
     }
     expected.v_cruise = RUN_CANDIDATE;
+    // Use the sampled 0.20 rad/s stationary profile after running approaches.
+    expected.motor.as_mut()?.max_stationary_omega = 0.20;
     let yaw = expected.yaw_table.as_mut()?;
     for speed in [60.0, 80.0, 100.0, 130.0, 160.0, RUN_CANDIDATE] {
         yaw.moving.push(spider_world::yaw::YawCell {
