@@ -28,10 +28,31 @@ struct Source {
 /// Length fractions are relative to the legacy l1+l2 times an explicit
 /// experimental factor. This does not redefine canonical planar reach.
 pub fn load_shadow(species: &CanonicalSpecies, path: &Path) -> Result<Shadow3D, String> {
-    let source: Source = ron::from_str(
+    load_shadow_candidate(species, path, AnatomyOverrides::default())
+}
+
+/// Optional experimental overrides; never modify the canonical species.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AnatomyOverrides {
+    pub height: Option<f64>,
+    pub length_factor: Option<f64>,
+    pub proximal_bend: Option<f64>,
+    pub distal_bend: Option<f64>,
+}
+
+pub fn load_shadow_candidate(
+    species: &CanonicalSpecies,
+    path: &Path,
+    overrides: AnatomyOverrides,
+) -> Result<Shadow3D, String> {
+    let mut source: Source = ron::from_str(
         &std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
     )
     .map_err(|e| e.to_string())?;
+    source.height = overrides.height.unwrap_or(source.height);
+    source.length_factor = overrides.length_factor.unwrap_or(source.length_factor);
+    source.proximal_bend = overrides.proximal_bend.unwrap_or(source.proximal_bend);
+    source.distal_bend = overrides.distal_bend.unwrap_or(source.distal_bend);
     if !source.length_factor.is_finite()
         || source.length_factor <= 0.0
         || !source.fractions.iter().all(|v| v.is_finite() && *v > 0.0)

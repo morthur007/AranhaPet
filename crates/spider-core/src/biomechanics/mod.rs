@@ -5,3 +5,5 @@ pub use clearance::segment_distance;
 pub use ik::{solve_leg, Anatomy, LegGeometry, SolveError, SEGMENTS};
 mod shadow;
 pub use shadow::{BodyPose3D, Frame3D, Leg3D, LegProfile, PoseConfig, Shadow3D, SpatialIssue};
+mod joints;
+pub use joints::{joint_angles, JointAngles, JointBounds, JOINT_NAMES};
