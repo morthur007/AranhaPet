@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bacee79624cc945b3d739acb1cfe67fc0b29a97c9397875bc616763bc6aa004a # shrinks to l1 = 1.0, l2 = 1.0, a1 = 0.0, a2 = 0.0, u = 0.1, ang = 0.0, rx = 0.0, ry = 0.0
+cc 0fa41bf7cf0982516d53bff9c3d5fe8a2ae0faca555986b8182d40383416c2c9 # shrinks to (root, ls, angs, t) = (Vec2 { x: 0.0, y: 0.0 }, [52.215499137407754, 14.643548000169314, 38.968617380466085, 73.03415373547308], [1.1003325919940663, 0.0, -2.597952911064615, 0.0], Vec2 { x: -41.973608150002434, y: -61.75304172739095 })
