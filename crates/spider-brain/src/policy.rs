@@ -70,6 +70,8 @@ pub struct Brain {
     current: Goal,
     pending: Option<PendingCapture>,
     reflex: bool,
+    #[serde(default)]
+    danger: Option<u64>,
     last_feedback: Feedback,
     scores: Vec<Score>,
     trace: VecDeque<Decision>,
@@ -98,6 +100,7 @@ impl Brain {
             current: Goal::Hold,
             pending: None,
             reflex: false,
+            danger: None,
             last_feedback: Feedback::default(),
             scores: vec![],
             trace: VecDeque::new(),
@@ -211,29 +214,44 @@ impl Brain {
         self.tracks.retain(|t| t.confidence > 0.0);
         self.tracks.sort_by_key(|t| t.stimulus.id);
     }
+    // The reflex latches only an actually perceived dangerous entity. A
+    // stationary lingering cursor remains dangerous; an unseen one is a
+    // decaying memory, not omniscient access to the stimulus list.
     fn threat(&self, p: &Percept, visible: &[Stimulus]) -> Option<(Stimulus, f64, f64)> {
-        let mut best: Option<(Stimulus, f64, f64)> = None;
-        for s in visible
+        let mut candidates: Vec<(Stimulus, f64)> = visible
             .iter()
             .filter(|s| matches!(s.kind, Kind::Cursor | Kind::Vibration))
-        {
+            .cloned()
+            .map(|s| (s, 1.0))
+            .collect();
+        let remembered = self
+            .danger
+            .filter(|id| !candidates.iter().any(|(s, _)| s.id == *id))
+            .and_then(|id| self.tracks.iter().find(|t| t.stimulus.id == id));
+        if let Some(t) = remembered {
+            candidates.push((t.stimulus.clone(), t.confidence));
+        }
+        let mut best: Option<(Stimulus, f64, f64)> = None;
+        for (s, confidence) in candidates {
             let distance = p.body.center.distance(s.pos);
             let proximity = linear(1.0 - distance / (self.radius * self.config.threat_radius));
             let toward = (p.body.center.vec() - s.pos.vec()).normalized_or_zero();
-            let closing = s.vel.vec().dot(toward).max(0.0);
-            let speed_factor = if s.kind == Kind::Vibration {
+            let signed_closing = s.vel.vec().dot(toward);
+            let closing = signed_closing.max(0.0);
+            let lingering = self.danger == Some(s.id) && signed_closing >= 0.0;
+            let speed_factor = if s.kind == Kind::Vibration || lingering {
                 1.0
             } else {
                 linear(closing / self.config.senses.motion_threshold.max(1e-9))
             };
-            let strength = s.intensity * proximity * speed_factor;
+            let strength = s.intensity * proximity * speed_factor * confidence;
             let arrival = if closing > 0.0 {
                 distance / closing
             } else {
                 f64::INFINITY
             };
             if best.as_ref().is_none_or(|(_, v, _)| strength > *v) {
-                best = Some((s.clone(), strength, arrival));
+                best = Some((s, strength, arrival));
             }
         }
         best
@@ -242,7 +260,9 @@ impl Brain {
         let r = &self.config.rates;
         let d = &mut self.drives;
         let moving = linear(p.body.speed.abs() / self.config.motion.run);
-        let resting = p.feedback.stopped && matches!(self.action, Action::Rest | Action::Groom);
+        let resting = p.feedback.stopped
+            && self.phase == Phase::Hold
+            && matches!(self.action, Action::Rest | Action::Groom);
         d.hunger = linear(d.hunger + r.hunger * DT);
         d.energy = linear(
             d.energy
@@ -267,7 +287,7 @@ impl Brain {
                 + DT * r.boredom
                     * (if matches!(
                         self.action,
-                        Action::Explore | Action::Hunt | Action::Investigate
+                        Action::Explore | Action::Hunt | Action::Investigate | Action::Groom
                     ) {
                         -1.0
                     } else {
@@ -283,13 +303,17 @@ impl Brain {
             .motion
             .travel_time(c.route_cost, c.heading_error, p.body.speed.abs(), pace)
     }
-    fn prey_candidate(&self, p: &Percept) -> Option<(Stimulus, Candidate, f64)> {
+    fn prey_candidate(
+        &self,
+        p: &Percept,
+        visible: &[Stimulus],
+    ) -> Option<(Stimulus, Candidate, f64)> {
         p.candidates
             .iter()
             .filter_map(|c| {
                 let id = c.stimulus?;
                 let t = self.tracks.iter().find(|t| t.stimulus.id == id)?;
-                let s = &t.stimulus;
+                let s = visible.iter().find(|s| s.id == id)?;
                 if !s.edible() || s.size / self.radius >= self.config.max_prey_ratio {
                     return None;
                 }
@@ -305,18 +329,67 @@ impl Brain {
                     .then_with(|| b.1.s.total_cmp(&a.1.s))
             })
     }
+    // Conservative ETA to a *complete* escape waypoint, not the whole
+    // distant refuge. The A2.3 measured ramp time is included on straight
+    // departures too. This is a planning estimate, not a certified ETA.
+    fn escape_eta(&self, p: &Percept, c: &Candidate) -> f64 {
+        let motion = &self.config.motion;
+        let turning = motion.turn_cost(c.heading_error, Pace::Run) > 0.0;
+        let launch = if turning {
+            0.0
+        } else {
+            motion.run_accel_time * linear(1.0 - p.body.speed.abs() / motion.run)
+        };
+        self.cost(p, c, Pace::Run) + launch + motion.run_accel_time
+    }
+    fn away(&self, p: &Percept, c: &Candidate, threat: &Stimulus) -> bool {
+        let direction = Vec2::from_angle(p.body.heading + c.heading_error);
+        let from_threat = p.body.center.vec() - threat.pos.vec();
+        direction.dot(from_threat) > 0.0
+            && c.point.distance(threat.pos) > from_threat.len() + self.config.goal_tolerance
+    }
     fn refuge(&self, p: &Percept, threat: &Stimulus, arrival: f64) -> Option<Candidate> {
+        p.candidates
+            .iter()
+            .filter(|c| {
+                c.stimulus.is_none()
+                    && c.route_cost > self.config.goal_tolerance
+                    && self.away(p, c, threat)
+                    && self.escape_eta(p, c) < arrival
+            })
+            .min_by(|a, b| {
+                self.escape_eta(p, a)
+                    .total_cmp(&self.escape_eta(p, b))
+                    .then_with(|| a.rail.cmp(&b.rail))
+                    .then_with(|| a.s.total_cmp(&b.s))
+            })
+            .cloned()
+    }
+    // Rest is not a long-distance locomotion goal. Five seconds is a
+    // behavioural travel budget, not a mechanical limit. Quiet requests
+    // hold locally; a non-quiet tired spider can choose a nearby refuge.
+    fn rest_destination(&self, p: &Percept) -> Option<Candidate> {
+        const MAX_REST_TRAVEL_SECONDS: f64 = 5.0;
+        if p.quiet
+            || p.candidates.iter().any(|c| {
+                c.refuge
+                    && c.stimulus.is_none()
+                    && c.point.distance(p.body.center) <= self.config.goal_tolerance
+            })
+        {
+            return None;
+        }
         p.candidates
             .iter()
             .filter(|c| {
                 c.refuge
                     && c.stimulus.is_none()
-                    && c.point.distance(threat.pos) > p.body.center.distance(threat.pos)
-                    && self.cost(p, c, Pace::Run) < arrival
+                    && c.route_cost > self.config.goal_tolerance
+                    && self.cost(p, c, Pace::Walk) <= MAX_REST_TRAVEL_SECONDS
             })
             .min_by(|a, b| {
-                self.cost(p, a, Pace::Run)
-                    .total_cmp(&self.cost(p, b, Pace::Run))
+                self.cost(p, a, Pace::Walk)
+                    .total_cmp(&self.cost(p, b, Pace::Walk))
                     .then_with(|| a.rail.cmp(&b.rail))
                     .then_with(|| a.s.total_cmp(&b.s))
             })
@@ -325,7 +398,9 @@ impl Brain {
     fn exploration(&self, p: &Percept) -> Option<Candidate> {
         p.candidates
             .iter()
-            .filter(|c| c.stimulus.is_none() && c.route_cost > self.config.goal_tolerance)
+            .filter(|c| {
+                c.refuge && c.stimulus.is_none() && c.route_cost > self.config.goal_tolerance
+            })
             .min_by(|a, b| {
                 self.visits
                     .get(&a.rail)
@@ -404,7 +479,14 @@ impl Brain {
             ),
             (
                 Action::Groom,
-                vec![1.0 - d.fear, 1.0 - d.hunger, d.boredom * 0.3],
+                vec![
+                    1.0 - d.fear,
+                    1.0 - d.hunger,
+                    d.energy,
+                    1.0 - d.curiosity,
+                    d.boredom,
+                    active,
+                ],
             ),
         ];
         let mut scores: Vec<_> = candidates
@@ -446,7 +528,7 @@ impl Brain {
         threat: Option<&(Stimulus, f64, f64)>,
         force: bool,
     ) {
-        let prey = self.prey_candidate(p);
+        let prey = self.prey_candidate(p, visible);
         let interest = self.interest(visible);
         let explore = self.exploration(p);
         let investigate = interest.as_ref().and_then(|s| {
@@ -472,44 +554,71 @@ impl Brain {
             investigate.is_some(),
             escape.is_some(),
         );
-        // A released-support escape must complete its reentry instead of
-        // changing to Freeze when the triggering world event disappears.
+        // An escape already selected is committed until arrival, blockage,
+        // disappearance of its route, or a newly unsafe direction. A
+        // refreshed relative waypoint is not a reason to abandon it.
         if self.reflex
             && self.action == Action::Flee
             && self.phase == Phase::Approach
             && !p.feedback.blocked
             && !p.feedback.arrived
-            && strength < self.config.reflex_threshold
             && p.tick - self.since < self.config.max_action_ticks
             && self.destination.as_ref().is_some_and(|old| {
-                p.candidates.iter().any(|c| {
-                    c.rail == old.rail && (c.s - old.s).abs() <= self.config.goal_tolerance
+                let near = old.point.distance(p.body.center) <= self.config.goal_tolerance;
+                let current = p.candidates.iter().find(|c| {
+                    c.rail == old.rail
+                        && (c.s - old.s).abs() <= self.config.goal_tolerance
+                        && c.stimulus.is_none()
+                });
+                if near {
+                    return true;
+                }
+                current.is_some_and(|c| {
+                    threat.is_none_or(|(s, v, arrival)| {
+                        *v < self.config.reflex_release
+                            || (self.away(p, c, s) && self.escape_eta(p, c) < *arrival)
+                    })
                 })
             })
         {
             return;
         }
         if reflex {
-            let selected = if escape.is_some() || (p.feedback.support_released && explore.is_some())
-            {
+            let destination = escape.or_else(|| {
+                if p.feedback.support_released {
+                    explore.clone()
+                } else {
+                    None
+                }
+            });
+            let selected = if destination.is_some() {
                 Action::Flee
             } else {
                 Action::Freeze
             };
-            if !self.reflex || self.action != selected || p.feedback.blocked {
-                self.start(selected, p.tick, None, escape.or(explore));
+            if !self.reflex
+                || self.action != selected
+                || p.feedback.blocked
+                || p.feedback.arrived
+                || selected == Action::Flee
+            {
+                self.start(selected, p.tick, None, destination);
             }
             self.reflex = true;
             return;
         }
-        if p.feedback.blocked {
+        self.danger = None;
+        if p.feedback.blocked || p.quiet {
             self.reflex = false;
-            self.start(Action::Rest, p.tick, None, None);
-            self.phase = Phase::Hold;
+            if self.action != Action::Rest || self.phase != Phase::Hold {
+                self.start(Action::Rest, p.tick, None, None);
+                self.phase = Phase::Hold;
+            }
             return;
         }
         let elapsed = p.tick - self.since;
-        let ended = elapsed >= self.config.max_action_ticks
+        let ended = (elapsed >= self.config.max_action_ticks
+            && !(self.action == Action::Rest && self.phase == Phase::Hold))
             || p.feedback.blocked
             || (matches!(self.phase, Phase::Hold | Phase::Eat)
                 && self.action != Action::Rest
@@ -571,21 +680,7 @@ impl Brain {
                 Action::Observe => (interest.map(|s| s.id), None),
                 Action::Investigate => (interest.map(|s| s.id), investigate),
                 Action::Explore => (None, explore),
-                Action::Rest => (
-                    None,
-                    p.candidates
-                        .iter()
-                        .filter(|c| {
-                            c.refuge
-                                && c.stimulus.is_none()
-                                && c.route_cost > self.config.goal_tolerance
-                        })
-                        .min_by(|a, b| {
-                            self.cost(p, a, Pace::Walk)
-                                .total_cmp(&self.cost(p, b, Pace::Walk))
-                        })
-                        .cloned(),
-                ),
+                Action::Rest => (None, self.rest_destination(p)),
                 Action::Flee => (None, escape),
                 _ => (None, None),
             };
@@ -626,7 +721,10 @@ impl Brain {
             }
             Action::Observe | Action::Investigate => {
                 if self.phase == Phase::Hold
-                    || (self.phase == Phase::Face && arrived && p.feedback.stopped)
+                    || (self.phase == Phase::Face
+                        && p.feedback.arrived
+                        && p.feedback.stopped
+                        && matches!(self.current, Goal::Face { .. }))
                 {
                     self.phase = Phase::Hold;
                     self.current = Goal::Hold;
@@ -739,6 +837,11 @@ impl Brain {
         }
         self.remember(&visible, p.tick);
         let threat = self.threat(p, &visible);
+        if let Some((s, strength, _)) = &threat {
+            if *strength >= self.config.reflex_threshold {
+                self.danger = Some(s.id);
+            }
+        }
         let strength =
             threat
                 .as_ref()
@@ -764,7 +867,7 @@ impl Brain {
         let old_action = self.action;
         let old_phase = self.phase;
         let old_goal = self.current.clone();
-        if due
+        if (due || (self.reflex && p.feedback.arrived))
             && !(self.phase == Phase::Eat
                 && p.tick - self.since < self.config.min_dwell_ticks
                 && strength < self.config.reflex_threshold

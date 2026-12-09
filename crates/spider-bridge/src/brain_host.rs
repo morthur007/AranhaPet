@@ -144,7 +144,7 @@ impl BrainHost {
     pub fn clamped_events(&self) -> u64 {
         self.runtime.clamped_events()
     }
-    fn pose(&self) -> Pose {
+    pub fn pose(&self) -> Pose {
         let b = self.sim.body;
         let anchors = &self.species.envelope().anchors;
         let transform = |p: (f64, f64)| Point::from(b.pos + Vec2::new(p.0, p.1).rotate(b.heading));
@@ -249,6 +249,9 @@ impl BrainHost {
                     {
                         continue;
                     }
+                    if !s.kind.prey() && projection.distance > 0.5 * canonical_reach() {
+                        continue;
+                    }
                     if let Some(c) = self.route_candidate(&rail.id, projection.s, Some(s.id), false)
                     {
                         result.push(c);
@@ -261,6 +264,45 @@ impl BrainHost {
             values.dedup_by(|a, b| a.to_bits() == b.to_bits());
             for s in values {
                 if let Some(c) = self.route_candidate(&rail.id, s, None, true) {
+                    result.push(c);
+                }
+            }
+            // Relative staging points provide shorter escape objectives. They
+            // are not resting places or exploration destinations. Restrict to
+            // the current contiguous visible interval and actual route cost.
+            if let Some(projection) = self.world.project_visible(&rail.id, self.sim.body.pos) {
+                if projection.distance <= self.config.attach_dist {
+                    if let Some(interval) = rail.visible_at(projection.s) {
+                        for fraction in [0.5, 1.0] {
+                            for dir in [-1.0, 1.0] {
+                                let s = projection.s + dir * fraction * canonical_reach();
+                                if s > interval.start
+                                    && s < interval.end
+                                    && !result.iter().any(|c| {
+                                        c.stimulus.is_none()
+                                            && c.rail == rail.id
+                                            && (c.s - s).abs() <= 1e-8
+                                    })
+                                {
+                                    if let Some(c) = self.route_candidate(&rail.id, s, None, false)
+                                    {
+                                        result.push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Keep the committed escape waypoint queryable after the relative
+        // staging grid moves. This never changes the active route.
+        if let Goal::GoTo { rail, s, .. } = &self.active {
+            if !result
+                .iter()
+                .any(|c| c.stimulus.is_none() && &c.rail == rail && (c.s - *s).abs() <= 1e-8)
+            {
+                if let Some(c) = self.route_candidate(rail, *s, None, false) {
                     result.push(c);
                 }
             }
