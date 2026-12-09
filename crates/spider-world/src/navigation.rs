@@ -9,6 +9,15 @@ const EPS: f64 = 1e-9;
 const PATH_POINT_EPS: f64 = 1e-8;
 const SCREEN_STEERING_INSET: f64 = 2.0;
 const CORNER_ALIGNMENT: f64 = 5.0_f64.to_radians();
+// Navigation waypoint capture, not an IK or invariant tolerance. The screen
+// inset deliberately retains the previous boundary-corner policy.
+const INTERIOR_CORNER_CAPTURE_PX: f64 = 0.05;
+
+fn inside_steering_inset(world: &World, point: Vec2) -> bool {
+    world.safe_zone.inset(SCREEN_STEERING_INSET).is_ok_and(|r| {
+        point.x >= r.min.x && point.x <= r.max.x && point.y >= r.min.y && point.y <= r.max.y
+    })
+}
 
 fn turn_speed_threshold(config: &NavConfig) -> f64 {
     config.motor.as_ref().map_or(config.v_giro_max, |_| 1e-8)
@@ -475,13 +484,36 @@ impl Navigator {
                 let metric = PathMetric::new(&self.path);
                 let remaining = (metric.total - metric.project(body.pos).s).max(0.0);
                 if remaining <= config.nav_ld_min * 0.5 {
-                    self.issue_with_graph(
-                        world,
-                        graph,
-                        body.pos,
-                        NavCommand::Follow { rail, dir },
-                        config,
-                    )?;
+                    // A new lap is not a new attachment. Do not manufacture a
+                    // perpendicular reentry connector from normal cross-track
+                    // error when already following the same interior surface.
+                    let continuation = if config.motor.is_some()
+                        && self.state == NavState::Following
+                        && self.turning_target.is_none()
+                        && self.pending_transfers.is_empty()
+                        && matches!(&self.support, SupportFrame::Surface(_))
+                        && self.support == support_for_rail(world, &rail)
+                    {
+                        world.project_visible(&rail, body.pos).filter(|p| {
+                            p.distance <= config.vertex_tol && inside_steering_inset(world, p.point)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(projection) = continuation {
+                        self.path = follow_path(world, &projection, dir)?;
+                        self.turning_vertex_s = None;
+                        self.released_hard_vertex_s = None;
+                        self.reentry_connector_len = 0.0;
+                    } else {
+                        self.issue_with_graph(
+                            world,
+                            graph,
+                            body.pos,
+                            NavCommand::Follow { rail, dir },
+                            config,
+                        )?;
+                    }
                 }
             }
         }
@@ -549,17 +581,39 @@ impl Navigator {
         let turn_ld =
             (config.nav_k_ld * body.vel.abs()).clamp(config.nav_ld_min, config.nav_ld_max);
         let mut turn_target_s = (projection.s + turn_ld).min(path.total);
-        if let Some((hard_s, _, _)) = path.next_hard_vertex_with_release(
-            projection.s,
+        let capture = config.vertex_tol.min(INTERIOR_CORNER_CAPTURE_PX);
+        let precise_approach = config.motor.is_some() && !self.reentering;
+        let precise_corner = |point| precise_approach && inside_steering_inset(world, point);
+        // Keep the interior vertex eligible at equality and while within its
+        // capture radius. After release, the same shifted arc retains the
+        // release marker until the body has actually left that neighborhood.
+        let capture_from_s = projection.s - capture - 2.0 * EPS;
+        let corner_from_s = if path
+            .next_hard_vertex(capture_from_s, config.vertex_turn_angle)
+            .is_some_and(|(_, index, _)| precise_corner(path.points[index]))
+        {
+            capture_from_s
+        } else {
+            projection.s
+        };
+        let next_corner = path.next_hard_vertex_with_release(
+            corner_from_s,
             config.vertex_turn_angle,
             &mut self.released_hard_vertex_s,
-        ) {
+        );
+        if let Some((hard_s, _, _)) = next_corner {
             turn_target_s = turn_target_s.min(hard_s);
         }
         let turn_target = path.point_at(turn_target_s);
+        let at_precise_corner = next_corner.is_some_and(|(_, index, _)| {
+            precise_corner(path.points[index]) && body.pos.dist(path.points[index]) <= capture
+        });
 
         let initial_error = wrap_pi((turn_target - body.pos).angle() - body.heading);
-        if self.turning_target.is_none() && initial_error.abs() > config.turn_stop_angle {
+        if self.turning_target.is_none()
+            && !at_precise_corner
+            && initial_error.abs() > config.turn_stop_angle
+        {
             self.turning_target = Some((turn_target - body.pos).angle());
             // Retomar o conector ainda desalinhado mantém a marcha limitada
             // pela curvatura por vários segundos.
@@ -600,7 +654,7 @@ impl Navigator {
         // de limitar o alvo; assim o Pure Pursuit mira no segmento de saída,
         // sem tentar alcançar novamente o próprio canto.
         let hard_vertex = path.next_hard_vertex_with_release(
-            projection.s,
+            corner_from_s,
             config.vertex_turn_angle,
             &mut self.released_hard_vertex_s,
         );
@@ -608,11 +662,27 @@ impl Navigator {
         let mut vertex_s = None;
         if let Some((s_vertex, index, _turn)) = hard_vertex {
             let distance = (s_vertex - projection.s).max(0.0);
-            let brake_distance = (distance - config.vertex_tol).max(0.0);
+            let waypoint = path.points[index];
+            let precise = precise_corner(waypoint);
+            let physical_distance = body.pos.dist(waypoint);
+            let brake_distance = if precise {
+                // Reserve one current-speed tick before applying the existing
+                // braking law. The final command cannot request more than the
+                // remaining waypoint distance in a single tick.
+                speed_limit = speed_limit.min(physical_distance / dt);
+                (physical_distance - body.vel.abs() * dt).max(0.0)
+            } else {
+                (distance - config.vertex_tol).max(0.0)
+            };
             let a_brake = 0.8 * config.max_accel;
             speed_limit = speed_limit.min((2.0 * a_brake * brake_distance).sqrt());
             vertex_s = Some(s_vertex);
-            if distance <= config.vertex_tol {
+            let captured = if precise {
+                physical_distance <= capture
+            } else {
+                distance <= config.vertex_tol
+            };
+            if captured {
                 let outgoing = path.points[index + 1] - path.points[index];
                 let desired_heading = outgoing.angle();
                 let error = wrap_pi(desired_heading - body.heading);
@@ -2353,6 +2423,128 @@ mod tests {
         ];
         let projection = PathMetric::new(&path).project(Vec2::new(10.0, 0.0));
         assert!((projection.s - 10.0).abs() < 1e-12);
+    }
+
+    fn motor_candidate_config() -> NavConfig {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        crate::scenario::load_species(&root.join("species/generic.ron"))
+            .expect("species")
+            .nav
+    }
+
+    fn interior_corner(sign: f64) -> Navigator {
+        Navigator {
+            command: NavCommand::Goal {
+                rail: "test".into(),
+                s: 200.0,
+            },
+            state: NavState::Following,
+            path: vec![
+                Vec2::new(500.0, 600.0),
+                Vec2::new(600.0, 600.0),
+                Vec2::new(600.0, 600.0 + sign * 100.0),
+            ],
+            ..Navigator::default()
+        }
+    }
+
+    #[test]
+    fn candidate_reaches_interior_vertex_before_turning_in_either_direction() {
+        let world = open_world();
+        let graph = NavigationGraph::build(&world);
+        let cfg = motor_candidate_config();
+        let dt = 1.0 / 60.0;
+        let limits = spider_core::body::BodyLimits {
+            max_accel: cfg.max_accel,
+            max_omega: cfg.max_omega,
+        };
+        for sign in [-1.0, 1.0] {
+            let mut nav = interior_corner(sign);
+            let corner = nav.path[1];
+            let mut body = Body::new(nav.path[0], 0.0);
+            let mut translation_ticks = 0_u64;
+            let mut travelled = 0.0;
+            let mut yaw = 0.0;
+            let mut turn_events = 0;
+            let mut turning = false;
+            for tick in 1..=3000 {
+                let output = nav
+                    .update_with_graph(&world, &graph, body, &cfg, dt, tick)
+                    .expect("navigation");
+                if output.state == NavState::Arrived {
+                    break;
+                }
+                let before = body.pos;
+                body.update(output.v_des, output.omega_des, dt, limits)
+                    .expect("body step");
+                let is_yaw = output.state == NavState::Turning && body.omega.abs() > 1e-8;
+                if is_yaw {
+                    assert!(body.vel.abs() < 1e-8);
+                    if !turning {
+                        turn_events += 1;
+                        assert!(body.pos.dist(corner) <= 0.05 + 1e-8);
+                    }
+                    yaw += body.omega * dt;
+                } else {
+                    translation_ticks += 1;
+                }
+                turning = is_yaw;
+                travelled += before.dist(body.pos);
+                assert!(output.cross_track_error <= 0.1);
+            }
+            assert_eq!(nav.state, NavState::Arrived);
+            assert_eq!(turn_events, 1);
+            assert!((yaw - sign * std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+            assert!(travelled / (cfg.v_cruise * translation_ticks as f64 * dt) >= 0.8);
+        }
+    }
+
+    #[test]
+    fn candidate_at_interior_vertex_does_not_skip_the_hard_turn() {
+        let world = open_world();
+        let cfg = motor_candidate_config();
+        let mut nav = interior_corner(1.0);
+        let body = Body::new(nav.path[1], 0.0);
+        let output = nav.update(&world, body, &cfg, 1.0 / 60.0, 1).expect("turn");
+        assert_eq!(output.state, NavState::Turning);
+        assert!(nav
+            .turning_vertex_s
+            .is_some_and(|s| (s - 100.0).abs() < 1e-8));
+    }
+
+    #[test]
+    fn attached_closed_loop_refresh_keeps_small_cross_track_as_following() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture =
+            crate::scenario::load_scenario(&root.join("scenarios/world/rail_loop_window.ron"))
+                .expect("loop fixture");
+        let cfg = motor_candidate_config();
+        let world = World::build(fixture.world.try_into().expect("world config"), 269.317672)
+            .expect("world");
+        let graph = NavigationGraph::build(&world);
+        let mut nav = Navigator::default();
+        nav.issue_with_graph(
+            &world,
+            &graph,
+            Vec2::new(1200.0, 700.0),
+            NavCommand::Follow {
+                rail: "window:main".into(),
+                dir: 1,
+            },
+            &cfg,
+        )
+        .expect("loop route");
+        // On the final straight, 15 px before the old seam; no support was lost.
+        let mut body = Body::new(Vec2::new(1185.0, 700.02), 0.0);
+        body.vel = cfg.v_cruise;
+        let output = nav
+            .update_with_graph(&world, &graph, body, &cfg, 1.0 / 60.0, 1)
+            .expect("loop refresh");
+        assert_eq!(output.state, NavState::Following);
+        assert!(!nav.reentering);
+        assert!(nav.reentry_connector_len() <= 1e-8);
+        assert!(output.v_des >= cfg.v_cruise * 0.8);
+        assert!(nav.turning_target.is_none());
     }
 
     #[test]
