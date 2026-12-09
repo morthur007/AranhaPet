@@ -272,6 +272,8 @@ pub struct ScenarioFile {
     #[serde(default)]
     pub expects_translation: bool,
     #[serde(default)]
+    pub attainable_efficiency: bool,
+    #[serde(default)]
     pub run_mirror: bool,
     #[serde(default)]
     pub expect_release: bool,
