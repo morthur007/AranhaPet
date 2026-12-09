@@ -1,0 +1,3 @@
+// Experimental mapping from the measured rest-only mirrored cases.
+// This is not a certified runtime table.
+(cw: "A", ccw: "B", max_prepare_ticks: 300, max_recover_ticks: 300)

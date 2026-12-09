@@ -389,6 +389,33 @@ impl Simulation {
 
     /// Um tick de corpo + marcha + IK + invariantes.
     pub fn step(&mut self, desired_v: f64, desired_omega: f64) -> Result<FrameReport, String> {
+        self.step_internal(desired_v, desired_omega, None)
+    }
+
+    /// Experimental: prefer one group during a stationary turn tick.
+    /// No active swing is interrupted and no step eligibility is bypassed.
+    /// The caller must stop passing the preference after the first swing starts.
+    pub fn step_with_turn_group(
+        &mut self,
+        desired_omega: f64,
+        preferred_group: &str,
+    ) -> Result<FrameReport, String> {
+        if self.body.vel.abs() > 1e-8
+            || !desired_omega.is_finite()
+            || desired_omega.abs() <= 1e-8
+            || !self.group_order.iter().any(|name| name == preferred_group)
+        {
+            return Err("invalid stationary turn preference".into());
+        }
+        self.step_internal(0.0, desired_omega, Some(preferred_group))
+    }
+
+    fn step_internal(
+        &mut self,
+        desired_v: f64,
+        desired_omega: f64,
+        preferred_group: Option<&str>,
+    ) -> Result<FrameReport, String> {
         let next_tick = self.tick + 1;
         let previous: Vec<(Vec2, bool)> = self
             .legs
@@ -437,7 +464,13 @@ impl Simulation {
         }
 
         if self.active_group().is_none() {
-            self.try_start_next_group(next_tick)?;
+            if let Some(group) = preferred_group.filter(|group| {
+                self.group_needs_step(group) && self.group_can_start(group, next_tick)
+            }) {
+                self.start_group(group, next_tick)?;
+            } else {
+                self.try_start_next_group(next_tick)?;
+            }
         }
         self.tick = next_tick;
 
@@ -971,6 +1004,43 @@ mod tests {
             1.0 / 60.0,
         )
         .expect("configuração de espécie válida")
+    }
+
+    #[test]
+    fn stationary_preference_can_select_either_first_group() {
+        for (omega, wanted) in [(0.12, "A"), (-0.12, "B")] {
+            let mut sim = simulation();
+            let start = sim.body.pos;
+            let mut first = None;
+            // Exercise the complete half-turn, then leave the scheduler in its normal mode.
+            let ticks = (std::f64::consts::PI / 0.12 / sim.dt).ceil() as usize;
+            for _ in 0..ticks {
+                let frame = if first.is_none() {
+                    sim.step_with_turn_group(omega, wanted).expect("turn")
+                } else {
+                    sim.step(0.0, omega).expect("turn")
+                };
+                assert!(frame.violations.is_empty());
+                assert!(frame.body.pos.dist(start) < 1e-9);
+                assert!(frame.legs.iter().filter(|leg| leg.stance).count() >= 4);
+                if first.is_none() {
+                    first = frame.active_group;
+                }
+            }
+            assert_eq!(first.as_deref(), Some(wanted));
+        }
+    }
+
+    #[test]
+    fn invalid_turn_preference_does_not_mutate_state() {
+        let mut sim = simulation();
+        let before = sim.clone();
+        assert!(sim.step_with_turn_group(0.12, "missing").is_err());
+        assert_eq!(sim, before);
+        sim.step(45.0, 0.0).expect("walk");
+        let before = sim.clone();
+        assert!(sim.step_with_turn_group(0.12, "A").is_err());
+        assert_eq!(sim, before);
     }
 
     #[test]
