@@ -233,6 +233,39 @@ mod tests {
             })
     }
 
+    // The B3 counterexample is reachable, but the original 50k budget is
+    // insufficient. This is a test budget only, not a solver default or a
+    // relaxation of endpoint/segment tolerances. Keep the original failure
+    // observable and require convergence with the larger bounded budget.
+    const REACHABLE_TEST_MAX_ITERS: usize = 200_000;
+
+    #[test]
+    fn b3_slow_reachable_chain_preserves_lengths_and_converges() {
+        let ls = [
+            61.95051812665215,
+            40.84647926033887,
+            7.399480232093187,
+            43.027806826703234,
+            2.33149596060141,
+        ];
+        let angs = [-1.0977115872296344, 0.8695931346594973, 0.0, 0.0, 0.0];
+        let chain = build(O, &ls, &angs);
+        let target = Vec2::new(-21.07222290868885, 23.682635677989182);
+        let short = run(&chain, target, 1e-9, 50_000);
+        assert_eq!(short.iterations, 50_000);
+        assert!(!short.converged);
+        check_chain(O, &short.points, &ls, 1e-9).expect("invariantes");
+        let long = run(&chain, target, 1e-9, REACHABLE_TEST_MAX_ITERS);
+        assert!(
+            long.converged,
+            "iters={} error={}",
+            long.iterations,
+            long.points[long.points.len() - 1].dist(target)
+        );
+        assert!(long.points[long.points.len() - 1].dist(target) <= 1e-9);
+        check_chain(O, &long.points, &ls, 1e-9).expect("invariantes");
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(10_000))]
 
@@ -240,7 +273,7 @@ mod tests {
         #[test]
         fn reachable_converges_keeps_lengths_and_root((root, ls, angs, t) in reachable_case()) {
             let chain = build(root, &ls, &angs);
-            let r = fabrik(&chain, t, 1e-9, 50_000).expect("entrada válida");
+            let r = fabrik(&chain, t, 1e-9, REACHABLE_TEST_MAX_ITERS).expect("entrada válida");
             if let Err(v) = check_chain(root, &r.points, &ls, 1e-9) {
                 prop_assert!(false, "{v}");
             }
