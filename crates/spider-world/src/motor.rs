@@ -153,9 +153,10 @@ impl MotorController {
         intent: MotorIntent,
     ) -> Result<FrameReport, String> {
         let requested = match intent {
-            MotorIntent::Turn { omega } if omega.is_finite() => Some(
-                omega.clamp(-self.config.max_stationary_omega, self.config.max_stationary_omega),
-            ),
+            MotorIntent::Turn { omega } if omega.is_finite() => Some(omega.clamp(
+                -self.config.max_stationary_omega,
+                self.config.max_stationary_omega,
+            )),
             MotorIntent::Walk { v, omega } if v.is_finite() && omega.is_finite() => None,
             MotorIntent::Stop => None,
             _ => return Err("comando motor não finito".into()),
@@ -181,7 +182,11 @@ impl MotorController {
             }
             if self.phase != MotorPhase::Turning {
                 if !self.ready(sim) {
-                    return self.recenter(sim, MotorPhase::PrepareTurn, self.config.max_prepare_ticks);
+                    return self.recenter(
+                        sim,
+                        MotorPhase::PrepareTurn,
+                        self.config.max_prepare_ticks,
+                    );
                 }
                 self.enter(MotorPhase::Turning);
                 self.clockwise = direction;
@@ -223,11 +228,16 @@ mod tests {
         let species = load_species(&root.join("species/generic.ron")).expect("species");
         let sim = Simulation::new(
             Body::new(Vec2::ZERO, 0.0),
-            BodyLimits { max_accel: species.nav.max_accel, max_omega: species.nav.max_omega },
+            BodyLimits {
+                max_accel: species.nav.max_accel,
+                max_omega: species.nav.max_omega,
+            },
             species.gait,
             1.0 / 60.0,
-        ).expect("sim");
-        let cfg = ron::from_str(include_str!("../../../species/motor/generic.ron")).expect("motor config");
+        )
+        .expect("sim");
+        let cfg = ron::from_str(include_str!("../../../species/motor/generic.ron"))
+            .expect("motor config");
         (MotorController::new(cfg, &sim).expect("motor"), sim)
     }
 
@@ -236,7 +246,15 @@ mod tests {
         let (mut motor, mut sim) = setup();
         let mut legacy = sim.clone();
         for _ in 0..180 {
-            let frame = motor.step(&mut sim, MotorIntent::Walk { v: 45.0, omega: 0.0 }).expect("walk");
+            let frame = motor
+                .step(
+                    &mut sim,
+                    MotorIntent::Walk {
+                        v: 45.0,
+                        omega: 0.0,
+                    },
+                )
+                .expect("walk");
             assert_eq!(frame, legacy.step(45.0, 0.0).expect("legacy"));
         }
         assert_eq!(sim, legacy);
@@ -256,13 +274,19 @@ mod tests {
                 for _ in 0..1200 {
                     let dt = sim.dt;
                     let rate = 0.3_f64.min((std::f64::consts::PI - angle) / dt);
-                    if rate <= STOP_EPS { break; }
-                    let frame = motor.step(&mut sim, MotorIntent::Turn { omega: sign * rate }).expect("turn");
+                    if rate <= STOP_EPS {
+                        break;
+                    }
+                    let frame = motor
+                        .step(&mut sim, MotorIntent::Turn { omega: sign * rate })
+                        .expect("turn");
                     assert!(frame.violations.is_empty());
                     if motor.phase() == MotorPhase::Turning {
                         let start = *stopped_at.get_or_insert(frame.body.pos);
                         assert!(frame.body.pos.dist(start) < 1e-9);
-                        if first.is_none() { first = frame.active_group.clone(); }
+                        if first.is_none() {
+                            first = frame.active_group.clone();
+                        }
                         angle += frame.body.omega.abs() * dt;
                     }
                 }
@@ -271,7 +295,9 @@ mod tests {
                 for _ in 0..300 {
                     let frame = motor.step(&mut sim, MotorIntent::Stop).expect("recover");
                     assert!(frame.violations.is_empty());
-                    if motor.phase() == MotorPhase::Walking { break; }
+                    if motor.phase() == MotorPhase::Walking {
+                        break;
+                    }
                 }
                 assert_eq!(motor.phase(), MotorPhase::Walking);
                 assert!(sim.turn_entry().max_home_error <= 1e-9);
@@ -283,17 +309,28 @@ mod tests {
     fn reversal_does_not_apply_opposite_yaw_during_active_swing() {
         let (mut motor, mut sim) = setup();
         for _ in 0..300 {
-            let frame = motor.step(&mut sim, MotorIntent::Turn { omega: 0.3 }).expect("turn");
-            if frame.active_group.is_some() { break; }
+            let frame = motor
+                .step(&mut sim, MotorIntent::Turn { omega: 0.3 })
+                .expect("turn");
+            if frame.active_group.is_some() {
+                break;
+            }
         }
         assert!(sim.turn_entry().active_group.is_some());
-        let frame = motor.step(&mut sim, MotorIntent::Turn { omega: -0.3 }).expect("reverse");
+        let frame = motor
+            .step(&mut sim, MotorIntent::Turn { omega: -0.3 })
+            .expect("reverse");
         assert_eq!(motor.phase(), MotorPhase::Recover);
         assert!(frame.body.omega.abs() <= STOP_EPS);
         let mut reversed = false;
         for _ in 0..400 {
-            let frame = motor.step(&mut sim, MotorIntent::Turn { omega: -0.3 }).expect("reverse");
-            if frame.body.omega < -STOP_EPS { reversed = true; break; }
+            let frame = motor
+                .step(&mut sim, MotorIntent::Turn { omega: -0.3 })
+                .expect("reverse");
+            if frame.body.omega < -STOP_EPS {
+                reversed = true;
+                break;
+            }
         }
         assert!(reversed);
     }
@@ -302,7 +339,9 @@ mod tests {
     fn rejected_command_preserves_state() {
         let (mut motor, mut sim) = setup();
         let before = (motor.clone(), sim.clone());
-        assert!(motor.step(&mut sim, MotorIntent::Turn { omega: f64::NAN }).is_err());
+        assert!(motor
+            .step(&mut sim, MotorIntent::Turn { omega: f64::NAN })
+            .is_err());
         assert_eq!((motor, sim), before);
     }
 }

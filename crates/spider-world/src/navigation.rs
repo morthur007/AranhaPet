@@ -15,7 +15,10 @@ fn turn_speed_threshold(config: &NavConfig) -> f64 {
 }
 
 fn turn_alignment(config: &NavConfig, legacy: f64) -> f64 {
-    config.motor.as_ref().map_or(legacy, |motor| motor.alignment_tolerance_rad)
+    config
+        .motor
+        .as_ref()
+        .map_or(legacy, |motor| motor.alignment_tolerance_rad)
 }
 
 fn turning_omega(error: f64, vel: f64, config: &NavConfig, dt: f64) -> f64 {
@@ -560,11 +563,14 @@ impl Navigator {
             self.turning_target = Some((turn_target - body.pos).angle());
             // Retomar o conector ainda desalinhado mantém a marcha limitada
             // pela curvatura por vários segundos.
-            self.turning_exit = turn_alignment(config, if self.reentering {
-                config.turn_resume_angle.min(CORNER_ALIGNMENT)
-            } else {
-                config.turn_resume_angle
-            });
+            self.turning_exit = turn_alignment(
+                config,
+                if self.reentering {
+                    config.turn_resume_angle.min(CORNER_ALIGNMENT)
+                } else {
+                    config.turn_resume_angle
+                },
+            );
         }
 
         if let Some(target_heading) = self.turning_target {

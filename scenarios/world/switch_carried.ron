@@ -66,6 +66,8 @@
         (tick: 58, kind: "Move", id: "mobile", dx: 0.0, dy: 1.666666666667),
         (tick: 59, kind: "Move", id: "mobile", dx: 0.0, dy: 1.666666666667)],
     cross_track_limit: 10.00,
-    expected_frame_delta_min: 74.5,
+    // Independent crossing oracle: 44 deltas before the body reaches y=800.
+    // tests/transport_crossing.rs also checks the exact count and distance.
+    expected_frame_delta_min: 73.333333333,
     expect_surface_switch: true,
 )
