@@ -425,11 +425,25 @@ pub fn run_scenario(
     scenario: &ScenarioFile,
     species: LoadedSpecies,
 ) -> Result<ScenarioArtifacts, String> {
+    run_scenario_observed(scenario, species, 0.0, |_, _, _, _, _| Ok(()))
+}
+
+/// Same certified runner with a read-only per-tick observer and an optional
+/// additional body extent in canonical units. The legacy call uses zero.
+pub fn run_scenario_observed(
+    scenario: &ScenarioFile,
+    species: LoadedSpecies,
+    body_extent: f64,
+    mut observe: impl FnMut(&spider_core::FrameReport, &ControlOutput, &Navigator, Option<MotorPhase>, Vec2) -> Result<(), String>,
+) -> Result<ScenarioArtifacts, String> {
+    if !body_extent.is_finite() || body_extent < 0.0 {
+        return Err("invalid body extent".into());
+    }
     let nav_config = species.nav.clone();
     nav_config.validate()?;
     let r_max = calculate_r_max(&species.gait.legs);
     let world_config: WorldConfig = scenario.world.clone().try_into()?;
-    let mut world = World::build(world_config, r_max).map_err(|error| error.to_string())?;
+    let mut world = World::build(world_config, r_max.max(body_extent)).map_err(|error| error.to_string())?;
     let body_limits = BodyLimits {
         max_accel: nav_config.max_accel,
         max_omega: nav_config.max_omega,
@@ -692,6 +706,7 @@ pub fn run_scenario(
         let frame = step_navigation(&mut simulation, &mut motor, &control)
             .map_err(|error| format!("motor/navigation tick {}: {error}", tick + 1))?;
         let motor_phase = motor.as_ref().map(MotorController::phase);
+        observe(&frame, &control, &navigator, motor_phase, applied_delta)?;
         match motor_phase {
             Some(MotorPhase::Braking) => motor_brake_ticks += 1,
             Some(MotorPhase::PrepareTurn) => motor_prepare_ticks += 1,
@@ -1204,6 +1219,16 @@ fn initial_heading_for_path(path: &[Vec2], fallback: f64) -> f64 {
 /// a cada frame: mudanças de janela são exercitadas nos cenários determinísticos
 /// `window_drag`, `window_close`, `carried_then_occluded` e `window_resize`.
 pub fn fuzz_world(seed: u64, ticks: usize, species: &LoadedSpecies) -> Result<u64, String> {
+    fuzz_world_observed(seed, ticks, species, 0.0, |_| Ok(()))
+}
+
+pub fn fuzz_world_observed(
+    seed: u64, ticks: usize, species: &LoadedSpecies, body_extent: f64,
+    mut observe: impl FnMut(&spider_core::FrameReport) -> Result<(), String>,
+) -> Result<u64, String> {
+    if !body_extent.is_finite() || body_extent < 0.0 {
+        return Err("invalid body extent".into());
+    }
     species.nav.validate()?;
     let mut rng = spider_core::rng::Pcg32::from_seed(seed);
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
@@ -1235,7 +1260,7 @@ pub fn fuzz_world(seed: u64, ticks: usize, species: &LoadedSpecies) -> Result<u6
             rail_offset: 0.0,
             margin_extra: 10.0,
         },
-        r_max,
+        r_max.max(body_extent),
     )
     .map_err(|error| error.to_string())?;
     let graph = NavigationGraph::build(&world);
@@ -1447,6 +1472,7 @@ pub fn fuzz_world(seed: u64, ticks: usize, species: &LoadedSpecies) -> Result<u6
 
         let frame = step_navigation(&mut simulation, &mut motor, &output)
             .map_err(|error| format!("motor fuzz tick {tick}: {error}"))?;
+        observe(&frame)?;
         if !frame.violations.is_empty() {
             return Err(format!(
                 "invariante da marcha no fuzz tick {tick}: {:?}; nav_state={:?}, v_des={:.6}, omega_des={:.6}, body_pos=({:.6},{:.6}), heading={:.6}, vel={:.6}, goal_s={:.6}, path={:?}",

@@ -1,0 +1,11 @@
+[package]
+name = "spider-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+spider-core = { path = "../spider-core" }
+spider-world = { path = "../spider-world" }
+serde = { version = "1.0.229", features = ["derive"] }
+ron = "0.12.3"
