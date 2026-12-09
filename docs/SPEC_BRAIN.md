@@ -1,0 +1,35 @@
+# Estágio 4 — candidato B1: cérebro canônico e integração inicial
+
+Base: `71f8c25ce9d2e7d384b98e07f19faf4dd0a2d8eb` (A2.3). O TAR de referência contém os 18 cenários e três pares de fuzz congelados, 221 testes, 180 ensaios de escala, 19 protocolos de corrida e três pares de fuzz Run. A escada de qualidade detectou a fronteira local 208,6–208,7 u/s. Run = 200 u/s; Sprint não é uma intenção. O perfil Run com giro de 0,20 rad/s permanece intacto. Nenhum golden é promovido por este candidato.
+
+## Camadas e contrato
+
+- `spider-brain`: política pura, só depende de `spider-core` entre crates internas; serde/RON já existem no workspace. `Brain::tick(&Percept) -> Result<Decision,String>` a cada tick consecutivo de 60 Hz. Decisão utility a cada 6 ticks, urgência e ameaça podem antecipar; atualização de drives, memória e ação a cada tick. `Brain::save` / `restore` persistem estado e identificam configuração incompatível. Sem I/O, relógio externo, HashMap, escala de tela ou controle de patas. RNG PCG por stream de decisão e ruído independente por entidade/tick; streams não consomem a marcha.
+- `spider-bridge::brain_host::BrainHost`: entrada de aplicação pela espécie canônica, converte estímulos em pixels na API `tick_screen`; pontos sofrem transformação afim, vetores e tamanho somente escala. `tick_canonical` é a entrada para fixtures. Lê as âncoras `eyes` e `mouth` do envelope. Não depende de `step_simulation`.
+- `spider-runtime`: pipeline congelado. O adaptador emite somente Goal (`GoTo`, `Follow`, `Face`, `Hold`) e pace (`Creep`, `Walk`, `Run`). Alterações de intenção/pace passam por Stop e repouso observado; não trocam de configuração enquanto o corpo freia. Face conserva o perfil anterior (inclusive 0,20 rad/s após Run). A tolerância de chegada precisa coincidir com a espécie; a API não finge implementar tolerância arbitrária. A rejeição de uma nova rota causa Hold e feedback Blocked.
+- `Candidate` contém `(rail,s)`, ponto canônico, associação opcional ao estímulo, custo real de A* mais conector, erro de rumo assinado para o primeiro trecho, indicação de refúgio. Consulta não altera o navegador real: usa `plan_cost` e preview em clone. Exclui intervalos abaixo do limiar de walkability. Busca em vértices e pontos médios visíveis; estímulos usam projeção do trilho. Cache a 10 Hz e em eventos. Mudanças de mundo passam pelo runtime, eventos são lidos no tick seguinte; não emitir objetivo novo sobre snapshot antigo num tick de mudança.
+- `Feedback` informa parada física, chegada, bloqueio, soltura e confirmação de captura. Uma captura é pedido associado a ID e tick, não nutrição automática. Confirmação somente no tick subsequente à solicitação correta; o ecossistema futuro deve validar e remover a presa. A distância é medida da boca pré-tick. O host suprime pedido em tick de mutação de mundo. Não há captura de mosca em voo.
+
+## Estado interno e percepção
+
+Drives em [0,1], atualização linear, energia por movimento e recuperação em repouso; seda = 1 (stub). Modulação circadiana por 24 células. Três temperamentos com mesmo esqueleto: generic, bold, shy. Todos campos numéricos registrados em `tools/spider-species`; não são reescalados silenciosamente. Pesos/taxas são candidatos iniciais, não uma calibração etológica.
+
+Campo visual: distância a eyes <= visual_radius*R, dot entre rumo unitário e direção unitária >= cos(half_fov). Vibração: intensidade multiplicada por clamp(1-dist/range), omnidirecional. Memória por ID ordenado e confiança decaindo linearmente, visitas incrementadas em chegada. Habituação = 1, valência neutra. Salience = intensidade*novidade. O estímulo fornecido pelo host pode incluir entidade fora de visão; a política só considera track/percepção para alvos.
+
+## Utility e reflexos
+
+Curvas linear, quadrática, smoothstep e degrau. Considerações em [0,1]; produto multiplicado pelo peso com compensação `c + (1-c)*c*(1-1/n)` por consideração. Zero é veto. Empate ordenado por ação; sorteio apenas entre candidatos a epsilon do melhor, controlado por impulsivity. Dwell e bloqueio A→B→A em janela curta para ações normais, compromisso aditivo, duração máxima. Reflexo ignora dwell; ameaça é proximidade * intensidade * movimento de aproximação (ou vibração); histerese de liberação. Refúgio exige afastamento da ameaça e ETA menor que chegada estimada; caso contrário Freeze. Soltura de suporte inicia fuga/reentrada se houver rota e mantém a fuga após a borda do evento. Falha de rota inicia Hold. O custo de giro é estimativa de decisão, não certificação: ângulo/taxa + overhead configurável; Run acrescenta tempo de aceleração medido e uma reserva de frenagem se já em movimento. A2.3 mediu 109,45 u de freio e 1,1167 s de aceleração em reta a 200; a recuperação rotacional de 0,78 s é apenas estimativa histórica e será calibrada no MotorModel. A direção inicial é usada; não é ETA exato de uma rota com vários cantos.
+
+## Ações candidatas
+
+Rest procura refúgio e Hold; Explore seleciona trilho pouco visitado e objetivo; Observe Face→Hold; Investigate aproxima em Creep→Face→Hold; Flee GoTo Run→Hold; Freeze e Groom Hold; Hunt aproxima Run→Stalk Creep→Strike Run→Eat Hold. O tamanho da presa em u/R veto acima do máximo. Movimento livre e salto não existem. Atualização de alvo a cada mudança de fase/chegada ou intervalo de dwell; isso é conservador e pode ser lento para presas móveis. As ações têm fases persistentes, mas ainda não possuem um protocolo genérico start/tick/abort com resultado público separado de `Decision`/`Feedback`. Não há ecossistema autônomo neste candidato.
+
+## Gates e telemetria
+
+O host checa invariantes do frame e envelope, caminho, zona segura, distância/transporte, alcance, pés em stance e velocidade de pé, flapping, margem de 8 u e ausência de clamps. Falha interrompe o host, sem tentativa de mascarar/continuar. A margem é medida por todos os segmentos dos pares vizinhos. Cenários de desenvolvimento não mudam os hashes antigos.
+
+`cargo fmt --all` antes do commit final. `bash tools/run_brain_checks.sh` executa registry, todos os gates A0–A2.3 existentes, doze sondas real-motor (quatro estímulos em três temperamentos: mosca pousada, cursor rápido, cursor lento, quiet) e etograma/trace em CSV/SVG. Testes unitários de curvas, FOV/memória, reflexo, razão de tamanho, confirmação de captura, serialização, determinismo, consulta real de rota, ponte afim, janela pequena, captura integrada e release. Os gates propostos NÃO estão aprovados até execução local Rust; nenhuma métrica sintética é resultado físico.
+
+## Próximo checkpoint
+
+Depois de validar este candidato: revisar os traces e corrigir divergências sem relaxar limites; completar ação `Follow`/patrulha, interceptação e perda de alvo; `spider-eco` (formiga/mosca, spawn e captura validados), eventos de abertura/oclusão/reentrada e movimento de presa; MotorModel diferencial calibrado, roteiros espelhados/escala/temperamentos, watchdog/no flapping e soaks 1 h real / 24 h abstrato. Visualização de FOV e mapa de rastros ainda pendentes. Este commit não congela o Estágio 4 nem aprova snapshot do 3.1; nenhum arquivo mecânico congelado é alterado.
