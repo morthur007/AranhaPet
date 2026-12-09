@@ -128,6 +128,23 @@ pub fn run_scenario_observed_with_body(
     species: LoadedSpecies,
     body_extent: f64,
     drawing: Option<&spider_world::render::BodyDrawing<'_>>,
+    observe: impl FnMut(
+        &spider_core::FrameReport,
+        &ControlOutput,
+        &Navigator,
+        Option<MotorPhase>,
+        Vec2,
+    ) -> Result<(), String>,
+) -> Result<ScenarioArtifacts, String> {
+    run_scenario_with_driver(scenario, species, body_extent, drawing, observe, crate::transaction::legacy_tick)
+}
+
+/// Run the same canonical scenario checks with an explicit tick driver.
+pub fn run_scenario_with_driver(
+    scenario: &ScenarioFile,
+    species: LoadedSpecies,
+    body_extent: f64,
+    drawing: Option<&spider_world::render::BodyDrawing<'_>>,
     mut observe: impl FnMut(
         &spider_core::FrameReport,
         &ControlOutput,
@@ -135,6 +152,7 @@ pub fn run_scenario_observed_with_body(
         Option<MotorPhase>,
         Vec2,
     ) -> Result<(), String>,
+    mut driver: impl FnMut(&mut Runtime, crate::transaction::TickContext<'_>) -> Result<RuntimeFrame, String>,
 ) -> Result<ScenarioArtifacts, String> {
     if !body_extent.is_finite() || body_extent < 0.0 {
         return Err("invalid body extent".into());
@@ -277,14 +295,14 @@ pub fn run_scenario_observed_with_body(
             world_update,
             support_before_control: before_control,
             support_transferred: surface_switched_this_tick,
-        } = runtime.tick(
-            &mut simulation,
-            &mut navigator,
-            &mut world,
-            &mut graph,
-            &nav_config,
-            &changes,
-        )?;
+        } = driver(&mut runtime, crate::transaction::TickContext {
+            sim: &mut simulation,
+            nav: &mut navigator,
+            world: &mut world,
+            graph: &mut graph,
+            config: &nav_config,
+            changes: &changes,
+        })?;
         let applied_delta = world_update.delta;
         let tick_had_frame_delta = world_update.carried;
         frame_delta_distance += world_update.distance;
@@ -890,11 +908,28 @@ pub fn fuzz_with_pace(
     species: &LoadedSpecies,
     body_extent: f64,
     pace: Option<crate::Pace>,
+    observe: impl FnMut(
+        &Simulation,
+        &spider_core::FrameReport,
+        &ControlOutput,
+    ) -> Result<(), String>,
+) -> Result<u64, String> {
+    fuzz_with_driver(seed, ticks, species, body_extent, pace, observe, crate::transaction::legacy_tick)
+}
+
+/// Run the existing deterministic fuzz with an explicit tick driver.
+pub fn fuzz_with_driver(
+    seed: u64,
+    ticks: usize,
+    species: &LoadedSpecies,
+    body_extent: f64,
+    pace: Option<crate::Pace>,
     mut observe: impl FnMut(
         &Simulation,
         &spider_core::FrameReport,
         &ControlOutput,
     ) -> Result<(), String>,
+    mut driver: impl FnMut(&mut Runtime, crate::transaction::TickContext<'_>) -> Result<RuntimeFrame, String>,
 ) -> Result<u64, String> {
     if !body_extent.is_finite() || body_extent < 0.0 {
         return Err("invalid body extent".into());
@@ -1113,14 +1148,14 @@ pub fn fuzz_with_pace(
             unsafe_path_point,
             support_before_control: before_control,
             ..
-        } = runtime.tick(
-            &mut simulation,
-            &mut navigator,
-            &mut world,
-            &mut graph,
-            &species.nav,
-            &[],
-        )?;
+        } = driver(&mut runtime, crate::transaction::TickContext {
+            sim: &mut simulation,
+            nav: &mut navigator,
+            world: &mut world,
+            graph: &mut graph,
+            config: &species.nav,
+            changes: &[],
+        })?;
         check_no_support_flapping(
             &mut support_history,
             &before_control,

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod scenario;
+pub mod transaction;
 mod world_input;
 
 pub use world_input::{SupportTransition, WorldInput, WorldUpdate};
@@ -92,6 +93,7 @@ pub fn running_config(config: &NavConfig, sim: &Simulation) -> Option<NavConfig>
     Some(expected)
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Runtime {
     motor: Option<MotorController>,
     pace: Option<Pace>,
