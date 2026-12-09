@@ -115,12 +115,11 @@ impl SpatialRuntime {
                     ));
                 }
                 let gap = check_body_clearance(&pose)?;
-                state.body_clearance = Some(state.body_clearance.map_or(gap, |previous| {
-                    BodyClearance {
+                state.body_clearance =
+                    Some(state.body_clearance.map_or(gap, |previous| BodyClearance {
                         min_leg_gap: previous.min_leg_gap.min(gap.min_leg_gap),
                         min_floor_gap: previous.min_floor_gap.min(gap.min_floor_gap),
-                    }
-                }));
+                    }));
                 state
                     .audit
                     .observe(&pose, limits, dt, &mut std::io::sink())?;

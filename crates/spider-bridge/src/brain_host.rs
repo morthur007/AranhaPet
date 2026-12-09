@@ -142,7 +142,9 @@ impl BrainHost {
             return Err("spatial mode requires a fresh host".into());
         }
         self.spatial = Some(crate::spatial_runtime::SpatialRuntime::new(
-            &self.species, anatomy, limits,
+            &self.species,
+            anatomy,
+            limits,
         )?);
         Ok(self)
     }
@@ -157,17 +159,20 @@ impl BrainHost {
         if self.failed {
             return Err("host halted after failed tick".into());
         }
-        self.spatial.as_mut().ok_or("spatial mode disabled")?.resume(
-            &mut self.runtime,
-            spider_runtime::transaction::TickContext {
-                sim: &mut self.sim,
-                nav: &mut self.nav,
-                world: &mut self.world,
-                graph: &mut self.graph,
-                config: &self.config,
-                changes: &[],
-            },
-        )?;
+        self.spatial
+            .as_mut()
+            .ok_or("spatial mode disabled")?
+            .resume(
+                &mut self.runtime,
+                spider_runtime::transaction::TickContext {
+                    sim: &mut self.sim,
+                    nav: &mut self.nav,
+                    world: &mut self.world,
+                    graph: &mut self.graph,
+                    config: &self.config,
+                    changes: &[],
+                },
+            )?;
         self.cached.clear();
         self.feedback.blocked = false;
         Ok(())
@@ -663,14 +668,17 @@ impl BrainHost {
             let blocked = disposition != spider_runtime::transaction::TickDisposition::Requested;
             (frame, blocked)
         } else {
-            (self.runtime.tick(
-                &mut self.sim,
-                &mut self.nav,
-                &mut self.world,
-                &mut self.graph,
-                &self.config,
-                changes,
-            )?, false)
+            (
+                self.runtime.tick(
+                    &mut self.sim,
+                    &mut self.nav,
+                    &mut self.world,
+                    &mut self.graph,
+                    &self.config,
+                    changes,
+                )?,
+                false,
+            )
         };
         if spatial_blocked {
             decision.capture = None;
@@ -681,7 +689,9 @@ impl BrainHost {
         self.feedback = Feedback {
             stopped,
             arrived: active_matches && frame.control.state == NavState::Arrived,
-            blocked: spatial_blocked || rejected || (active_matches && frame.control.state == NavState::Blocked),
+            blocked: spatial_blocked
+                || rejected
+                || (active_matches && frame.control.state == NavState::Blocked),
             support_released: self.runtime.events().contains(&NavEvent::SupportReleased),
             captured: None,
         };

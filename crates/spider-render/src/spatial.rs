@@ -48,7 +48,9 @@ pub fn render_spatial_svg(frame: &Frame3D) -> String {
         let _=write!(svg,"<line x1=\"{x1:.4}\" y1=\"{y1:.4}\" x2=\"{x2:.4}\" y2=\"{y2:.4}\" stroke=\"#634d3d\" stroke-width=\"{}\" stroke-linecap=\"round\"/><line x1=\"{x1:.4}\" y1=\"{y1:.4}\" x2=\"{x2:.4}\" y2=\"{y2:.4}\" stroke=\"#a88a69\" stroke-width=\"{}\" stroke-linecap=\"round\"/>",2.0*r,r);
     }
     let (x, y) = project(origin);
-    let a = frame.body.transform(spider_core::biomechanics::ABDOMEN_CENTER);
+    let a = frame
+        .body
+        .transform(spider_core::biomechanics::ABDOMEN_CENTER);
     let (xa, ya) = project(a);
     let angle = frame.body.yaw.to_degrees();
     let abdomen_angle = (frame.body.yaw + frame.body.abdomen_yaw).to_degrees();

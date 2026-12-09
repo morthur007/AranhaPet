@@ -26,8 +26,14 @@ fn multiply(p: Vec3, r: Vec3) -> Vec3 {
 /// Transform the normal back into physical coordinates before subtracting
 /// the capsule radius. This is a lower bound, not a signed Euclidean distance.
 pub fn capsule_ellipsoid_gap(a: Vec3, b: Vec3, radius: f64, radii: Vec3) -> Option<f64> {
-    if !a.is_finite() || !b.is_finite() || !radius.is_finite() || radius < 0.0
-        || !radii.is_finite() || radii.x <= 0.0 || radii.y <= 0.0 || radii.z <= 0.0
+    if !a.is_finite()
+        || !b.is_finite()
+        || !radius.is_finite()
+        || radius < 0.0
+        || !radii.is_finite()
+        || radii.x <= 0.0
+        || radii.y <= 0.0
+        || radii.z <= 0.0
     {
         return None;
     }
@@ -57,18 +63,27 @@ fn inverse_rotate(p: Vec3, roll: f64, pitch: f64, yaw: f64) -> Vec3 {
 pub fn check_body_clearance(frame: &Frame3D) -> Result<BodyClearance, String> {
     let body = frame.body;
     let local = |p| inverse_rotate(p - body.origin, body.roll, body.pitch, body.yaw);
-    let abdomen_local = |p| inverse_rotate(p - ABDOMEN_CENTER, 0.0, body.abdomen_pitch, body.abdomen_yaw);
+    let abdomen_local = |p| {
+        inverse_rotate(
+            p - ABDOMEN_CENTER,
+            0.0,
+            body.abdomen_pitch,
+            body.abdomen_yaw,
+        )
+    };
     let up = inverse_rotate(Vec3::UP, body.roll, body.pitch, body.yaw);
     let abd_up = inverse_rotate(up, 0.0, body.abdomen_pitch, body.abdomen_yaw);
-    let floor = (body.origin.z - multiply(up, PROSOMA_RADII).len()).min(
-        body.transform(ABDOMEN_CENTER).z - multiply(abd_up, ABDOMEN_RADII).len(),
-    );
+    let floor = (body.origin.z - multiply(up, PROSOMA_RADII).len())
+        .min(body.transform(ABDOMEN_CENTER).z - multiply(abd_up, ABDOMEN_RADII).len());
     if !floor.is_finite() || floor < -EPS {
         return Err(format!("body floor tick {}: {floor:.9}", frame.tick));
     }
     let mut minimum = f64::INFINITY;
     for leg in &frame.legs {
-        let g = leg.geometry.as_ref().map_err(|e| format!("body gate {}: {e:?}", leg.name))?;
+        let g = leg
+            .geometry
+            .as_ref()
+            .map_err(|e| format!("body gate {}: {e:?}", leg.name))?;
         for (i, pair) in g.joints.windows(2).enumerate() {
             let (a, b) = (local(pair[0]), local(pair[1]));
             let r = leg.anatomy.radii[i];
@@ -76,18 +91,27 @@ pub fn check_body_clearance(frame: &Frame3D) -> Result<BodyClearance, String> {
             let end = divide(b, PROSOMA_RADII);
             let prosoma_gap = if i == 0 {
                 if start.len() > 1.0 + EPS || start.dot(end - start) <= 0.0 {
-                    return Err(format!("invalid coxa attachment {} tick {}", leg.name, frame.tick));
+                    return Err(format!(
+                        "invalid coxa attachment {} tick {}",
+                        leg.name, frame.tick
+                    ));
                 }
                 // The distal sphere must already be outside the prosoma.
                 capsule_ellipsoid_gap(b, b, r, PROSOMA_RADII)
             } else {
                 capsule_ellipsoid_gap(a, b, r, PROSOMA_RADII)
             };
-            let abdomen_gap = capsule_ellipsoid_gap(abdomen_local(a), abdomen_local(b), r, ABDOMEN_RADII);
+            let abdomen_gap =
+                capsule_ellipsoid_gap(abdomen_local(a), abdomen_local(b), r, ABDOMEN_RADII);
             for (part, gap) in [("prosoma", prosoma_gap), ("abdomen", abdomen_gap)] {
-                let gap = gap.ok_or_else(|| format!("indeterminate {part} clearance {} segment {i}", leg.name))?;
+                let gap = gap.ok_or_else(|| {
+                    format!("indeterminate {part} clearance {} segment {i}", leg.name)
+                })?;
                 if gap <= EPS {
-                    return Err(format!("body {part} {} segment {i} tick {} gap {gap:.9}", leg.name, frame.tick));
+                    return Err(format!(
+                        "body {part} {} segment {i} tick {} gap {gap:.9}",
+                        leg.name, frame.tick
+                    ));
                 }
                 minimum = minimum.min(gap);
             }
@@ -96,7 +120,10 @@ pub fn check_body_clearance(frame: &Frame3D) -> Result<BodyClearance, String> {
     if frame.legs.len() != 8 || !minimum.is_finite() {
         return Err("body gate requires eight valid legs".into());
     }
-    Ok(BodyClearance { min_leg_gap: minimum, min_floor_gap: floor })
+    Ok(BodyClearance {
+        min_leg_gap: minimum,
+        min_floor_gap: floor,
+    })
 }
 
 #[cfg(test)]
