@@ -6,6 +6,7 @@ pub mod eco_host;
 pub mod envelope;
 pub mod fixture;
 pub mod invariants;
+pub mod motor_model;
 pub mod preview;
 pub mod scale;
 pub mod species;
