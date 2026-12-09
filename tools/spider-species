@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Strict, lossless numeric-leaf registry for the project's RON dialect.
+
+Deliberately does not deserialize enum-bearing RON through JSON: that loses
+variant information. Unsupported syntax fails closed rather than being guessed.
+"""
+import argparse
+import math
+import random
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TOKEN = re.compile(r'\s+|//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'
+                   r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|'
+                   r'[A-Za-z_][A-Za-z_0-9]*|[():,\[\]]', re.S)
+NUMBER = re.compile(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z')
+IDENT = re.compile(r'[A-Za-z_][A-Za-z_0-9]*\Z')
+
+class Ron:
+    def __init__(self, source):
+        self.source = source
+        self.tokens = []
+        self.leaves = []
+        pos = 0
+        while pos < len(source):
+            match = TOKEN.match(source, pos)
+            if not match:
+                raise ValueError(f'unsupported RON token at byte {pos}')
+            value = match.group()
+            if not (value.isspace() or value.startswith(('//', '/*'))):
+                self.tokens.append((value, pos, match.end()))
+            pos = match.end()
+        self.i = 0
+        self.value = self.read(())
+        if self.i != len(self.tokens):
+            raise ValueError('trailing RON tokens')
+
+    def peek(self, ahead=0):
+        i = self.i + ahead
+        return self.tokens[i][0] if i < len(self.tokens) else None
+
+    def take(self, expected=None):
+        if self.i >= len(self.tokens):
+            raise ValueError('unexpected end of RON')
+        token = self.tokens[self.i]
+        self.i += 1
+        if expected is not None and token[0] != expected:
+            raise ValueError(f'expected {expected}, got {token[0]}')
+        return token
+
+    def read(self, path):
+        token, start, end = self.take()
+        if NUMBER.fullmatch(token):
+            value = float(token)
+            if not math.isfinite(value):
+                raise ValueError(f'nonfinite numeric leaf {path}')
+            self.leaves.append((path, start, end, value))
+            return value
+        if token in ('(', '['):
+            close = ')' if token == '(' else ']'
+            fields = token == '(' and self.peek(1) == ':'
+            result = {} if fields else []
+            while self.peek() != close:
+                if fields:
+                    key = self.take()[0]
+                    if not IDENT.fullmatch(key) or key in result:
+                        raise ValueError(f'invalid/duplicate field {key}')
+                    self.take(':')
+                    result[key] = self.read(path + (key,))
+                else:
+                    result.append(self.read(path + ('*',)))
+                if self.peek() != close:
+                    self.take(',')
+            self.take(close)
+            return result
+        if IDENT.fullmatch(token):
+            if token in ('NaN', 'inf', 'Infinity'):
+                raise ValueError('nonfinite RON value')
+            if self.peek() == '(':
+                # Some(T) is transparent; other variants contain named fields.
+                if token == 'Some':
+                    self.take('(')
+                    result = self.read(path)
+                    if self.peek() == ',':
+                        self.take(',')
+                    self.take(')')
+                    return result
+                return self.read(path)
+            return token
+        if token.startswith('"'):
+            return token
+        raise ValueError(f'unexpected token {token}')
+
+# L: length; V: speed; A: acceleration; I: invariant; P: physical screen length,
+# which must not change when normalizing the canonical species.
+REGISTRY = {}
+def register(category, dimension, *paths):
+    for path in paths:
+        key = (category, tuple(path.split('.')))
+        if key in REGISTRY:
+            raise AssertionError(f'duplicate registry key {key}')
+        REGISTRY[key] = dimension
+
+register('species', 'L', 'body_contour.half_length', 'body_contour.half_width',
+         'legs.*.hip.*', 'legs.*.home.*', 'legs.*.l1', 'legs.*.l2', 'legs.*.step_threshold',
+         'gait.k', 'gait.h_max', 'gait.emergency_margin', 'gait.settle_threshold',
+         'nav.nav_ld_min', 'nav.nav_ld_max', 'nav.vertex_tol', 'nav.goal_tolerance', 'nav.attach_dist',
+         'envelope.parts.*.polygon.*.*', 'envelope.com_offset.*', 'envelope.anchors.eyes.*',
+         'envelope.anchors.mouth.*', 'envelope.anchors.spinneret.*', 'envelope.body_clearance')
+register('species', 'V', 'nav.v_cruise', 'nav.v_giro_max', 'nav.max_frame_speed', 'gait.max_foot_speed')
+register('species', 'A', 'nav.max_accel')
+register('species', 'I', 'nav.nav_k_ld', 'nav.vertex_turn_angle', 'nav.turn_stop_angle',
+         'nav.turn_resume_angle', 'nav.max_omega', 'nav.gait_yaw_rate', 'gait.foot_lookahead',
+         'gait.swing_dur_min', 'gait.swing_dur_max', 'gait.cooldown_ticks',
+         'nav.support_switch.exit_radius_factor', 'nav.support_switch.min_dwell_ticks', 'size.time_scale')
+register('species', 'P', 'size.reach_px')
+register('yaw', 'V', 'moving.*.speed')
+register('yaw', 'I', 'yaw_rate_stationary_cw', 'yaw_rate_stationary_ccw', 'yaw_rate_moving_max',
+         'moving.*.cw', 'moving.*.ccw')
+register('motor', 'L', 'prepare_home_tolerance')
+register('motor', 'I', 'max_prepare_ticks', 'max_recover_ticks', 'max_stationary_omega', 'alignment_tolerance_rad')
+register('support', 'I', 'exit_radius_factor', 'min_dwell_ticks')
+register('canon', 'L', 'r_canon')
+for cat, prefix in [('layout', ''), ('world', 'world.')]:
+    register(cat, 'L', *(prefix + p for p in ['screen.min.x', 'screen.min.y', 'screen.max.x', 'screen.max.y',
+             'windows.*.rect.min.x', 'windows.*.rect.min.y', 'windows.*.rect.max.x', 'windows.*.rect.max.y',
+             'rail_offset', 'margin_extra']))
+    register(cat, 'I', prefix + 'windows.*.z')
+register('world', 'L', 'start.x', 'start.y', 'command.s', 'actions.*.dx', 'actions.*.dy',
+         'actions.*.rect.min.x', 'actions.*.rect.min.y', 'actions.*.rect.max.x', 'actions.*.rect.max.y',
+         'cross_track_limit', 'expected_frame_delta_min')
+register('world', 'I', 'heading', 'ticks', 'command.dir', 'actions.*.tick')
+register('walk', 'L', 'body.pos.*')
+register('walk', 'A', 'body.max_accel')
+register('walk', 'V', 'commands.*.v')
+register('walk', 'I', 'dt', 'ticks', 'body.heading', 'body.max_omega', 'commands.*.from_tick',
+         'commands.*.until_tick', 'commands.*.omega')
+register('ik', 'L', 'root.*', 'target.*', 'surfaces.*.*.*', 'kind.l1', 'kind.l2', 'kind.lengths.*', 'kind.tolerance')
+register('ik', 'I', 'orbit', 'kind.angles_deg.*', 'kind.max_iters')
+
+def category(path):
+    parts = path.parts
+    if 'species' in parts:
+        if path.name == 'canon.ron': return 'canon'
+        if path.parent.name == 'yaw': return 'yaw'
+        if path.parent.name in ('motor', 'turn'): return 'motor'
+        if path.parent.name == 'navigation': return 'support'
+        return 'species'
+    if 'layouts' in parts: return 'layout'
+    if 'scenarios' in parts:
+        return {'world': 'world', 'walk': 'walk', 'ik': 'ik', 'fabrik': 'ik'}[path.parent.name]
+    raise ValueError(f'unknown RON family: {path}')
+
+def leaves(ron, cat):
+    for path, start, end, value in ron.leaves:
+        dim = REGISTRY.get((cat, path))
+        if dim is None:
+            raise ValueError(f'unregistered numeric leaf: {cat}.{ ".".join(path)}')
+        yield dim, start, end, value
+
+def scale_text(source, cat, factor):
+    if not math.isfinite(factor) or factor <= 0:
+        raise ValueError('invalid normalization factor')
+    parsed = Ron(source)
+    edits = []
+    for dim, start, end, value in leaves(parsed, cat):
+        if dim in ('L', 'V', 'A') and factor != 1.0:
+            result = value * factor
+            if not math.isfinite(result) or (value != 0 and result == 0):
+                raise ValueError('normalization overflow/underflow')
+            edits.append((start, end, repr(result)))
+    for start, end, value in reversed(edits):
+        source = source[:start] + value + source[end:]
+    return source
+
+def reach(parsed):
+    legs = parsed.value['legs']
+    if not legs or any(leg['l1'] <= 0 or leg['l2'] <= 0 for leg in legs):
+        raise ValueError('invalid leg reach')
+    result = max(math.hypot(*leg['hip']) + leg['l1'] + leg['l2'] for leg in legs)
+    if not math.isfinite(result) or result <= 0:
+        raise ValueError('invalid R_max')
+    return result
+
+def canon():
+    return Ron((ROOT / 'species/canon.ron').read_text()).value['r_canon']
+
+def normalize(source, scale_all):
+    parsed = Ron(source)
+    list(leaves(parsed, 'species'))
+    radius = reach(parsed)
+    reference = canon()
+    if abs(radius / reference - 1) <= 1e-12:
+        factor = 1.0
+    elif scale_all:
+        factor = reference / radius
+    else:
+        raise ValueError(f'noncanonical R_max={radius}; use --scale-all')
+    return scale_text(source, 'species', factor), factor
+
+def coverage():
+    paths = sorted(p for family in ('species', 'layouts', 'scenarios') for p in (ROOT / family).rglob('*.ron'))
+    count = sum(len(list(leaves(Ron(p.read_text()), category(p)))) for p in paths)
+    print(f'coverage: {len(paths)} RON, {count} numeric leaves')
+
+def selftest():
+    coverage()
+    source = (ROOT / 'species/generic.ron').read_text()
+    baseline = Ron(source)
+    assert abs(reach(baseline) / canon() - 1) <= 1e-12
+    rng = random.Random(3101)
+    for factor in [0.1, 3, 1] + [10 ** rng.uniform(-5, 5) for _ in range(1000)]:
+        foreign = scale_text(source, 'species', factor)
+        restored, _ = normalize(foreign, True)
+        for a, b in zip(Ron(restored).leaves, baseline.leaves, strict=True):
+            assert a[0] == b[0] and math.isclose(a[3], b[3], rel_tol=1e-12, abs_tol=1e-15), (factor, a, b)
+        assert normalize(restored, True)[0] == restored
+    try:
+        scale_text('(nav: (unknown: 7.0))', 'species', 2)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('unknown numeric field accepted')
+    print('normalization: 1003 factors, idempotence, unknown leaf rejection PASS')
+
+def main():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('coverage')
+    sub.add_parser('selftest')
+    norm = sub.add_parser('normalize')
+    norm.add_argument('source', type=Path)
+    norm.add_argument('--scale-all', action='store_true')
+    norm.add_argument('--output', type=Path)
+    args = parser.parse_args()
+    if args.command == 'coverage': coverage(); return
+    if args.command == 'selftest': selftest(); return
+    source = args.source.resolve()
+    normalized, factor = normalize(source.read_text(), args.scale_all)
+    print(f'factor={factor:.17g}, R_max={reach(Ron(normalized)):.17g}')
+    if args.scale_all and args.output is None:
+        raise ValueError('--scale-all requires --output (never overwrite source)')
+    if args.output:
+        target = args.output.resolve()
+        outputs = [(target, normalized)]
+        for family, cat in [('yaw', 'yaw'), ('turn', 'motor'), ('motor', 'motor')]:
+            sibling = source.parent / family / source.name
+            if sibling.is_file():
+                outputs.append((target.parent / family / target.name,
+                                scale_text(sibling.read_text(), cat, factor)))
+        if any(p.exists() for p, _ in outputs):
+            raise ValueError('output already exists; refusing overwrite')
+        for p, data in outputs:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(data)
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, KeyError, OSError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        sys.exit(1)
