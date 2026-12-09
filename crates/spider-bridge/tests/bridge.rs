@@ -277,3 +277,45 @@ fn source_loader_accepts_size_and_exclusive_envelope() {
         .expect_err("time scale")
         .contains("time_scale"));
 }
+
+#[test]
+fn window_motion_distinguishes_deltas_from_rectangle_points() {
+    use spider_bridge::ScreenWorldInput;
+    use spider_runtime::WorldInput;
+
+    let scale = Scale::new(
+        0.5,
+        ScreenVec2::new(17.0, -11.0),
+        1.0,
+        screen(0.5),
+        10.0,
+        0.0,
+    )
+    .expect("scale");
+    let id = "main".to_string();
+    let moved = scale.world_input_to_canon(ScreenWorldInput::Move {
+        id: id.clone(),
+        delta: ScreenVec2::new(2.5, -1.5),
+    });
+    assert_eq!(
+        moved,
+        Ok(WorldInput::Move {
+            id: id.clone(),
+            delta: Vec2::new(5.0, -3.0)
+        })
+    );
+    let resized = scale.world_input_to_canon(ScreenWorldInput::Resize {
+        id: id.clone(),
+        rect: ScreenRect {
+            min: ScreenVec2::new(67.0, 39.0),
+            max: ScreenVec2::new(117.0, 89.0),
+        },
+    });
+    assert_eq!(
+        resized,
+        Ok(WorldInput::Resize {
+            id,
+            rect: Rect::new(Vec2::new(100.0, 100.0), Vec2::new(200.0, 200.0)).unwrap()
+        })
+    );
+}

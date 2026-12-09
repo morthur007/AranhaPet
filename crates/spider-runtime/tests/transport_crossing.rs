@@ -1,6 +1,6 @@
 //! The crossing fixture's oracle is the discrete Body update, not a fitted threshold.
 use spider_core::{Body, BodyLimits, Vec2};
-use spider_world::{load_scenario, load_species, run_scenario};
+use spider_runtime::scenario::{load_scenario, load_species, run_scenario};
 use std::path::Path;
 
 #[test]

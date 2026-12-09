@@ -1,0 +1,18 @@
+[package]
+name = "spider-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "spider-world"
+path = "src/main.rs"
+
+[dependencies]
+spider-render = { path = "../spider-render" }
+ron = "0.12.3"
+spider-core = { path = "../spider-core" }
+spider-world = { path = "../spider-world" }
+
+[dev-dependencies]
+proptest = "1"

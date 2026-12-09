@@ -160,3 +160,6 @@ o núcleo original continua invariável.
 Ver `docs/ESTAGIO3_1.md`, `SCALE_AUDIT.md`, `NAV_CONTRACT.md`.
 Validação experimental pendente; não alterar goldens.
 EOF
+## Estágio 4 · preparação
+
+O pipeline de janela, navegação e locomoção agora reside em `spider-runtime`. A fronteira de escala entrega mudanças em unidades canônicas. A fachada fornece custo de rota, eventos por tick, pace e estado de repouso para o futuro cérebro. `Run` permanece bloqueado pelo gate de corrida. Consulte `docs/ESTAGIO4.md` para a execução, resultados e pendências.

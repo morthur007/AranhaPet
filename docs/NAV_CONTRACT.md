@@ -1,6 +1,6 @@
 # NAV_CONTRACT — interface entre comportamento, navegação e motor
 
-**Estado:** documentação pré-Estágio 4; nenhuma alteração de implementação autorizada por este documento.
+**Estado:** contrato histórico da baseline. A fachada implementada está em [ESTAGIO4.md](ESTAGIO4.md).
 **Baseline auditada:** `4a7707eaa5752fa9088658e481cfa34b65291374`, `morthur007/AranhaPet`.
 **Convenções:** x/y em unidades lineares do mundo (hoje px), y para baixo; heading/omega em rad/rad·s⁻¹, sentido positivo horário; `dt = 1/60 s` nos cenários certificados. `s` em um trilho é comprimento de arco, não coordenada normalizada. `path_s` refere-se à polilinha da rota atual, não ao `s` do trilho.
 

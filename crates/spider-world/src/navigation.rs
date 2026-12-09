@@ -142,6 +142,11 @@ impl NavConfig {
     }
 }
 
+/// Signed shortest rotation toward a world point, in radians.
+pub fn signed_heading_error(body: Body, target: Vec2) -> f64 {
+    wrap_pi((target - body.pos).angle() - body.heading)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum NavCommand {
     Goal { rail: String, s: f64 },
@@ -179,7 +184,7 @@ pub struct ControlOutput {
 }
 
 impl ControlOutput {
-    fn stopped(state: NavState) -> Self {
+    pub fn stopped(state: NavState) -> Self {
         Self {
             v_des: 0.0,
             omega_des: 0.0,
@@ -319,15 +324,12 @@ impl Navigator {
         self.issue_with_graph(world, &graph, body_pos, command, config)
     }
 
-    pub fn issue_with_graph(
-        &mut self,
+    fn route_start(
+        &self,
         world: &World,
-        graph: &NavigationGraph,
         body_pos: Vec2,
-        command: NavCommand,
         config: &NavConfig,
-    ) -> Result<(), String> {
-        config.validate()?;
+    ) -> (Option<RailProjection>, Option<RailProjection>) {
         let attached_start = match &self.support {
             SupportFrame::Surface(id) => {
                 let rail = format!("window:{id}");
@@ -342,6 +344,44 @@ impl Navigator {
             .occluded_support
             .as_deref()
             .and_then(|rail| nearest_visible_projection_excluding(world, body_pos, rail));
+        (attached_start, alternate_start)
+    }
+
+    /// Uses the same temporary graph attachments as issuing the goal.
+    /// The initial connector from the body to the visible rail is excluded.
+    pub fn plan_cost(
+        &self,
+        world: &World,
+        graph: &NavigationGraph,
+        body_pos: Vec2,
+        rail: &str,
+        s: f64,
+        config: &NavConfig,
+    ) -> Option<f64> {
+        let (attached, alternate) = self.route_start(world, body_pos, config);
+        plan_goal(
+            world,
+            graph,
+            body_pos,
+            rail,
+            s,
+            attached.as_ref().or(alternate.as_ref()),
+        )
+        .ok()?
+        .graph_path
+        .map(|path| path.total_cost)
+    }
+
+    pub fn issue_with_graph(
+        &mut self,
+        world: &World,
+        graph: &NavigationGraph,
+        body_pos: Vec2,
+        command: NavCommand,
+        config: &NavConfig,
+    ) -> Result<(), String> {
+        config.validate()?;
+        let (attached_start, alternate_start) = self.route_start(world, body_pos, config);
         let route_start = attached_start.as_ref().or(alternate_start.as_ref());
         self.pending_transfers.clear();
         self.command = command.clone();
@@ -609,7 +649,7 @@ impl Navigator {
             precise_corner(path.points[index]) && body.pos.dist(path.points[index]) <= capture
         });
 
-        let initial_error = wrap_pi((turn_target - body.pos).angle() - body.heading);
+        let initial_error = signed_heading_error(body, turn_target);
         if self.turning_target.is_none()
             && !at_precise_corner
             && initial_error.abs() > config.turn_stop_angle
@@ -734,7 +774,7 @@ impl Navigator {
         // Quando um vértice duro ou o fim do caminho limita o alvo, Ld efetivo
         // é o arco realmente percorrido até esse alvo, não a distância nominal.
         let nav_ld = (target_s - projection.s).max(EPS);
-        let alpha = wrap_pi((target - body.pos).angle() - body.heading);
+        let alpha = signed_heading_error(body, target);
         let curvature = pure_pursuit_curvature(alpha, nav_ld);
         let yaw_limit = config
             .yaw_table
@@ -797,7 +837,11 @@ impl Navigator {
 
     /// Comprimento do conector inicial corpo→trilho quando há reentrada, inclusive abaixo de attach_dist.
     #[must_use]
-    pub(crate) fn reentry_connector_len(&self) -> f64 {
+    pub fn transfer_count(&self) -> u64 {
+        self.transfer_count
+    }
+
+    pub fn reentry_connector_len(&self) -> f64 {
         self.reentry_connector_len
     }
 

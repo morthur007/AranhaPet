@@ -755,6 +755,7 @@ dependencies = [
  "ron",
  "serde",
  "spider-core",
+ "spider-runtime",
  "spider-world",
 ]
 
@@ -774,6 +775,17 @@ dependencies = [
  "ron",
  "serde",
  "spider-core",
+]
+
+[[package]]
+name = "spider-runtime"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "ron",
+ "spider-core",
+ "spider-render",
+ "spider-world",
 ]
 
 [[package]]

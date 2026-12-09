@@ -1,8 +1,8 @@
-use spider_world::graph::NavigationGraph;
-use spider_world::render::{render_contact_sheet, render_world_map, ScenarioRender};
-use spider_world::scenario::{
+use spider_runtime::scenario::{
     fuzz_world, load_scenario, load_species, run_scenario, ScenarioArtifacts, WorldFile,
 };
+use spider_world::graph::NavigationGraph;
+use spider_world::render::{render_contact_sheet, render_world_map, ScenarioRender};
 use spider_world::world::calculate_r_max;
 use spider_world::{World, WorldConfig};
 use std::path::{Path, PathBuf};
@@ -338,7 +338,7 @@ fn run_suite(args: &[String]) -> Result<(), String> {
         seeds
     ));
     println!("fuzz_command=PROPTEST_CASES=10000 cargo test --workspace --locked");
-    println!("fuzz_runtime_command=cargo run -p spider-world -- suite {} --species {} --out {} --fuzz-ticks {} --seeds {}",
+    println!("fuzz_runtime_command=cargo run -p spider-runtime -- suite {} --species {} --out {} --fuzz-ticks {} --seeds {}",
         scenario_root.display(), species_path.display(), out_dir.display(), fuzz_ticks,
         seeds.iter().map(u64::to_string).collect::<Vec<_>>().join(","));
     for seed in seeds {
@@ -485,7 +485,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             }
             let species = load_species(&species_path)?;
-            println!("fuzz_command=PROPTEST_CASES=10000 cargo run -p spider-world -- fuzz --ticks {ticks} --species {}", species_path.display());
+            println!("fuzz_command=PROPTEST_CASES=10000 cargo run -p spider-runtime -- fuzz --ticks {ticks} --species {}", species_path.display());
             for seed in seeds {
                 let first = fuzz_world(seed, ticks, &species)?;
                 let second = fuzz_world(seed, ticks, &species)?;

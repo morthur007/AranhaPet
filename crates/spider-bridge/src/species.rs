@@ -2,7 +2,7 @@
 use crate::{envelope::Envelope, invariants::check_envelope_frame};
 use serde::{Deserialize, Deserializer};
 use spider_core::{Body, BodyLimits, Simulation, Vec2};
-use spider_world::scenario::{
+use spider_runtime::scenario::{
     fuzz_world_observed, run_scenario_observed_with_body, BodyContourFile, GaitFile, LegFile,
     NavConfigFile, ScenarioArtifacts, ScenarioFile, SpeciesFile,
 };

@@ -101,8 +101,8 @@ Na raiz do repositório:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 PROPTEST_CASES=10000 cargo test --workspace --locked
-cargo run --locked -p spider-world -- maps layouts/world --species species/generic.ron --out artifacts/world-maps
-cargo run --locked -p spider-world -- suite scenarios/world --species species/generic.ron --out artifacts/stage3 --fuzz-ticks 10000 --seeds 1,1592598566,464367618
+cargo run --locked -p spider-runtime -- maps layouts/world --species species/generic.ron --out artifacts/world-maps
+cargo run --locked -p spider-runtime -- suite scenarios/world --species species/generic.ron --out artifacts/stage3 --fuzz-ticks 10000 --seeds 1,1592598566,464367618
 ```
 
 O fuzz executado pelo binário mantém uma `Simulation` viva durante 10.000 ticks por seed. Em cada tick, gera 1–6 janelas com z único, refaz o objetivo num trilho visível, compara A* com Dijkstra, atualiza o navegador, chama `Simulation::step` e verifica invariantes do corpo e das patas. Cada seed roda duas vezes; os hashes devem coincidir.

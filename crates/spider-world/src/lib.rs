@@ -21,10 +21,7 @@ pub use navigation::{
     pure_pursuit_curvature, ControlOutput, NavCommand, NavConfig, NavSample, NavState, Navigator,
     SupportFrame,
 };
-pub use scenario::{
-    fuzz_world, load_scenario, load_species, run_scenario, LoadedSpecies, ScenarioArtifacts,
-    ScenarioFile, ScenarioMetrics,
-};
+pub use scenario::{load_scenario, load_species, LoadedSpecies, ScenarioFile};
 pub use world::{
     calculate_r_max, Rail, RailProjection, Rect, SurfaceRef, Window, WindowChange, World,
     WorldConfig, WorldError,

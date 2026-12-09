@@ -86,3 +86,9 @@
 - 67: registry dimensional fail-closed; normalização offline não sobrescreve originais; tempo reservado 1.
 - 68: envelope explícito com COM fornecido, host poligonal e folga corporal de 6 u. Invariantes antigas continuam ativas. Margem usa o maior alcance/extent.
 - 69: novo desenho somente como prévia; nenhuma alteração de snapshot aceita ainda. Consulte `docs/ESTAGIO3_1.md`.
+
+## Estágio 4 — preparação
+
+- 70: `spider-runtime` é o pipeline compartilhado de cenários, fuzz e controle canônico. O controlador motor persiste por aranha.
+- 71: A fachada consulta a mesma rota que a emissão do comando. Eventos derivam de transições reais, e a troca de fonte motora passa por repouso observado.
+- 72: `Run` fica bloqueado. A primeira sondagem (45 u/s) reprovou 15 de 90 combinações pela margem de folga. O teto e as tabelas de corrida aguardam certificação. Ver `docs/ESTAGIO4.md`.

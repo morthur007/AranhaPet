@@ -49,8 +49,8 @@ run_step() {
 run_step 00_fmt_check cargo fmt --all -- --check
 run_step 01_clippy cargo clippy --workspace --all-targets --locked -- -D warnings
 run_step 02_tests_proptest_10000 env PROPTEST_CASES=10000 cargo test --workspace --locked
-run_step 03_world_maps cargo run --locked -p spider-world -- maps layouts/world --species species/generic.ron --out "$RENDER_DIR/world-maps"
-run_step 04_stage3_scenarios cargo run --locked -p spider-world -- suite scenarios/world --species species/generic.ron --out "$RENDER_DIR/scenarios" --fuzz-ticks 10000 --seeds 1,1592598566,464367618
+run_step 03_world_maps cargo run --locked -p spider-runtime -- maps layouts/world --species species/generic.ron --out "$RENDER_DIR/world-maps"
+run_step 04_stage3_scenarios cargo run --locked -p spider-runtime -- suite scenarios/world --species species/generic.ron --out "$RENDER_DIR/scenarios" --fuzz-ticks 10000 --seeds 1,1592598566,464367618
 
 # Também renderiza os cenários oficiais do Estágio 2 para facilitar a comparação
 # visual; a regressão dos hashes Stage 2 já é executada em `cargo test`.

@@ -8,7 +8,7 @@ license.workspace = true
 spider-core = { path = "../spider-core" }
 serde = { version = "1.0.229", features = ["derive"] }
 ron = "0.12.3"
-spider-render = { path = "../spider-render" }
 
 [dev-dependencies]
+spider-render = { path = "../spider-render" }
 proptest = "1"

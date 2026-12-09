@@ -8,5 +8,8 @@ pub mod preview;
 pub mod scale;
 pub mod species;
 
-pub use scale::{CanonVec2, Scale, ScaleError, ScreenRect, ScreenVec2, ScreenWindow, ScreenWorld};
+pub use scale::{
+    CanonVec2, Scale, ScaleError, ScreenRect, ScreenVec2, ScreenWindow, ScreenWorld,
+    ScreenWorldInput,
+};
 pub use species::{canonical_reach, CanonicalSpecies, Size};

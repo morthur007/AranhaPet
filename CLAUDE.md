@@ -65,3 +65,12 @@
 - Todo campo numérico RON no registro dimensional. Normalização offline, nunca silenciosa; loader estrito exige R_max canônico. Wide históricos são somente experimentais.
 - Envelope explícito usa COM fornecido, sem nova dinâmica; manter invariantes originais e exigir as adicionais. Mudança de esqueleto ou falha de envelope exige recertificação.
 - Estado visual nunca lido pelo core; snapshots só com aprovação explícita. Preserve os 53 RON e hashes congelados. Gate em tools/run_stage31_checks.sh.
+
+## Estágio 4 — cérebro em unidades canônicas
+
+- Cérebro recebe somente unidades canônicas. Cursor e presas são definidos em pixels e convertidos pelo `Scale` em `spider-bridge`.
+- Cérebro emite objetivos certificados através de `spider-runtime`. Evitar `Navigator::step_simulation`, que contorna o motor persistente.
+- Cada tick tem uma fonte motora. Trocas entre navegador, `Face` e `Hold` passam por repouso observado.
+- Velocidade e guinada dependem de tabelas medidas. `Run` exige certificação da marcha e da navegação.
+- Utility usa curvas linear, quadrática, smoothstep ou degrau. Cérebro e ecossistema usam PRNGs separados da marcha.
+- Esqueleto novo usa `CanonicalSpecies::load` e exige recertificação. Cada comportamento ganha cenário roteirizado e entrada no etograma. Habituação e valência ficam neutras até o Estágio 5.

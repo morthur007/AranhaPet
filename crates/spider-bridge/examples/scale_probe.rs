@@ -5,8 +5,8 @@ use spider_bridge::invariants::check_envelope_frame;
 use spider_bridge::preview::render_body_preview;
 use spider_bridge::{CanonicalSpecies, Scale, ScreenRect, ScreenVec2};
 use spider_core::{Body, BodyLimits, FrameReport, Simulation, Vec2};
+use spider_runtime::scenario::run_scenario_observed;
 use spider_world::motor::{MotorController, MotorIntent, MotorPhase};
-use spider_world::scenario::run_scenario_observed;
 use spider_world::{
     calculate_r_max, load_scenario, load_species, ControlOutput, NavigationGraph, Rect,
     SupportFrame, Window, World, WorldConfig,

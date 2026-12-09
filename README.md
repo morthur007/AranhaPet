@@ -13,8 +13,8 @@ PROPTEST_CASES=10000 cargo test --workspace --locked
 ## Estágio 3
 
 ```bash
-cargo run --locked -p spider-world -- maps layouts/world --species species/generic.ron --out out/world-maps
-cargo run --locked -p spider-world -- suite scenarios/world --species species/generic.ron --out out/stage3 --fuzz-ticks 10000 --seeds 1,1592598566,464367618
+cargo run --locked -p spider-runtime -- maps layouts/world --species species/generic.ron --out out/world-maps
+cargo run --locked -p spider-runtime -- suite scenarios/world --species species/generic.ron --out out/stage3 --fuzz-ticks 10000 --seeds 1,1592598566,464367618
 ```
 
 Em Fedora/Linux, o script `tools/run_stage3_checks.sh` executa os checks, cenários, fuzz e renderizações, separando logs de artefatos.
@@ -27,3 +27,7 @@ Leia `docs/ESTAGIO3.md` para arquitetura, invariantes, cenários e a limitação
 ## Última correção — candidato corrigido5
 
 Consulte [`CANDIDATO_CORRIGIDO5.md`](CANDIDATO_CORRIGIDO5.md), [`docs/RELATORIO_CORRECOES_CANDIDATO5.md`](docs/RELATORIO_CORRECOES_CANDIDATO5.md) e [`docs/APLICAR_CANDIDATO5_FEDORA43.md`](docs/APLICAR_CANDIDATO5_FEDORA43.md). O pacote ainda precisa ser compilado e executado no Fedora 43.
+
+## Estágio 4
+
+Execute `bash tools/run_stage4_checks.sh` para validar o runtime canônico e medir o primeiro degrau da corrida. O estado do gate e o contrato da fachada estão em [docs/ESTAGIO4.md](docs/ESTAGIO4.md).

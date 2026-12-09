@@ -50,6 +50,14 @@ pub struct ScreenWorld {
     pub margin_extra_px: f64,
 }
 
+/// Desktop events retain screen units until they enter the canonical runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScreenWorldInput {
+    Move { id: String, delta: ScreenVec2 },
+    Resize { id: String, rect: ScreenRect },
+    Close { id: String },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleError {
     InvalidScale,
@@ -211,6 +219,24 @@ impl Scale {
             max: self.to_screen(CanonVec2::from_core(rect.max))?,
         })
     }
+    pub fn world_input_to_canon(
+        self,
+        input: ScreenWorldInput,
+    ) -> Result<spider_runtime::WorldInput, ScaleError> {
+        use spider_runtime::WorldInput;
+        Ok(match input {
+            ScreenWorldInput::Move { id, delta } => WorldInput::Move {
+                id,
+                delta: self.vector_to_canon(delta)?.into_core(),
+            },
+            ScreenWorldInput::Resize { id, rect } => WorldInput::Resize {
+                id,
+                rect: self.to_canon_rect(rect)?,
+            },
+            ScreenWorldInput::Close { id } => WorldInput::Close { id },
+        })
+    }
+
     pub fn world_to_canon(self, world: &ScreenWorld) -> Result<WorldConfig, ScaleError> {
         Ok(WorldConfig {
             screen: self.to_canon_rect(world.screen)?,
