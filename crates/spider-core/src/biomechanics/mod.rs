@@ -11,3 +11,5 @@ mod bounded;
 pub use bounded::{solve_leg_bounded, LegConstraints, LegRequest};
 mod attachments;
 pub use attachments::{compact_generic, prosoma_radius, LegAttachment, PROSOMA_RADII};
+mod body_clearance;
+pub use body_clearance::{capsule_ellipsoid_gap, check_body_clearance, BodyClearance, ABDOMEN_CENTER, ABDOMEN_RADII};
