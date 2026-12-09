@@ -10,7 +10,23 @@ const PATH_POINT_EPS: f64 = 1e-8;
 const SCREEN_STEERING_INSET: f64 = 2.0;
 const CORNER_ALIGNMENT: f64 = 5.0_f64.to_radians();
 
-fn turning_omega(error: f64, vel: f64, config: &NavConfig) -> f64 {
+fn turn_speed_threshold(config: &NavConfig) -> f64 {
+    config.motor.as_ref().map_or(config.v_giro_max, |_| 1e-8)
+}
+
+fn turn_alignment(config: &NavConfig, legacy: f64) -> f64 {
+    config.motor.as_ref().map_or(legacy, |motor| motor.alignment_tolerance_rad)
+}
+
+fn turning_omega(error: f64, vel: f64, config: &NavConfig, dt: f64) -> f64 {
+    if let Some(motor) = &config.motor {
+        // Use the prepared stationary envelope only; do not modify YawTable.
+        return if vel.abs() < turn_speed_threshold(config) {
+            (error / dt).clamp(-motor.max_stationary_omega, motor.max_stationary_omega)
+        } else {
+            0.0
+        };
+    }
     if vel.abs() < config.v_giro_max {
         let limit = config
             .yaw_table
@@ -56,10 +72,14 @@ pub struct NavConfig {
     pub gait_yaw_rate: f64,
     pub yaw_table: Option<crate::yaw::YawTable>,
     pub v_giro_max: f64,
+    pub motor: Option<crate::motor::MotorConfig>,
 }
 
 impl NavConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(motor) = &self.motor {
+            motor.validate(self.max_omega)?;
+        }
         if let Some(table) = &self.yaw_table {
             table.validate(self.max_omega, self.v_cruise)?;
         }
@@ -540,20 +560,20 @@ impl Navigator {
             self.turning_target = Some((turn_target - body.pos).angle());
             // Retomar o conector ainda desalinhado mantém a marcha limitada
             // pela curvatura por vários segundos.
-            self.turning_exit = if self.reentering {
+            self.turning_exit = turn_alignment(config, if self.reentering {
                 config.turn_resume_angle.min(CORNER_ALIGNMENT)
             } else {
                 config.turn_resume_angle
-            };
+            });
         }
 
         if let Some(target_heading) = self.turning_target {
             let error = wrap_pi(target_heading - body.heading);
-            if error.abs() >= self.turning_exit || body.vel.abs() >= config.v_giro_max {
+            if error.abs() >= self.turning_exit || body.vel.abs() >= turn_speed_threshold(config) {
                 self.state = NavState::Turning;
                 let output = ControlOutput {
                     v_des: 0.0,
-                    omega_des: turning_omega(error, body.vel, config),
+                    omega_des: turning_omega(error, body.vel, config, dt),
                     state: self.state,
                     cross_track_error: projection.distance,
                     curvature: 0.0,
@@ -590,16 +610,17 @@ impl Navigator {
                 let outgoing = path.points[index + 1] - path.points[index];
                 let desired_heading = outgoing.angle();
                 let error = wrap_pi(desired_heading - body.heading);
-                if error.abs() >= CORNER_ALIGNMENT || body.vel.abs() >= config.v_giro_max {
-                    if error.abs() >= CORNER_ALIGNMENT {
+                let alignment = turn_alignment(config, CORNER_ALIGNMENT);
+                if error.abs() >= alignment || body.vel.abs() >= turn_speed_threshold(config) {
+                    if error.abs() >= alignment {
                         self.turning_target = Some(desired_heading);
-                        self.turning_exit = CORNER_ALIGNMENT;
+                        self.turning_exit = alignment;
                         self.turning_vertex_s = Some(s_vertex);
                     }
                     self.state = NavState::Turning;
                     let output = ControlOutput {
                         v_des: 0.0,
-                        omega_des: turning_omega(error, body.vel, config),
+                        omega_des: turning_omega(error, body.vel, config, dt),
                         state: self.state,
                         cross_track_error: projection.distance,
                         curvature: 0.0,
@@ -645,6 +666,31 @@ impl Navigator {
             .map_or(config.gait_yaw_rate, |table| {
                 table.moving_limit(body.vel.abs(), curvature)
             });
+        // At rest, prefer a certified stationary alignment over creeping
+        // for many seconds under the unchanged low-speed moving envelope.
+        // Use exactly the existing Pure Pursuit target, including its inset.
+        if let Some(motor) = config.motor.as_ref().filter(|_| {
+            measured_speed < config.v_giro_max
+                && alpha.abs() >= CORNER_ALIGNMENT
+                && curvature.abs() > EPS
+                && yaw_limit / curvature.abs() < speed_limit
+        }) {
+            self.turning_target = Some((target - body.pos).angle());
+            self.turning_exit = motor.alignment_tolerance_rad;
+            self.state = NavState::Turning;
+            let output = ControlOutput {
+                v_des: 0.0,
+                omega_des: turning_omega(alpha, body.vel, config, dt),
+                state: self.state,
+                cross_track_error: projection.distance,
+                curvature: 0.0,
+                target: Some(target),
+                nav_ld: 0.0,
+                path_s: projection.s,
+                remaining,
+            };
+            return Ok(self.record_output(tick, output));
+        }
         if curvature.abs() > EPS {
             speed_limit = speed_limit.min(yaw_limit / curvature.abs());
         }
@@ -1452,6 +1498,7 @@ mod tests {
             max_omega: 1.2,
             gait_yaw_rate: 0.12,
             yaw_table: None,
+            motor: None,
             v_giro_max: 1.0,
         }
     }

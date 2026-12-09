@@ -15,6 +15,7 @@ use crate::invariants::{
     foot_is_on_screen, foot_is_within_r_max, foot_step_is_valid, stance_anchor_is_valid,
     turning_is_stationary, SupportHistory,
 };
+use crate::motor::{MotorController, MotorIntent, MotorPhase};
 use crate::navigation::{ControlOutput, NavCommand, NavConfig, NavSample, NavState, Navigator};
 use crate::render::{
     render_nav_plots, render_path_overlay, render_route_strip, render_world_map, FrameVisual,
@@ -135,6 +136,7 @@ impl From<NavConfigFile> for NavConfig {
             max_omega: value.max_omega,
             gait_yaw_rate: value.gait_yaw_rate,
             yaw_table: None,
+            motor: None,
             v_giro_max: value.v_giro_max,
         }
     }
@@ -313,6 +315,11 @@ pub struct ScenarioMetrics {
     pub efficiency: f64,
     pub translation_efficiency: f64,
     pub stationary_turn_seconds: f64,
+    /// Extra intentional stationary motor ticks, excluding actual yaw.
+    pub stationary_motor_overhead_seconds: f64,
+    pub motor_brake_ticks: u64,
+    pub motor_prepare_ticks: u64,
+    pub motor_recover_ticks: u64,
     pub own_distance: f64,
     pub efficiency_own: f64,
     pub translation_efficiency_own: f64,
@@ -370,6 +377,18 @@ pub fn load_species(path: &Path) -> Result<LoadedSpecies, String> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("{}: {error}", table.display())),
         }
+        // Presence of this separate candidate file is the integration opt-in.
+        // The moving yaw table stays byte-for-byte unchanged.
+        let motor = parent.join("motor").join(file);
+        match std::fs::read_to_string(&motor) {
+            Ok(text) => {
+                nav.motor = Some(
+                    ron::from_str(&text).map_err(|e| format!("{}: {e}", motor.display()))?,
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", motor.display())),
+        }
     }
     nav.validate()?;
     let gait = parsed.into();
@@ -380,6 +399,25 @@ pub fn load_scenario(path: &Path) -> Result<ScenarioFile, String> {
     let text =
         std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     ron::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn step_navigation(
+    simulation: &mut Simulation,
+    motor: &mut Option<MotorController>,
+    control: &ControlOutput,
+) -> Result<spider_core::FrameReport, String> {
+    let Some(motor) = motor.as_mut() else {
+        return simulation.step(control.v_des, control.omega_des);
+    };
+    let intent = match control.state {
+        NavState::Turning => MotorIntent::Turn { omega: control.omega_des },
+        NavState::Following | NavState::Reentering => MotorIntent::Walk {
+            v: control.v_des,
+            omega: control.omega_des,
+        },
+        _ => MotorIntent::Stop,
+    };
+    motor.step(simulation, intent)
 }
 
 pub fn run_scenario(
@@ -402,6 +440,9 @@ pub fn run_scenario(
         species.gait,
         DT,
     )?;
+    let mut motor = nav_config.motor.clone()
+        .map(|config| MotorController::new(config, &simulation))
+        .transpose()?;
     let mut navigator = Navigator::default();
     // Um único grafo por snapshot do mundo; comandos e consultas compartilham este valor.
     let mut graph = NavigationGraph::build(&world);
@@ -441,6 +482,10 @@ pub fn run_scenario(
     let mut turn_events = Vec::<TurnEvent>::new();
     let mut active_nav_ticks = 0_u64;
     let mut stationary_turn_ticks = 0_u64;
+    let mut stationary_motor_overhead_ticks = 0_u64;
+    let mut motor_brake_ticks = 0_u64;
+    let mut motor_prepare_ticks = 0_u64;
+    let mut motor_recover_ticks = 0_u64;
     let mut min_stance_count = simulation.legs.len();
     let mut max_foot_radius: f64 = 0.0;
     let mut previous_body = simulation.body.pos;
@@ -640,27 +685,37 @@ pub fn run_scenario(
             ));
         }
         last_output = control.clone();
-        if matches!(
-            control.state,
-            NavState::Following | NavState::Turning | NavState::Reentering
-        ) || applied_delta.len() > 1e-12
-        {
-            active_nav_ticks += 1;
-        }
         cross_errors.push(control.cross_track_error);
-        let frame = simulation.step(control.v_des, control.omega_des)?;
-        if control.state == NavState::Turning
-            && frame.body.omega != 0.0
-            && frame.body.vel == 0.0
-            && applied_delta == Vec2::ZERO
-        {
+        let frame = step_navigation(&mut simulation, &mut motor, &control)
+            .map_err(|error| format!("motor/navigation tick {}: {error}", tick + 1))?;
+        let motor_phase = motor.as_ref().map(MotorController::phase);
+        match motor_phase {
+            Some(MotorPhase::Braking) => motor_brake_ticks += 1,
+            Some(MotorPhase::PrepareTurn) => motor_prepare_ticks += 1,
+            Some(MotorPhase::Recover) => motor_recover_ticks += 1,
+            _ => {}
+        }
+        let motor_overhead = matches!(motor_phase,
+            Some(MotorPhase::PrepareTurn | MotorPhase::Recover));
+        let active = matches!(control.state,
+            NavState::Following | NavState::Turning | NavState::Reentering)
+            || motor_overhead || applied_delta.len() > 1e-12;
+        if active { active_nav_ticks += 1; }
+        let actual_turn = control.state == NavState::Turning
+            && frame.body.omega != 0.0 && frame.body.vel == 0.0;
+        if actual_turn && applied_delta == Vec2::ZERO {
             stationary_turn_ticks += 1;
+        }
+        if active && motor_overhead && frame.body.vel == 0.0
+            && frame.body.omega == 0.0 && applied_delta == Vec2::ZERO
+        {
+            stationary_motor_overhead_ticks += 1;
         }
         // Mede o deslocamento mundial completo, incluindo frame_delta de uma
         // janela que transportou a aranha rigidamente neste tick.
         travelled += frame.body.pos.dist(previous_body);
         own_distance += (frame.body.pos - previous_body - applied_delta).len();
-        if control.state == NavState::Turning {
+        if actual_turn {
             if turn_events
                 .last()
                 .is_none_or(|e| e.start_tick + e.ticks != frame.tick)
@@ -851,11 +906,10 @@ pub fn run_scenario(
         }
     };
     let efficiency = efficiency_over(travelled, active_nav_ticks);
-    let translation_efficiency =
-        efficiency_over(travelled, active_nav_ticks - stationary_turn_ticks);
+    let translation_ticks = active_nav_ticks - stationary_turn_ticks - stationary_motor_overhead_ticks;
+    let translation_efficiency = efficiency_over(travelled, translation_ticks);
     let efficiency_own = efficiency_over(own_distance, active_nav_ticks);
-    let translation_efficiency_own =
-        efficiency_over(own_distance, active_nav_ticks - stationary_turn_ticks);
+    let translation_efficiency_own = efficiency_over(own_distance, translation_ticks);
     if efficiency_own > 1.0 + 1e-9 {
         violations.push(format!("efficiency_own {efficiency_own:.9} > 1"));
     }
@@ -950,6 +1004,10 @@ pub fn run_scenario(
         efficiency,
         translation_efficiency,
         stationary_turn_seconds: stationary_turn_ticks as f64 * DT,
+        stationary_motor_overhead_seconds: stationary_motor_overhead_ticks as f64 * DT,
+        motor_brake_ticks,
+        motor_prepare_ticks,
+        motor_recover_ticks,
         own_distance,
         efficiency_own,
         translation_efficiency_own,
@@ -975,6 +1033,9 @@ pub fn run_scenario(
     };
     use std::fmt::Write;
     let mut report = format_report(scenario, &nav_config, &metrics, &samples, last_output);
+    writeln!(report, "motor_candidate={}\nmotor_brake_ticks={}\nmotor_prepare_ticks={}\nmotor_recover_ticks={}\nstationary_motor_overhead_seconds={:.6}\ntranslation_active_ticks={translation_ticks}",
+        motor.is_some(), metrics.motor_brake_ticks, metrics.motor_prepare_ticks,
+        metrics.motor_recover_ticks, metrics.stationary_motor_overhead_seconds).expect("String");
     writeln!(report, "world_efficiency={efficiency:.9}\nworld_translation_efficiency={translation_efficiency:.9}\nown_distance={own_distance:.9}\nefficiency_own={efficiency_own:.9}\ntranslation_efficiency_own={translation_efficiency_own:.9}\nturn_events={}", metrics.turn_events.len()).expect("String");
     for event in &metrics.turn_events {
         writeln!(
@@ -1258,6 +1319,9 @@ pub fn fuzz_world(seed: u64, ticks: usize, species: &LoadedSpecies) -> Result<u6
         species.gait.clone(),
         DT,
     )?;
+    let mut motor = species.nav.motor.clone()
+        .map(|config| MotorController::new(config, &simulation))
+        .transpose()?;
     let mut previous_feet = simulation
         .legs
         .iter()
@@ -1365,7 +1429,8 @@ pub fn fuzz_world(seed: u64, ticks: usize, species: &LoadedSpecies) -> Result<u6
             ));
         }
 
-        let frame = simulation.step(output.v_des, output.omega_des)?;
+        let frame = step_navigation(&mut simulation, &mut motor, &output)
+            .map_err(|error| format!("motor fuzz tick {tick}: {error}"))?;
         if !frame.violations.is_empty() {
             return Err(format!(
                 "invariante da marcha no fuzz tick {tick}: {:?}; nav_state={:?}, v_des={:.6}, omega_des={:.6}, body_pos=({:.6},{:.6}), heading={:.6}, vel={:.6}, goal_s={:.6}, path={:?}",
@@ -1601,7 +1666,8 @@ mod tests {
         assert!(metrics.efficiency < 0.8);
         assert!(metrics.translation_efficiency >= 0.8);
         let active_seconds = metrics.active_nav_ticks as f64 * DT;
-        let translation_seconds = active_seconds - metrics.stationary_turn_seconds;
+        let translation_seconds = active_seconds - metrics.stationary_turn_seconds
+            - metrics.stationary_motor_overhead_seconds;
         assert!(
             (metrics.efficiency * active_seconds
                 - metrics.translation_efficiency * translation_seconds)
