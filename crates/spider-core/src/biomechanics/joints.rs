@@ -31,12 +31,18 @@ pub struct JointBounds {
 impl JointBounds {
     pub fn valid(self) -> bool {
         self.min.iter().zip(self.max).all(|(lo, hi)| {
-            lo.is_finite() && hi.is_finite() && *lo >= 0.0 && *lo <= hi && hi <= std::f64::consts::PI
+            lo.is_finite()
+                && hi.is_finite()
+                && *lo >= 0.0
+                && *lo <= hi
+                && hi <= std::f64::consts::PI
         })
     }
     pub fn violations(self, angles: JointAngles) -> [bool; 6] {
         std::array::from_fn(|i| {
-            !angles[i].is_finite() || angles[i] < self.min[i] - 1e-8 || angles[i] > self.max[i] + 1e-8
+            !angles[i].is_finite()
+                || angles[i] < self.min[i] - 1e-8
+                || angles[i] > self.max[i] + 1e-8
         })
     }
 }
@@ -52,10 +58,17 @@ mod tests {
         for (i, p) in joints.iter_mut().enumerate().skip(4) {
             *p = Vec3::new(3.0, (i - 3) as f64, 0.0);
         }
-        let a = joint_angles(&LegGeometry { joints, reach_margin: 1.0 }).expect("angles");
+        let a = joint_angles(&LegGeometry {
+            joints,
+            reach_margin: 1.0,
+        })
+        .expect("angles");
         assert!(a[1].abs() < 1e-12);
         assert!((a[2] - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
-        let limits = JointBounds { min: [0.0; 6], max: [1.0; 6] };
+        let limits = JointBounds {
+            min: [0.0; 6],
+            max: [1.0; 6],
+        };
         assert!(limits.valid());
         assert_eq!(limits.violations(a).iter().filter(|v| **v).count(), 1);
     }
