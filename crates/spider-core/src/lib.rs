@@ -4,6 +4,8 @@
 
 pub mod angle;
 pub mod body;
+pub mod biomechanics;
+pub mod vec3;
 pub mod gait;
 pub mod geometry;
 pub mod ik;
