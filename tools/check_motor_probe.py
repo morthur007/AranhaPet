@@ -6,6 +6,18 @@ from pathlib import Path
 
 RATES = (0.01, 0.02, 0.03, 0.04, 0.06, 0.08, 0.12, 0.2, 0.3)
 ANGLES = (1., 15., 45., 90., 180., 360.)
+WORLD_SCENARIOS = {"carried_then_occluded", "maximized_window", "occluded_span", "rail_corner_hard",
+                   "rail_corner_hard_mirror", "rail_corner_smooth", "rail_corner_smooth_mirror",
+                   "rail_loop_window", "rail_loop_window_mirror", "rail_straight", "rail_switch_T",
+                   "screen_border_loop", "screen_border_loop_mirror", "switch_carried", "window_close",
+                   "window_drag", "window_fast_move", "window_resize"}
+# Independent hard checks for the previously failing routes and their mirrors.
+# Other fixture-specific requirements are still enforced by the Rust suite.
+TRANSLATION_REQUIRED = {"rail_corner_hard", "rail_corner_hard_mirror", "rail_corner_smooth",
+                        "rail_corner_smooth_mirror", "rail_loop_window", "rail_loop_window_mirror",
+                        "screen_border_loop", "screen_border_loop_mirror"}
+GOAL_REQUIRED = {"rail_corner_hard", "rail_corner_hard_mirror", "rail_corner_smooth",
+                 "rail_corner_smooth_mirror", "rail_straight", "rail_switch_T", "switch_carried"}
 
 
 def expected_keys(stride):
@@ -65,20 +77,31 @@ def check_world(path):
     with path.open(newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     names = {r["scenario"] for r in rows}
-    expected = {"carried_then_occluded", "maximized_window", "occluded_span", "rail_corner_hard",
-                "rail_corner_hard_mirror", "rail_corner_smooth", "rail_corner_smooth_mirror",
-                "rail_loop_window", "rail_loop_window_mirror", "rail_straight", "rail_switch_T",
-                "screen_border_loop", "screen_border_loop_mirror", "switch_carried", "window_close",
-                "window_drag", "window_fast_move", "window_resize"}
+    expected = WORLD_SCENARIOS
     if not expected <= names or len(names) != len(rows):
         raise ValueError(f"world suite missing/duplicate rows: {expected - names}")
     failures = []
     for row in rows:
+        name = row["scenario"]
         minimum = float(row["min_neighbor_clearance_px"])
         efficiency = float(row["efficiency_own"])
-        if not (row["status"] == "PASS" and math.isfinite(minimum) and minimum >= 8
-                and math.isfinite(efficiency) and 0 <= efficiency <= 1 + 1e-9):
-            failures.append((row["scenario"], f"status={row['status']}, clearance={minimum}, own_efficiency={efficiency}"))
+        translation = float(row["translation_efficiency_own"])
+        ok = (row["status"] == "PASS" and int(row["violations"]) == 0
+              and math.isfinite(minimum) and minimum >= 8
+              and math.isfinite(efficiency) and 0 <= efficiency <= 1 + 1e-9
+              and math.isfinite(translation) and 0 <= translation <= 1 + 1e-9)
+        if name in TRANSLATION_REQUIRED:
+            ok &= translation >= 0.8
+        if name in GOAL_REQUIRED:
+            ok &= row["final_state"] == "Arrived"
+        if name == "switch_carried":
+            ok &= (int(row["frame_delta_ticks"]) == 44
+                   and abs(float(row["frame_delta_distance_px"]) - 44 * (100 / 60)) <= 1e-6
+                   and int(row["surface_switches"]) == 1 and int(row["release_events"]) == 0)
+        if not ok:
+            failures.append((name, f"status={row['status']}, violations={row['violations']}, "
+                                   f"clearance={minimum}, own_efficiency={efficiency}, "
+                                   f"translation_efficiency={translation}, final={row['final_state']}"))
     return failures
 
 

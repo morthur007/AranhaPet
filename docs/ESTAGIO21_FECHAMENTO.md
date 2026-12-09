@@ -78,3 +78,70 @@ revisão de congelamento. Se a integração falhar, não modificar goldens nem
 reduzir o contrato de eficiência ou margem física. Inspecionar o primeiro
 caso reprovado, o estado motor e os relatórios. O motor ainda não tem uma
 marcha rotacional de pivô dedicada, nem certificado de curvas arbitrárias.
+
+
+## Revisão final da navegação — evidência e condição de congelamento
+
+Fonte: `stage3-fechamento-fedora43.tar.gz`, commit
+`c41fdaf9ad249cbfdaa42d3c06c9d00dc04fe37e`, Rust 1.100.1, motor stride 10.
+
+- Motor persistente: 1.170/1.170 casos aprovados. A grade densa ainda não
+ foi executada nessa evidência. Candidato medido de 0,34 rad/s nos dois
+ sentidos na grade pareada; o teto operacional permanece 0,30 rad/s.
+- Quatro reprovações do world: `rail_corner_hard` e `rail_loop_window`,
+ mais seus espelhos. Eficiência própria de translação respectivamente
+ 0,277718770 e 0,331063069 nos originais; folga mínima 9,191727 px.
+- `rail_corner_smooth` chegou ao destino; transporte aprovado em 44 ticks;
+ os três pares de fuzz de 10.000 ticks foram determinísticos. O status geral
+ era FAIL. Não registrar congelamento a partir dessa execução.
+
+### Intervenção candidata
+
+O freio antigo descontava `vertex_tol` da distância ao vértice. Girar para
+a tangente de saída antes de atingir o canto deixava um erro lateral de
+vários pixels. O PP precisava recuperar esse erro com o limite angular de
+baixa velocidade, produzindo marcha lenta após o giro. A revisão separa a
+tolerância de captura de um vértice interior (até 0,05 px, nunca maior que
+`vertex_tol`) da aproximação antiga nas bordas da zona segura. Reserva-se
+um tick de deslocamento no freio existente, e limita-se o comando final à
+distância do waypoint por dt. O ponto da rota não é modificado, o corpo
+não é teleportado e o giro continua sob o controlador motor.
+
+O início de uma nova volta, quando o suporte permanece o mesmo e a
+projeção está dentro da tolerância, não deve criar um conector perpendicular
+de reentrada. Para trilho de janela interior, visível e fechado, a
+continuação é reancorada na projeção sem modificar pose, suporte ou
+direção. Mantém-se o caminho original para mudanças reais de suporte,
+conectores, bordas de tela e configurações sem motor.
+
+Não foram alterados IK, parâmetros da marcha, `YawTable`, teto motor,
+invariantes, metas de eficiência ou goldens. A intervenção é candidata
+até a execução completa. Os novos testes de navegação verificam a chegada
+ao vértice antes da guinada, ambos os sentidos, o caso de igualdade no
+vértice e a continuidade de uma volta com erro transversal pequeno.
+
+### Gate de congelamento
+
+Na raiz do repositório, com o worktree limpo e todos os patches aplicados:
+
+```bash
+cargo fmt --all
+# Revise e versione quaisquer ajustes de formatação antes de medir.
+bash tools/run_stage3_closure.sh 1
+```
+
+Stride 1: 485 estados de entrada, 9 taxas, 2 sentidos e 216 casos adicionais
+de amplitude/perfil, totalizando 8.946 casos do controlador. A grade
+pareada de 3.990 casos e 390 transições permanece exploratória em stride 30;
+o gate exige a faixa-alvo até 0,30, não aprovação das taxas exploratórias.
+
+Além da aprovação Rust e das invariantes, o verificador independente exige
+`translation_efficiency_own >= 0.8` nos quatro pares de cenários angulares,
+estados finais Arrived nas metas conhecidas, zero violações nos relatórios,
+cobertura dos espelhos e o oracle de transporte (44 ticks, 73,333333 px,
+uma transferência e zero solturas). Falhas não são convertidas em PASS.
+
+Somente após `status=PASS_DENSE_SAMPLED`, revisão do CSV e relatórios visuais
+e confirmação do HEAD, registrar o congelamento com a referência do commit
+testado. O resultado continua uma certificação amostral, não uma prova
+matemática sobre todas as posturas, taxas contínuas ou mundos possíveis.

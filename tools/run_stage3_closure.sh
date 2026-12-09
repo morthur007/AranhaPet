@@ -4,7 +4,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 [[ ! -f "$HOME/.cargo/env" ]] || source "$HOME/.cargo/env"
-STRIDE="${1:-10}"
+STRIDE="${1:-1}"
 if [[ ! "$STRIDE" =~ ^[1-9][0-9]*$ ]] || (( STRIDE > 120 || 120 % STRIDE != 0 )); then
     echo 'stride must be a positive divisor of 120' >&2; exit 2
 fi
