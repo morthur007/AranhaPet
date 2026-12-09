@@ -3,6 +3,7 @@
 
 pub mod biomechanics;
 pub mod brain_host;
+pub mod compact;
 pub mod eco_host;
 pub mod envelope;
 pub mod fixture;
