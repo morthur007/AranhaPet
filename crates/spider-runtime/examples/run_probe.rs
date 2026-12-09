@@ -12,8 +12,8 @@ use std::path::Path;
 const DT: f64 = 1.0 / 60.0;
 const SPEEDS: [f64; 9] = [45.0, 60.0, 80.0, 100.0, 130.0, 160.0, 200.0, 250.0, 300.0];
 const ACCELS: [f64; 3] = [180.0, 360.0, 720.0];
-const OMEGAS: [f64; 10] = [
-    -0.30, -0.20, -0.12, -0.08, -0.04, 0.04, 0.08, 0.12, 0.20, 0.30,
+const OMEGAS: [f64; 11] = [
+    -0.30, -0.20, -0.12, -0.08, -0.04, 0.0, 0.04, 0.08, 0.12, 0.20, 0.30,
 ];
 const SAMPLE_TICKS: usize = 600;
 
@@ -27,6 +27,15 @@ enum Entry {
 #[derive(Default)]
 struct Evidence {
     min_clearance: Option<f64>,
+    min_tick: u64,
+    swings: usize,
+    floor: usize,
+    emergency: usize,
+    stance_samples: usize,
+    samples: usize,
+    min_stance: usize,
+    radius_ratio: f64,
+    foot_speed_ratio: f64,
     peak_speed: f64,
     accel_time: Option<f64>,
     brake_distance: Option<f64>,
@@ -67,10 +76,39 @@ impl Evidence {
                 }
             }
         }
-        self.min_clearance = Some(
-            self.min_clearance
-                .map_or(clearance, |old| old.min(clearance)),
-        );
+        if self.min_clearance.is_none_or(|old| clearance < old) {
+            self.min_clearance = Some(clearance);
+            self.min_tick = frame.tick;
+        }
+        if self.samples == 0 || stance < self.min_stance {
+            self.min_stance = stance;
+        }
+        self.stance_samples += stance;
+        self.samples += frame.legs.len();
+        for ((old, new), leg) in prev.legs.iter().zip(&frame.legs).zip(&sim.legs) {
+            self.radius_ratio = self
+                .radius_ratio
+                .max(new.foot_world.dist(frame.body.pos) / r_max);
+            self.foot_speed_ratio = self
+                .foot_speed_ratio
+                .max(new.foot_world.dist(old.foot_world) / DT / sim.gait.max_foot_speed);
+            if let spider_core::LegMode::Swing {
+                start,
+                duration,
+                elapsed: 0.0,
+                ..
+            } = leg.mode
+            {
+                self.swings += 1;
+                self.floor += usize::from(duration <= sim.gait.swing_dur_min + 1e-12);
+                let reach = start.dist(new.hip_world);
+                let inner = (leg.config.l1 - leg.config.l2).abs() + 1e-9;
+                self.emergency += usize::from(
+                    reach >= leg.max_reach() - sim.gait.emergency_margin
+                        || reach <= inner + sim.gait.emergency_margin,
+                );
+            }
+        }
         self.peak_speed = self.peak_speed.max(frame.body.vel.abs());
         if self.first_failure.is_some() {
             return;
@@ -183,11 +221,12 @@ fn run() -> Result<bool, String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let species = load_species(&root.join("species/generic.ron"))?;
     let mut csv = io::BufWriter::new(io::stdout().lock());
-    writeln!(csv, "speed_u_s,accel_u_s2,omega_rad_s,entry,status,min_clearance_u,peak_speed_u_s,accel_time_s,brake_distance_u,first_failure").map_err(|e| e.to_string())?;
+    writeln!(csv, "speed_u_s,accel_u_s2,omega_rad_s,entry,status,min_clearance_u,peak_speed_u_s,accel_time_s,brake_distance_u,min_clearance_tick,physical_ok,margin_ok,swing_at_floor_fraction,emergency_steps,duty_factor,min_stance,max_foot_radius_ratio,max_foot_speed_ratio,first_failure").map_err(|e| e.to_string())?;
+    let mut last_clean = 0.0;
     for speed in SPEEDS {
-        let mut rung_passed = true;
+        let mut safe = [true; OMEGAS.len()];
         for accel in ACCELS {
-            for omega in OMEGAS {
+            for (index, omega) in OMEGAS.into_iter().enumerate() {
                 for entry in [Entry::Rest, Entry::AfterBrake, Entry::Moving] {
                     let mut evidence = Evidence::default();
                     if let Err(error) = measure(&species, speed, accel, omega, entry, &mut evidence)
@@ -195,7 +234,7 @@ fn run() -> Result<bool, String> {
                         evidence.first_failure.get_or_insert(error);
                     }
                     let passed = evidence.first_failure.is_none();
-                    rung_passed &= passed;
+                    safe[index] &= passed;
                     let value = |number: Option<f64>| {
                         number.map_or_else(String::new, |v| format!("{v:.9}"))
                     };
@@ -206,22 +245,47 @@ fn run() -> Result<bool, String> {
                     let status = if passed { "PASS" } else { "FAIL" };
                     writeln!(
                         csv,
-                        "{speed},{accel},{omega},{entry:?},{status},{},{:.9},{},{},\"{failure}\"",
+                        "{speed},{accel},{omega},{entry:?},{status},{},{:.9},{},{},{},{},{},{},{},{},{},{},{},\"{failure}\"",
                         value(evidence.min_clearance),
                         evidence.peak_speed,
                         value(evidence.accel_time),
-                        value(evidence.brake_distance)
+                        value(evidence.brake_distance),
+                        evidence.min_tick,
+                        evidence.min_clearance.is_some_and(|v| v >= 6.0),
+                        evidence.min_clearance.is_some_and(|v| v >= 8.0),
+                        value((evidence.swings > 0).then(|| evidence.floor as f64 / evidence.swings as f64)),
+                        evidence.emergency,
+                        value((evidence.samples > 0).then(|| evidence.stance_samples as f64 / evidence.samples as f64)),
+                        evidence.min_stance,
+                        evidence.radius_ratio,
+                        evidence.foot_speed_ratio
                     )
                     .map_err(|e| e.to_string())?;
                 }
             }
         }
         csv.flush().map_err(|e| e.to_string())?;
-        if !rung_passed {
+        let zero = OMEGAS.len() / 2;
+        let limit = |indices: &[usize]| {
+            indices
+                .iter()
+                .take_while(|&&i| safe[i])
+                .map(|&i| OMEGAS[i].abs())
+                .last()
+                .unwrap_or(0.0)
+        };
+        let negative = limit(&(0..=zero).rev().collect::<Vec<_>>());
+        let positive = limit(&(zero..OMEGAS.len()).collect::<Vec<_>>());
+        let conservative = negative.min(positive);
+        eprintln!("speed={speed} negative={negative} positive={positive} conservative={conservative} straight_ok={}", safe[zero]);
+        if conservative < 0.08 {
+            eprintln!("v_run_max_candidate={}", last_clean * 0.9);
             eprintln!("status=FAIL_MOVING_RUNG speed_u_s={speed}");
             return Ok(false);
         }
+        last_clean = speed;
     }
+    eprintln!("v_run_max_candidate={}", last_clean * 0.9);
     eprintln!("status=PASS_MOVING_SAMPLE_PENDING_NAVIGATION");
     Ok(true)
 }
