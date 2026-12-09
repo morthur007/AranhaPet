@@ -162,4 +162,4 @@ Validação experimental pendente; não alterar goldens.
 EOF
 ## Estágio 4 · preparação
 
-O pipeline de janela, navegação e locomoção agora reside em `spider-runtime`. A fronteira de escala entrega mudanças em unidades canônicas. A fachada fornece custo de rota, eventos por tick, pace e estado de repouso para o futuro cérebro. `Run` usa 225,9 u/s no perfil generic validado a 60 Hz. Consulte `docs/ESTAGIO4.md` para a execução, resultados e pendências.
+O pipeline de janela, navegação e locomoção agora reside em `spider-runtime`. A fronteira de escala entrega mudanças em unidades canônicas. A fachada fornece custo de rota, eventos por tick, pace e estado de repouso para o futuro cérebro. `Run` usa 200 u/s no perfil generic validado a 60 Hz. Consulte `docs/ESTAGIO4.md` para a execução, resultados e pendências.

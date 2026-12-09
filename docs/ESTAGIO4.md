@@ -15,7 +15,7 @@ O executável continua se chamando `spider-world`, agora fornecido pelo pacote `
 - `Navigator::plan_cost` devolve `GraphPath.total_cost` em u usando os mesmos pontos de encaixe e nós temporários do comando. O conector inicial corpo→trilho fica fora desse custo.
 - `Runtime::issue` publica a troca de objetivo no próximo tick bem-sucedido. Uma rejeição mantém a rota ativa. O replanejamento por alteração do mundo também informa a troca. `events()` vale para o último tick bem-sucedido.
 - `Arrived` e `Blocked` reportam entradas nos estados do navegador. `Reentered` marca conclusão da reentrada pelo controle. `SupportTransferred` segue o contador de transferências planejadas. `SupportReleased` vem da reconciliação do lote de janelas.
-- `Walk` usa o cruzeiro da espécie, 45 u/s para `generic`. `Creep` limita o cruzeiro a 15 u/s. `Run` usa 225,9 u/s no perfil generic validado a 60 Hz. A seleção de pace usa a lei de lookahead corrente.
+- `Walk` usa o cruzeiro da espécie, 45 u/s para `generic`. `Creep` limita o cruzeiro a 15 u/s. `Run` usa 200 u/s no perfil generic validado a 60 Hz. A seleção de pace usa a lei de lookahead corrente.
 - `walkable` mede o maior intervalo visível contíguo contra o produto do alcance canônico pela fração fornecida pela espécie.
 - O árbitro aceita navegação, `Face` e `Hold`. Em mudança de fonte, a intenção é `Stop` até o corpo assentar; a nova fonte recebe o próximo tick. `BodyStatus` apresenta repouso, fase motora e `turn_entry`. `Face` usa o erro de rumo com sinal do navegador, a taxa estacionária configurada e a tolerância angular do motor. O estado de alinhamento de `Face` fica em `RuntimeFrame.control`.
 
@@ -27,21 +27,26 @@ A escada passou até 250 u/s e falhou em 300. A bisseção com resolução de 1 
 
 O runner grava run-envelope.csv por ensaio e run-tables.csv por velocidade. safe_omega é o menor limite contínuo entre os dois sentidos na grade testada. accel_safe é a maior aceleração da sequência aprovada desde 180. Células vazias indicam ausência de aprovação ou medida. A distância de frenagem e o tempo de aceleração vêm da reta a partir de repouso, inclusive para degraus reprovados. A 225,9 u/s medimos 139,875 u e 1,267 s. Os avisos indicam qualquer caso obrigatório a 180 com velocidade do pé acima de 85%, raio acima de 99% ou todos os swings no piso. O candidato disparou o aviso de velocidade do pé.
 
-## Navegação e eficiência em corrida
+## A2.3 · Qualidade da marcha e cobertura em corrida
 
-O perfil de corrida é montado em memória a partir da configuração generic a 60 Hz. O runtime verifica parâmetros de navegação, marcha, geometria das patas, pares vizinhos e limites do corpo na construção. O teto móvel do navegador permanece em 0,06 rad/s. O governador limita Walk a 0,12 rad/s até 225,9 u/s.
+O perfil generic a 60 Hz usa Run a 200 u/s. Sprint permanece apenas como amostra experimental de 225,9 u/s no ensaio de marcha. O cérebro não dispõe de um comando para essa velocidade.
 
-O circuito renovava a volta a 20 u do fim da polilinha. No tick 45.059 o corpo ainda estava a 225,9 u/s, com 23,63 u de rota e um canto a 39,13 u. O próximo canto estava fora do percurso conhecido. A renovação agora antecipa a distância de frenagem pela lei do navegador mais dois ticks de reserva, mantendo o mínimo histórico. O erro máximo caiu de 100,745 para 0,046 u nos dois sentidos em 50.000 ticks.
+A bisseção em quality.csv mede inícios de swing por pata na faixa de emergência, divididos pelo tempo efetivamente simulado. A reta parte do repouso, mantém o comando por 600 ticks e freia até zero. O limiar de busca é a média das taxas nos extremos. A resolução é 0,1 u/s e a fronteira é local a esse protocolo.
 
-O CSV mantém a eficiência bruta, distância própria dividida pelo produto do cruzeiro pelo tempo de translação. A corrida acima de 45 u/s usa uma referência de distância fisicamente atingível para o gate de 0,8. Entre giros estacionários, somamos por tick o menor entre o cruzeiro, a velocidade atingível desde o repouso e a velocidade compatível com a frenagem até o fim do trecho, multiplicado por dt. O último trecho considera a velocidade terminal observada. O cálculo usa a velocidade nova, como o integrador. O gate histórico segue ativo até 45 u/s.
+| Velocidade | Emergências | Emergências/s |
+|---:|---:|---:|
+| 200 | 3 | 0,270 |
+| 208,6 | 3 | 0,269 |
+| 208,7 | 60 | 5,373 |
+| 225,9 | 61 | 5,414 |
 
-| Percurso | Eficiência bruta | Eficiência atingível | Erro máximo |
-|---|---:|---:|---:|
-| Reta | 0,570 | 0,934 | 0 u |
-| Aproximação de 15° | 0,525 | 0,926 | 0 u |
-| Circuito | 0,604 | 0,920 | 0,046 u |
+No CSV anterior, o valor 63 a 225,9 corresponde à entrada em movimento. A primeira sondagem de fuzz a 200 encontrou folga de 7,939 u em giro parado a 0,30 rad/s na semente 1, tick 9.486. O perfil Run usa 0,20 rad/s para esse giro. A rotação pura de 180° leva aproximadamente 15,71 s a essa taxa, fora frenagem, preparação e recuperação.
 
-As curvas sintéticas de ±15° medem erro e folga diretamente pelo runtime. O erro máximo foi 4,173 u, com folga mínima de 8,837 u. Esses ensaios complementares não calculam eficiência. A aprovação visual do Estágio 3.1, o cérebro e o ecossistema permanecem pendentes.
+O navegador usa BRAKE_FRACTION para o horizonte de renovação da volta, vértices e chegada. A borda mantém a continuidade ao renovar o circuito, alinha o alvo de giro à mesma faixa interna do seguimento e captura o canto nessa faixa. Se uma curva exigir marcha abaixo da primeira célula de yaw e erro angular de pelo menos 5°, o perfil de corrida pode parar e realinhar. Quando uma janela deixa de apoiar o corpo em corrida, a reentrada é recalculada a partir do repouso. Durante a frenagem antes do novo conector, o controle não tem alvo lateral ativo.
+
+O campo RON opcional attainable_efficiency seleciona a referência física. O padrão preserva a métrica de cruzeiro. A referência física soma a distância máxima por tick respeitando aceleração e frenagem entre giros. O limite de 0,8 vale para cenários que exigem translação. Cenários de perturbação de janela registram a eficiência sem exigir esse mínimo. O fuzz inclui os ticks de assentamento na sua referência e verifica a margem de 8 u, determinismo, invariantes e alternância de suporte.
+
+O runner registra os casos em run-navigation.csv e as três sementes repetidas em run-navigation.log. O T original tem pouco espaço para acelerar e é acompanhado de um percurso estendido. Fechamento e deslocamento rápido também são exercitados em cruzeiro pleno. A inversão exige 200 u/s antes da frenagem, repouso, giro acumulado de π e retomada de 200 u/s até a volta à origem. A avaliação visual e os estágios de comportamento permanecem pendentes.
 
 ## Respostas à seção 15
 
