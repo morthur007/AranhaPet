@@ -56,6 +56,9 @@ pub struct RuntimeFrame {
     pub support_transferred: bool,
 }
 
+/// Sampled candidate only. Production Pace::Run remains gated.
+pub const RUN_CANDIDATE: f64 = 225.9;
+
 pub struct Runtime {
     motor: Option<MotorController>,
     pace: Option<Pace>,
@@ -97,10 +100,8 @@ impl Runtime {
         let MotorIntent::Walk { v, omega } = intent else {
             return Ok(intent);
         };
-        let limit = if v.abs() <= 45.0 {
+        let limit = if v.abs() <= RUN_CANDIDATE {
             0.12
-        } else if v.abs() <= 60.0 {
-            0.08
         } else {
             return Err("velocidade fora do envelope de marcha".into());
         };

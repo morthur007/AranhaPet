@@ -87,10 +87,16 @@ pub struct NavConfig {
     pub motor: Option<crate::motor::MotorConfig>,
 }
 
+/// A2.2 generic moving probe at 225.9 u/s, all required entries.
+pub const RUN_ACCEL_SAFE: f64 = 180.0;
+
 impl NavConfig {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(motor) = &self.motor {
             motor.validate(self.max_omega)?;
+            if self.max_accel > RUN_ACCEL_SAFE {
+                return Err("max_accel excede accel_safe da corrida".into());
+            }
         }
         if let Some(table) = &self.yaw_table {
             table.validate(self.max_omega, self.v_cruise)?;

@@ -319,3 +319,12 @@ fn window_motion_distinguishes_deltas_from_rectangle_points() {
         })
     );
 }
+
+#[test]
+fn canonical_loading_rejects_acceleration_above_run_envelope() {
+    let generic = species();
+    let mut loaded = generic.loaded().clone();
+    loaded.nav.max_accel = 181.0;
+    let error = CanonicalSpecies::new(loaded, generic.size()).unwrap_err();
+    assert!(error.contains("accel_safe"), "{error}");
+}

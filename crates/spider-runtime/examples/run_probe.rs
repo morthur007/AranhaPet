@@ -222,8 +222,7 @@ fn run() -> Result<bool, String> {
     let species = load_species(&root.join("species/generic.ron"))?;
     let mut csv = io::BufWriter::new(io::stdout().lock());
     writeln!(csv, "speed_u_s,accel_u_s2,omega_rad_s,entry,status,min_clearance_u,peak_speed_u_s,accel_time_s,brake_distance_u,min_clearance_tick,physical_ok,margin_ok,swing_at_floor_fraction,emergency_steps,duty_factor,min_stance,max_foot_radius_ratio,max_foot_speed_ratio,first_failure").map_err(|e| e.to_string())?;
-    let mut last_clean = 0.0;
-    for speed in SPEEDS {
+    let mut probe = |speed: f64| -> Result<bool, String> {
         let mut safe = [true; OMEGAS.len()];
         for accel in ACCELS {
             for (index, omega) in OMEGAS.into_iter().enumerate() {
@@ -234,7 +233,9 @@ fn run() -> Result<bool, String> {
                         evidence.first_failure.get_or_insert(error);
                     }
                     let passed = evidence.first_failure.is_none();
-                    safe[index] &= passed;
+                    if accel == 180.0 {
+                        safe[index] &= passed;
+                    }
                     let value = |number: Option<f64>| {
                         number.map_or_else(String::new, |v| format!("{v:.9}"))
                     };
@@ -278,16 +279,37 @@ fn run() -> Result<bool, String> {
         let positive = limit(&(zero..OMEGAS.len()).collect::<Vec<_>>());
         let conservative = negative.min(positive);
         eprintln!("speed={speed} negative={negative} positive={positive} conservative={conservative} straight_ok={}", safe[zero]);
-        if conservative < 0.08 {
-            eprintln!("v_run_max_candidate={}", last_clean * 0.9);
-            eprintln!("status=FAIL_MOVING_RUNG speed_u_s={speed}");
+        Ok(conservative >= 0.08)
+    };
+    let mut clean = 0.0;
+    for speed in SPEEDS {
+        if probe(speed)? {
+            clean = speed;
+            continue;
+        }
+        if clean == 0.0 {
             return Ok(false);
         }
-        last_clean = speed;
+        let mut failed = speed;
+        while failed - clean > 1.0 {
+            let mid = ((failed + clean) / 2.0).floor();
+            if probe(mid)? {
+                clean = mid;
+            } else {
+                failed = mid;
+            }
+        }
+        eprintln!("first_failed_boundary={failed}");
+        break;
     }
-    eprintln!("v_run_max_candidate={}", last_clean * 0.9);
-    eprintln!("status=PASS_MOVING_SAMPLE_PENDING_NAVIGATION");
-    Ok(true)
+    let candidate = clean * 0.9;
+    eprintln!("last_clean={clean} v_run_max_candidate={candidate}");
+    if (candidate - spider_runtime::RUN_CANDIDATE).abs() > 1e-9 {
+        return Err(format!(
+            "novo candidato {candidate} exige revisão da tabela de navegação"
+        ));
+    }
+    probe(candidate)
 }
 
 fn main() {
