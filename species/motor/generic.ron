@@ -1,0 +1,10 @@
+// Candidato Stage 2.1; não substitui species/yaw/generic.ron.
+(
+    cw: "A",
+    ccw: "B",
+    max_prepare_ticks: 300,
+    max_recover_ticks: 300,
+    prepare_home_tolerance: 1e-9,
+    max_stationary_omega: 0.30,
+    alignment_tolerance_rad: 1e-6,
+)

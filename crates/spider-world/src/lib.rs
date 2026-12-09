@@ -5,6 +5,7 @@ pub mod geometry;
 pub mod graph;
 pub mod invariants;
 pub mod mirror;
+pub mod motor;
 pub mod navigation;
 pub mod render;
 pub mod scenario;
