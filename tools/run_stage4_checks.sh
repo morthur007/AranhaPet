@@ -31,8 +31,9 @@ run_gate scale cargo run --release --locked -p spider-bridge --example scale_pro
 probe_status=0
 cargo run --release --locked -p spider-runtime --example run_probe \
     > "$out/run-envelope.csv" 2> "$out/run-envelope.log" || probe_status=$?
+python3 tools/summarize_run.py "$out/run-envelope.csv" > "$out/run-tables.csv"
 if ((probe_status == 2)); then
-    printf 'status=RUN_BLOCKED_MOVING_RUNG\n' | tee -a "$out/status.txt"
+    printf 'status=RUN_BLOCKED_MOVING_SAMPLE\n' | tee -a "$out/status.txt"
     tail -1 "$out/run-envelope.log"
     exit 2
 fi
@@ -41,5 +42,13 @@ if ((probe_status != 0)); then
     tail -40 "$out/run-envelope.log"
     exit 1
 fi
-printf 'status=RUN_BLOCKED_PENDING_NAVIGATION\n' | tee -a "$out/status.txt"
-exit 2
+nav_status=0
+cargo run --release --locked -p spider-runtime --example run_navigation \
+    > "$out/run-navigation.csv" 2> "$out/run-navigation.log" || nav_status=$?
+case "$nav_status" in
+    0) status=PASS_SAMPLED_PENDING_REVIEW ;;
+    2) status=RUN_BLOCKED_NAVIGATION ;;
+    *) status=NAVIGATION_PROBE_ERROR ;;
+esac
+printf 'status=%s\n' "$status" | tee -a "$out/status.txt"
+exit "$nav_status"

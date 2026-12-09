@@ -19,23 +19,21 @@ O executável continua se chamando `spider-world`, agora fornecido pelo pacote `
 - `walkable` mede o maior intervalo visível contíguo contra o produto do alcance canônico pela fração fornecida pela espécie.
 - O árbitro aceita navegação, `Face` e `Hold`. Em mudança de fonte, a intenção é `Stop` até o corpo assentar; a nova fonte recebe o próximo tick. `BodyStatus` apresenta repouso, fase motora e `turn_entry`. `Face` usa o erro de rumo com sinal do navegador, a taxa estacionária configurada e a tolerância angular do motor. O estado de alinhamento de `Face` fica em `RuntimeFrame.control`.
 
-## A2.1 · Envelope de marcha medido
+## A2.2 · Escada de velocidade e navegação
 
-Cada degrau combina três entradas, acelerações de 180, 360 e 720 u/s² e onze guinadas assinadas, incluindo zero. A aprovação exige os 45 casos com |ω| ≤ 0,08. A partir de zero, cada sentido admite somente a sequência contínua de células aprovadas por todas as entradas e acelerações. A sondagem chama o motor diretamente para observar inclusive comandos que o runtime cortaria.
+O gate exige 15/15 a 180 u/s² em repouso, após frenagem e em movimento, com ω de 0, ±0,04 e ±0,08 rad/s. As colunas de 360 e 720 u/s² informam a sensibilidade à aceleração. Cada combinação executa até 600 ticks de comando após o prefixo e mede a frenagem pelo deslocamento real. Falhas de execução reprovam a combinação.
 
-| v (u/s) | Obrigatórios | Limite negativo (módulo) | Limite positivo | Menor folga obrigatória | Maior raio/R_max | Maior velocidade do pé/900 |
-|---:|---:|---:|---:|---:|---:|---:|
-| 45 | 45/45 | 0,12 | 0,12 | 10,058 u | 97,65% | 32,19% |
-| 60 | 45/45 | 0,12 | 0,08 | 8,603 u | 98,28% | 48,29% |
-| 80 | 38/45 | sem reta segura | sem reta segura | 3,605 u | 100,77% | 70,78% |
+A escada passou até 250 u/s e falhou em 300. A bisseção com resolução de 1 u/s encontrou 251 aprovado e 252 reprovado (13/15). A bisseção amostra uma fronteira local e não prova monotonicidade. A nova amostra de 225,9 u/s (90% de 251) passou 15/15, 5/15 e 0/15 nas três acelerações. O candidato anterior de 54 u/s foi descartado. A configuração com motor rejeita aceleração acima de 180 u/s².
 
-As sete falhas obrigatórias a 80 u/s ocorreram após frenagem. Duas foram a 360 u/s² e cinco a 720 u/s². Na reta a 720 u/s² a folga caiu a 5,230 u. A velocidade máxima de pé ficou abaixo do limite e o raio máximo ultrapassou o alcance em parte da amostra. O raio de curva sozinho é insuficiente para prever a falha. A 45 u/s e +0,12 rad/s (375 u) todas as entradas passaram. A 80 u/s e +0,08 rad/s (1.000 u) houve violações, inclusive físicas. A escada parou antes de 100 u/s.
+O runner grava run-envelope.csv por ensaio e run-tables.csv por velocidade. safe_omega é o menor limite contínuo entre os dois sentidos na grade testada. accel_safe é a maior aceleração da sequência aprovada desde 180. Células vazias indicam ausência de aprovação ou medida. A distância de frenagem e o tempo de aceleração vêm da reta a partir de repouso, inclusive para degraus reprovados. A 225,9 u/s medimos 139,875 u e 1,267 s. Os avisos indicam qualquer caso obrigatório a 180 com velocidade do pé acima de 85%, raio acima de 99% ou todos os swings no piso. O candidato disparou o aviso de velocidade do pé.
 
-O candidato calculado é 60 × 0,9 = 54 u/s. A validação de navegação nessa velocidade continua pendente e Run permanece bloqueado. O governador usa 0,12 até 45 u/s e o mínimo direcional 0,08 acima de 45 até 60 u/s, rejeitando velocidades superiores. A tabela da espécie continua limitando o navegador. Cada corte de Walk incrementa clamped_events. Turn estacionário segue o motor.
+A navegação experimental acrescenta células em memória ao perfil da espécie e preserva o teto móvel de 0,06 rad/s. O governador limita Walk a 0,12 rad/s até o candidato. Pace::Run segue bloqueado. Os arquivos run-navigation.csv e run-navigation.log registram a validação após a escada.
 
-O CSV mede a execução completa, incluindo prefixo e frenagem. Cada entrada usa 600 ticks de comando, precedidos por repouso ou 127 ticks de reta a 45 u/s, com ou sem frenagem até zero. A distância de parada soma os deslocamentos reais. physical_ok e margin_ok classificam a folga mínima em 6 e 8 u. O status também exige as demais invariantes. O tick da menor folga e a primeira falha são registrados separadamente. A fração de swings no piso conta inícios individuais por pata. emergency_steps conta os inícios em que a pata estava na faixa de emergência de alcance. duty_factor é a fração de amostras pata-tick em stance. O log run-envelope.log contém os limites por sinal e o candidato.
+- Reta e cenário histórico de aproximação com rumo inicial de 15° chegaram com erro transversal zero. A eficiência de translação foi 0,5698 e 0,5251, abaixo de 0,8.
+- Uma polilinha sintética com curva de 15° nos dois sentidos chegou com erro máximo de 4,173 u e 1,325 u na velocidade candidata. Este ensaio registra violações de frame e rota, sem medir a folga adicional de 8 u.
+- O circuito de 50.000 ticks e seu espelho ultrapassaram 10 u no tick 45.075 e atingiram 100,745 u. Na velocidade candidata o erro máximo foi 0,014 u e o lookahead efetivo variou de 21,96 a 120 u. Os resultados apontam para uma falha fora do cruzeiro pleno. A causa ainda exige diagnóstico.
 
-O cérebro, ecossistema e certificação de navegação aguardam o Checkpoint A. A aprovação visual do Estágio 3.1 permanece aberta.
+A aprovação visual do Estágio 3.1, a certificação de navegação, o cérebro e o ecossistema permanecem pendentes.
 
 ## Respostas à seção 15
 

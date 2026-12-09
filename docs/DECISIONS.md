@@ -93,3 +93,4 @@
 - 71: A fachada consulta a mesma rota que a emissão do comando. Eventos derivam de transições reais, e a troca de fonte motora passa por repouso observado.
 - 72: `Run` fica bloqueado. A primeira sondagem (45 u/s) reprovou 15 de 90 combinações pela margem de folga. O teto e as tabelas de corrida aguardam certificação. Ver `docs/ESTAGIO4.md`.
 - 73: A2.1 substitui o critério da decisão 72. O gate exige reta e guinadas até ±0,08 rad/s em todas as entradas e acelerações. Passaram 45 e 60 u/s. A escada parou em 80 u/s. O candidato de 54 u/s aguarda validação de navegação.
+- 74: A2.2 substitui a decisão 73. O gate de velocidade usa 180 u/s². As acelerações superiores são diagnósticas. A bisseção e o desconto de 10% produziram o candidato de 225,9 u/s. Run permanece bloqueado pelas falhas de navegação documentadas em ESTAGIO4.md.
