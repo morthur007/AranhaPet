@@ -1006,6 +1006,43 @@ mod tests {
         .expect("configuração de espécie válida")
     }
 
+    // Reproduce the two post-brake states from the Fedora Stage 2.1 probe.
+    fn residual_turn_entry(speed: f64, walk_ticks: usize) -> Simulation {
+        let mut sim = simulation();
+        for _ in 0..walk_ticks {
+            let frame = sim.step(speed, 0.0).expect("walk");
+            assert!(frame.violations.is_empty());
+        }
+        for _ in 0..300 {
+            if sim.turn_entry().settled {
+                return sim;
+            }
+            let frame = sim.step(0.0, 0.0).expect("brake and settle");
+            assert!(frame.violations.is_empty());
+        }
+        panic!("legacy settle timeout");
+    }
+
+    #[test]
+    fn legacy_turn_preference_can_lose_to_residual_posture() {
+        for (speed, ticks) in [(35.0, 60), (45.0, 120)] {
+            let mut sim = residual_turn_entry(speed, ticks);
+            let entry = sim.turn_entry();
+            assert!(entry.settled);
+            assert!(entry.max_home_error > 1e-9);
+            let mut first = None;
+            for _ in 0..600 {
+                let frame = sim.step_with_turn_group(0.3, "A").expect("turn");
+                if frame.active_group.is_some() {
+                    first = frame.active_group;
+                    break;
+                }
+            }
+            // Characterization of the legacy API, not the desired policy.
+            assert_eq!(first.as_deref(), Some("B"), "{speed}/{ticks}");
+        }
+    }
+
     #[test]
     fn stationary_preference_can_select_either_first_group() {
         for (omega, wanted) in [(0.12, "A"), (-0.12, "B")] {
