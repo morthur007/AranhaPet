@@ -185,11 +185,19 @@ fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let out = args
         .next()
-        .ok_or("usage: biomechanics_b6 OUTPUT [seconds=3600]")?;
+        .ok_or("usage: biomechanics_b6 OUTPUT [seconds=3600] [generic|bold|shy]")?;
     let seconds: u64 = args
         .next()
         .map_or(Ok(3600), |v| v.parse())
         .map_err(|_| "invalid seconds")?;
+    let selected = args.next();
+    let names: &[&str] = match selected.as_deref() {
+        None => &["generic", "bold", "shy"],
+        Some("generic") => &["generic"],
+        Some("bold") => &["bold"],
+        Some("shy") => &["shy"],
+        Some(_) => return Err("temperament must be generic, bold or shy".into()),
+    };
     if !(1..=3600).contains(&seconds) || args.next().is_some() {
         return Err("seconds must be 1..=3600".into());
     }
@@ -201,7 +209,7 @@ fn main() -> Result<(), String> {
     writeln!(csv,"temperament,ticks,captures,min_body_gap,min_floor_gap,legacy_mean_ms,legacy_p99_ms,legacy_max_ms,active_mean_ms,active_p99_ms,active_max_ms").map_err(|e|e.to_string())?;
     let mut passed = 0;
     let mut captures = 0;
-    for name in ["generic", "bold", "shy"] {
+    for &name in names {
         match run(&root, name, seconds * 60, 17, &mut csv) {
             Ok(n) => {
                 passed += 1;
@@ -213,15 +221,18 @@ fn main() -> Result<(), String> {
             }
         }
     }
-    let status = if passed == 3 && seconds == 3600 && captures > 0 {
+    let status = if selected.is_some() && passed == names.len() {
+        "DIAGNOSTIC_SUBSET"
+    } else if selected.is_none() && passed == 3 && seconds == 3600 && captures > 0 {
         "PASS_PAIRED_HOSTS_SAMPLED"
-    } else if passed == 3 && seconds < 3600 {
+    } else if selected.is_none() && passed == 3 && seconds < 3600 {
         "DIAGNOSTIC_SHORT"
     } else {
         "REVIEW_REQUIRED"
     };
     let summary = format!(
-        "status={status}\npassed={passed}/3\nseconds={seconds}\ncaptures={captures}\nseed=17\n"
+        "status={status}\npassed={passed}/{}\nseconds={seconds}\ncaptures={captures}\nseed=17\nselection={}\n",
+        names.len(), selected.as_deref().unwrap_or("all")
     );
     fs::write(out.join("summary.txt"), &summary).map_err(|e| e.to_string())?;
     print!("{summary}");

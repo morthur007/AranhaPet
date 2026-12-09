@@ -484,22 +484,54 @@ impl BrainHost {
     ) -> Result<f64, String> {
         let f = &frame.frame;
         let tick = f.tick;
+        // Preserve all existing gates; report their individual results before
+        // halting so a deterministic soak failure can be replayed surgically.
+        let body_safe = body_is_in_safe_zone(&self.world, f.body.pos);
+        let displacement_ok = body_displacement_is_valid(
+            previous,
+            f.body.pos,
+            frame.world_update.delta,
+            RUN_CANDIDATE,
+            self.sim.dt,
+        );
+        let cross_ok = cross_track_is_valid(frame.control.cross_track_error, 10.0);
         if !f.violations.is_empty()
             || frame.invalid_path_edge.is_some()
             || frame.unsafe_path_point.is_some()
-            || !body_is_in_safe_zone(&self.world, f.body.pos)
-            || !body_displacement_is_valid(
-                previous,
-                f.body.pos,
-                frame.world_update.delta,
-                RUN_CANDIDATE,
-                self.sim.dt,
-            )
-            || !cross_track_is_valid(frame.control.cross_track_error, 10.0)
+            || !body_safe
+            || !displacement_ok
+            || !cross_ok
         {
+            let bad_edge = frame.invalid_path_edge.and_then(|i| {
+                self.nav.path.windows(2).nth(i).map(|p| (p[0], p[1]))
+            });
+            let bad_point = frame.unsafe_path_point.and_then(|i| self.nav.path.get(i));
+            let own_displacement = f.body.pos.dist(previous + frame.world_update.delta);
             return Err(format!(
-                "brain host invariant at tick {tick}: {:?}; cross={}",
-                f.violations, frame.control.cross_track_error
+                "brain host invariant at tick {tick}: violations={:?}\n\
+                 invalid_path_edge={:?} edge={bad_edge:?}\n\
+                 unsafe_path_point={:?} point={bad_point:?}\n\
+                 body_safe={body_safe} displacement_ok={displacement_ok} cross_ok={cross_ok}\n\
+                 own_displacement={own_displacement:.12} limit_without_tolerance={:.12} cross={:.12}\n\
+                 previous={previous:?} body={:?} transport={:?} safe_zone={:?}\n\
+                 control={:?} motor_phase={:?} active={:?} stopping={}\n\
+                 support_before={:?} navigator={:?}",
+                f.violations,
+                frame.invalid_path_edge,
+                frame.unsafe_path_point,
+                RUN_CANDIDATE * self.sim.dt,
+                frame.control.cross_track_error,
+                f.body,
+                frame.world_update.delta,
+                self.world.safe_zone,
+                frame.control,
+                self.runtime.motor_phase(),
+                self.active,
+                self.stopping,
+                frame.support_before_control,
+                // Avoid dumping the navigator's unbounded sample history.
+                (&self.nav.command, self.nav.state, &self.nav.support,
+                    self.nav.reentering, self.nav.reentry_connector_len(), &self.nav.path),
             ));
         }
         check_envelope_frame(self.species.envelope(), f)?;
