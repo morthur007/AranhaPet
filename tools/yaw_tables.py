@@ -3,6 +3,11 @@ import csv
 import sys
 from pathlib import Path
 
+from yaw_certification import (
+    PROTOCOLS, SIGNED_RATES, SPECIES, SPEEDS, envelope, moving_cap,
+    publishable, validate_grid,
+)
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -11,25 +16,15 @@ from matplotlib.colors import BoundaryNorm, ListedColormap
 out = Path(sys.argv[1])
 with (out / "yaw_sweep.csv").open() as f:
     rows = list(csv.DictReader(f))
-species = list(dict.fromkeys(r["species"] for r in rows))
-rates = [.04, .06, .08, .12, .2, .3]
-protocols = ["rest", "post_brake", "moving"]
+validate_grid(rows)
+species = SPECIES
+protocols = PROTOCOLS
 directions = [("cw", 1), ("ccw", -1)]
 
 def subset(name, protocol=None, v=None):
     return [r for r in rows if r["species"] == name
             and (protocol is None or r["protocol"] == protocol)
             and (v is None or float(r["v"]) == v)]
-
-def envelope(cases, sign):
-    # Admite apenas o prefixo contíguo seguro das taxas medidas nesse conjunto.
-    accepted = 0.
-    for rate in sorted({abs(float(r["omega"])) for r in cases}):
-        cell = [r for r in cases if float(r["omega"]) == sign * rate]
-        if not cell or any(int(r["violations"]) or float(r["min_clearance_px"]) < 8 for r in cell):
-            break
-        accepted = rate
-    return accepted
 
 with (out / "safe_omega.csv").open("w") as f:
     w = csv.writer(f)
@@ -46,10 +41,10 @@ with (out / "safe_omega.csv").open("w") as f:
 cmap = ListedColormap(["#bd3946","#f4ca72","#70ba9c","#b9e7d6"])
 norm = BoundaryNorm([0,6,8,10,50], cmap.N)
 for protocol in protocols:
-    fig, axes = plt.subplots(len(species), 1, figsize=(13, 11), layout="constrained")
-    signed = [-w for w in reversed(rates)] + rates
+    fig, axes = plt.subplots(len(species), 1, figsize=(19, 11), layout="constrained")
+    signed = SIGNED_RATES
     for ax,name in zip(axes, species):
-        speeds=[0,15,25,35,45]
+        speeds = SPEEDS
         selected = subset(name,protocol)
         cells={(float(r["v"]),float(r["omega"])):float(r["min_clearance_px"]) for r in selected}
         matrix=[[cells[v,w] for w in signed] for v in speeds]
@@ -78,8 +73,12 @@ for name,group in itertools.groupby(safe,key=lambda r:r["species"]):
     group=list(group)
     stationary=next(r for r in group if r["condition"]=="stationary")
     moving=[r for r in group if r["condition"]=="moving"]
-    # Um teto de marcha comum aos dois sentidos serve também para retomadas.
-    cap=min(float(r[k]) for r in moving for k in ("safe_cw","safe_ccw"))
+    # A tabela conserva o limite de cada célula e direção. Zero não é publicável.
+    if not publishable(stationary, moving):
+        (tables / f"{name}.ron").unlink(missing_ok=True)
+        print(f"{name}: sem tabela navegável; consulte safe_omega.csv", file=sys.stderr)
+        continue
+    cap = moving_cap(moving)
     cells="".join(f'        (speed: {float(r["v"])}, cw: {r["safe_cw"]}, ccw: {r["safe_ccw"]}),\n' for r in moving)
     (tables/f"{name}.ron").write_text(
         f'(\n    yaw_rate_stationary_cw: {stationary["safe_cw"]},\n'
