@@ -3,8 +3,8 @@
 #![deny(clippy::unwrap_used, clippy::float_cmp)]
 
 pub mod angle;
-pub mod body;
 pub mod biomechanics;
+pub mod body;
 pub mod gait;
 pub mod geometry;
 pub mod ik;

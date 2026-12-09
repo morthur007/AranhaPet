@@ -25,7 +25,11 @@ impl Vec3 {
         self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
     }
     pub fn cross(self, rhs: Self) -> Self {
-        Self::new(self.y * rhs.z - self.z * rhs.y, self.z * rhs.x - self.x * rhs.z, self.x * rhs.y - self.y * rhs.x)
+        Self::new(
+            self.y * rhs.z - self.z * rhs.y,
+            self.z * rhs.x - self.x * rhs.z,
+            self.x * rhs.y - self.y * rhs.x,
+        )
     }
     pub fn len(self) -> f64 {
         self.x.hypot(self.y).hypot(self.z)
@@ -45,20 +49,26 @@ impl Vec3 {
         let (sr, cr) = roll.sin_cos();
         let (sp, cp) = pitch.sin_cos();
         let (sy, cy) = yaw.sin_cos();
-        let a = Self::new(self.x, cr*self.y-sr*self.z, sr*self.y+cr*self.z);
-        let b = Self::new(cp*a.x+sp*a.z, a.y, -sp*a.x+cp*a.z);
-        Self::new(cy*b.x-sy*b.y, sy*b.x+cy*b.y, b.z)
+        let a = Self::new(self.x, cr * self.y - sr * self.z, sr * self.y + cr * self.z);
+        let b = Self::new(cp * a.x + sp * a.z, a.y, -sp * a.x + cp * a.z);
+        Self::new(cy * b.x - sy * b.y, sy * b.x + cy * b.y, b.z)
     }
 }
 impl Add for Vec3 {
     type Output = Self;
-    fn add(self, rhs: Self) -> Self { Self::new(self.x+rhs.x,self.y+rhs.y,self.z+rhs.z) }
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
+    }
 }
 impl Sub for Vec3 {
     type Output = Self;
-    fn sub(self, rhs: Self) -> Self { Self::new(self.x-rhs.x,self.y-rhs.y,self.z-rhs.z) }
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
+    }
 }
 impl Mul<f64> for Vec3 {
     type Output = Self;
-    fn mul(self, rhs: f64) -> Self { Self::new(self.x*rhs,self.y*rhs,self.z*rhs) }
+    fn mul(self, rhs: f64) -> Self {
+        Self::new(self.x * rhs, self.y * rhs, self.z * rhs)
+    }
 }
