@@ -15,7 +15,14 @@ pub struct TickContext<'a> {
 }
 
 pub fn legacy_tick(runtime: &mut Runtime, ctx: TickContext<'_>) -> Result<RuntimeFrame, String> {
-    runtime.tick(ctx.sim, ctx.nav, ctx.world, ctx.graph, ctx.config, ctx.changes)
+    runtime.tick(
+        ctx.sim,
+        ctx.nav,
+        ctx.world,
+        ctx.graph,
+        ctx.config,
+        ctx.changes,
+    )
 }
 
 /// A rejected speculative tick cannot mutate any of these five states.
@@ -68,7 +75,14 @@ impl TransactionPolicy {
         match source {
             Source::Navigation => {
                 let command = next_nav.command.clone();
-                next_runtime.issue(&mut next_nav, ctx.world, ctx.graph, ctx.sim, command, ctx.config)?;
+                next_runtime.issue(
+                    &mut next_nav,
+                    ctx.world,
+                    ctx.graph,
+                    ctx.sim,
+                    command,
+                    ctx.config,
+                )?;
             }
             other => next_runtime.request_source(other)?,
         }
@@ -98,14 +112,32 @@ impl TransactionPolicy {
             if hold {
                 r.request_source(Source::Hold)?;
             }
-            let frame = r.tick(&mut sim, &mut nav, &mut world, &mut graph, ctx.config, ctx.changes)?;
+            let frame = r.tick(
+                &mut sim,
+                &mut nav,
+                &mut world,
+                &mut graph,
+                ctx.config,
+                ctx.changes,
+            )?;
             validate(&mut v, &frame, &world, sim.dt)?;
-            Ok(Candidate { runtime: r, sim, nav, world, graph, validator: v, frame })
+            Ok(Candidate {
+                runtime: r,
+                sim,
+                nav,
+                world,
+                graph,
+                validator: v,
+                frame,
+            })
         };
         let (candidate, disposition) = if self.latched() {
             match preview(true) {
                 Ok(c) => (c, TickDisposition::Held),
-                Err(e) => { self.rejected += 1; return Err(format!("held tick rejected: {e}")); }
+                Err(e) => {
+                    self.rejected += 1;
+                    return Err(format!("held tick rejected: {e}"));
+                }
             }
         } else {
             match preview(false) {
