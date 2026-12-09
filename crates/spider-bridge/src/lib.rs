@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod brain_host;
+pub mod eco_host;
 pub mod envelope;
 pub mod fixture;
 pub mod invariants;

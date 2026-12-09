@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 spider-brain = { path = "../spider-brain" }
+spider-eco = { path = "../spider-eco" }
 spider-runtime = { path = "../spider-runtime" }
 spider-core = { path = "../spider-core" }
 spider-world = { path = "../spider-world" }

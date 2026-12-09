@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/spider-core", "crates/spider-render", "crates/spider-world", "crates/spider-bridge", "crates/spider-runtime", "crates/spider-brain"]
+members = ["crates/spider-core", "crates/spider-render", "crates/spider-world", "crates/spider-bridge", "crates/spider-runtime", "crates/spider-brain", "crates/spider-eco"]
 
 [workspace.package]
 version = "0.1.0"

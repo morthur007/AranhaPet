@@ -1,0 +1,18 @@
+(
+    // Absolute physical prey measurements; not multiplied with spider size.
+    ant_size_px: 6.0,
+    fly_size_px: 8.0,
+    ant_speed_px_s: 6.0,
+    ant_flee_speed_px_s: 22.0,
+    fly_speed_px_s: 90.0,
+    ant_alert_px: 65.0,
+    fly_alert_px: 22.0,
+    fly_takeoff_speed_px_s: 35.0,
+    fly_dwell_min_s: 3.0,
+    fly_dwell_max_s: 12.0,
+    ant_spawn_per_s: 0.05,
+    fly_spawn_per_s: 0.05,
+    max_ants: 4,
+    max_flies: 4,
+    novelty_s: 30.0,
+)

@@ -157,12 +157,21 @@ register('temperament', 'I', 'senses.visual_radius', 'senses.half_fov_deg',
          'max_action_ticks', 'commitment', 'epsilon', 'impulsivity', 'max_prey_ratio',
          'stalk_radius', 'strike_radius', 'capture_radius', 'min_walkable_len', 'circadian.*')
 
+# P denotes physical screen quantities, including px/s. They are never
+# rescaled when normalizing the spider skeleton.
+register('ecology', 'P', 'ant_size_px', 'fly_size_px', 'ant_speed_px_s',
+         'ant_flee_speed_px_s', 'fly_speed_px_s', 'ant_alert_px', 'fly_alert_px',
+         'fly_takeoff_speed_px_s')
+register('ecology', 'I', 'fly_dwell_min_s', 'fly_dwell_max_s', 'ant_spawn_per_s',
+         'fly_spawn_per_s', 'max_ants', 'max_flies', 'novelty_s')
+
 def category(path):
     parts = path.parts
     if 'species' in parts:
         if path.name == 'canon.ron': return 'canon'
         if path.parent.name == 'yaw': return 'yaw'
         if path.parent.name == 'temperament': return 'temperament'
+        if path.parent.name == 'ecology': return 'ecology'
         if path.parent.name == 'envelopes': return 'envelope'
         if path.parent.name in ('motor', 'turn'): return 'motor'
         if path.parent.name == 'navigation': return 'support'
