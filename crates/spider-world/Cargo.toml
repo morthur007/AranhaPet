@@ -1,0 +1,14 @@
+[package]
+name = "spider-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+spider-core = { path = "../spider-core" }
+serde = { version = "1.0.229", features = ["derive"] }
+ron = "0.12.3"
+spider-render = { path = "../spider-render" }
+
+[dev-dependencies]
+proptest = "1"
