@@ -9,3 +9,5 @@ mod joints;
 pub use joints::{joint_angles, JointAngles, JointBounds, JOINT_NAMES};
 mod bounded;
 pub use bounded::{solve_leg_bounded, LegConstraints, LegRequest};
+mod attachments;
+pub use attachments::{compact_generic, prosoma_radius, LegAttachment, PROSOMA_RADII};

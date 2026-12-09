@@ -1,7 +1,7 @@
 //! Stateful, read-only observer of canonical frames. Transport is explicit.
 use super::{
     segment_distance, solve_leg, solve_leg_bounded, Anatomy, LegConstraints, LegGeometry,
-    LegRequest, SolveError,
+    LegAttachment, LegRequest, SolveError, prosoma_radius,
 };
 use crate::{vec3::Vec3, FrameReport, Vec2};
 
@@ -123,6 +123,7 @@ pub struct Shadow3D {
     previous: Option<Frame3D>,
     previous_v: f64,
     constraints: Option<LegConstraints>,
+    attachments: Option<Vec<LegAttachment>>,
 }
 impl Shadow3D {
     pub fn new(config: PoseConfig, profiles: Vec<LegProfile>) -> Result<Self, String> {
@@ -151,6 +152,7 @@ impl Shadow3D {
             previous: None,
             previous_v: 0.0,
             constraints: None,
+            attachments: None,
         })
     }
     /// Opt in before the first observation. The default path is unchanged.
@@ -159,6 +161,43 @@ impl Shadow3D {
             return Err("invalid constraints or observer already started".into());
         }
         self.constraints = Some(limits);
+        Ok(self)
+    }
+
+    /// Opt-in anatomical roots and rigid lengths, before any observation.
+    /// Does not mutate FrameReport, Simulation or canonical reach.
+    pub fn with_attachments(mut self, roots: Vec<LegAttachment>) -> Result<Self, String> {
+        if self.previous.is_some() || self.attachments.is_some() || roots.len() != self.profiles.len() {
+            return Err("invalid attachment count or observer already configured".into());
+        }
+        for (i, root) in roots.iter().enumerate() {
+            if !root.local.is_finite()
+                || !(0.9..=1.0).contains(&prosoma_radius(root.local))
+                || !root.length_factor.is_finite()
+                || root.length_factor <= 0.0
+                || roots[..i].iter().any(|r| r.name == root.name)
+            {
+                return Err(format!("invalid anatomical attachment {}", root.name));
+            }
+            let profile = self.profiles.iter_mut().find(|p| p.name == root.name)
+                .ok_or_else(|| format!("unknown anatomical attachment {}", root.name))?;
+            profile.anatomy.lengths = profile.anatomy.lengths.map(|l| l * root.length_factor);
+            if !profile.anatomy.validate() {
+                return Err(format!("invalid attached anatomy {}", root.name));
+            }
+        }
+        // Root packing must leave room for both proximal capsules. The
+        // ordinary whole-frame clearance audit still checks all segments.
+        for (i, a) in roots.iter().enumerate() {
+            for b in &roots[i + 1..] {
+                let radius = |name: &str| self.profiles.iter().find(|p| p.name == name)
+                    .map_or(f64::INFINITY, |p| p.anatomy.radii[0]);
+                if a.local.dist(b.local) < radius(&a.name) + radius(&b.name) + self.config.min_capsule_clearance {
+                    return Err(format!("overlapping attachments {} and {}", a.name, b.name));
+                }
+            }
+        }
+        self.attachments = Some(roots);
         Ok(self)
     }
 
@@ -272,9 +311,14 @@ impl Shadow3D {
                 .find(|l| l.name == p.name)
                 .ok_or("leg absent")?;
             let local = (l.hip_world - frame.body.pos).rotate(-frame.body.heading);
-            let hip = body.transform(Vec3::from_xy(local, p.hip_z));
+            let root = next.attachments.as_ref()
+                .and_then(|roots| roots.iter().find(|r| r.name == p.name));
+            let hip = body.transform(root.map_or(Vec3::from_xy(local, p.hip_z), |r| r.local));
             let target = Vec3::from_xy(l.foot_world, if l.stance { 0.0 } else { l.swing_height });
-            let outward = Vec3::from_xy(l.foot_world - l.hip_world, 0.0);
+            let outward = Vec3::from_xy(
+                l.foot_world - if root.is_some() { hip.xy() } else { l.hip_world },
+                0.0,
+            );
             let geometry = if let Some(limits) = next.constraints {
                 let previous = next
                     .previous
