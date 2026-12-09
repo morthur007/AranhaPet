@@ -392,6 +392,25 @@ impl Simulation {
         self.step_internal(desired_v, desired_omega, None)
     }
 
+    /// Experimental: advance one stationary recentering tick with a tighter
+    /// home tolerance. The ordinary swing planner and all checks are reused.
+    /// Neither the configured walking threshold nor the legacy API is changed.
+    pub fn step_precise_turn_prepare(&mut self, tolerance: f64) -> Result<FrameReport, String> {
+        if !tolerance.is_finite()
+            || tolerance <= 0.0
+            || tolerance > self.gait.settle_threshold
+            || self.body.vel.abs() > 1e-8
+        {
+            return Err("invalid precise turn preparation".into());
+        }
+        let mut candidate = self.clone();
+        candidate.gait.settle_threshold = tolerance;
+        let frame = candidate.step(0.0, 0.0)?;
+        candidate.gait.settle_threshold = self.gait.settle_threshold;
+        *self = candidate;
+        Ok(frame)
+    }
+
     /// Experimental: prefer one group during a stationary turn tick.
     /// No active swing is interrupted and no step eligibility is bypassed.
     /// The caller must stop passing the preference after the first swing starts.
@@ -1041,6 +1060,43 @@ mod tests {
             // Characterization of the legacy API, not the desired policy.
             assert_eq!(first.as_deref(), Some("B"), "{speed}/{ticks}");
         }
+    }
+
+    #[test]
+    fn precise_turn_preparation_recenters_the_two_residual_entries() {
+        for (speed, ticks) in [(35.0, 60), (45.0, 120)] {
+            let mut sim = residual_turn_entry(speed, ticks);
+            let before = sim.body;
+            let threshold = sim.gait.settle_threshold;
+            for _ in 0..300 {
+                let entry = sim.turn_entry();
+                if entry.settled && entry.max_home_error <= 1e-9 {
+                    break;
+                }
+                let frame = sim.step_precise_turn_prepare(1e-9).expect("prepare");
+                assert!(frame.violations.is_empty());
+                assert!(frame.body.pos.dist(before.pos) < 1e-9);
+                assert!((frame.body.heading - before.heading).abs() < 1e-9);
+                assert!((sim.gait.settle_threshold - threshold).abs() < 1e-12);
+            }
+            let entry = sim.turn_entry();
+            assert!(entry.settled);
+            assert!(entry.max_home_error <= 1e-9, "{speed}/{ticks}: {entry:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_precise_turn_preparation_is_atomic() {
+        let mut sim = simulation();
+        let before = sim.clone();
+        for tolerance in [0.0, -1.0, f64::NAN, 1.0] {
+            assert!(sim.step_precise_turn_prepare(tolerance).is_err());
+            assert_eq!(sim, before);
+        }
+        sim.step(45.0, 0.0).expect("walk");
+        let before = sim.clone();
+        assert!(sim.step_precise_turn_prepare(1e-9).is_err());
+        assert_eq!(sim, before);
     }
 
     #[test]
