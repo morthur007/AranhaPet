@@ -767,6 +767,7 @@ dependencies = [
  "spider-brain",
  "spider-core",
  "spider-eco",
+ "spider-render",
  "spider-runtime",
  "spider-world",
 ]

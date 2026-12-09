@@ -1,0 +1,9 @@
+// Engineering screening bounds, NOT biological joint limits.
+// Angles are unsigned deflections, 0 degrees = straight.
+(
+    min_deg: (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    max_deg: (1.0, 145.0, 80.0, 155.0, 80.0, 145.0),
+    min_reach: 8.0,
+    min_gap: 6.0,
+    max_segment_rate_deg_s: 720.0,
+)

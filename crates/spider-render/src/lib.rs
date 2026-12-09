@@ -3,6 +3,7 @@
 
 pub mod scene;
 pub mod sheet;
+pub mod spatial;
 pub mod svg;
 pub mod walk;
 

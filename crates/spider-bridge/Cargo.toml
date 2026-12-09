@@ -12,3 +12,6 @@ spider-core = { path = "../spider-core" }
 spider-world = { path = "../spider-world" }
 serde = { version = "1.0.229", features = ["derive"] }
 ron = "0.12.3"
+
+[dev-dependencies]
+spider-render = { path = "../spider-render" }

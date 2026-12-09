@@ -3,6 +3,7 @@
 #![deny(clippy::unwrap_used, clippy::float_cmp)]
 
 pub mod angle;
+pub mod biomechanics;
 pub mod body;
 pub mod gait;
 pub mod geometry;
@@ -11,6 +12,7 @@ pub mod invariants;
 pub mod leg;
 pub mod rng;
 pub mod vec2;
+pub mod vec3;
 
 pub use body::{Body, BodyError, BodyLimits};
 pub use gait::{

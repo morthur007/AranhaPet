@@ -1,6 +1,7 @@
 //! Desktop boundary. The certified core and world never depend on this crate.
 #![forbid(unsafe_code)]
 
+pub mod biomechanics;
 pub mod brain_host;
 pub mod eco_host;
 pub mod envelope;
@@ -9,6 +10,7 @@ pub mod invariants;
 pub mod motor_model;
 pub mod preview;
 pub mod scale;
+pub mod spatial_audit;
 pub mod species;
 
 pub use scale::{
