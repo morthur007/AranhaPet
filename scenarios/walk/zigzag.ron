@@ -1,0 +1,16 @@
+// Zigue-zague com alternância de yaw em segmentos de duração igual.
+(
+    name: "zigzag",
+    dt: 0.016666666666666666,
+    ticks: 720,
+    body: (pos: (0.0, 0.0), heading: 0.0, max_accel: 180.0, max_omega: 1.2),
+    species_file: "../../species/generic.ron",
+    commands: [
+        (from_tick: 0, until_tick: 120, v: 30.0, omega: 0.08),
+        (from_tick: 120, until_tick: 240, v: 30.0, omega: -0.08),
+        (from_tick: 240, until_tick: 360, v: 30.0, omega: 0.08),
+        (from_tick: 360, until_tick: 480, v: 30.0, omega: -0.08),
+        (from_tick: 480, until_tick: 600, v: 30.0, omega: 0.08),
+        (from_tick: 600, until_tick: 720, v: 30.0, omega: -0.08),
+    ],
+)

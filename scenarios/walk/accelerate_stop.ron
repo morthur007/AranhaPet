@@ -1,0 +1,12 @@
+// Acelera, mantém o deslocamento e recebe comando zero para desacelerar até parar.
+(
+    name: "accelerate_stop",
+    dt: 0.016666666666666666,
+    ticks: 480,
+    body: (pos: (0.0, 0.0), heading: 0.0, max_accel: 180.0, max_omega: 1.2),
+    species_file: "../../species/generic.ron",
+    commands: [
+        (from_tick: 0, until_tick: 240, v: 55.0, omega: 0.0),
+        (from_tick: 240, until_tick: 480, v: 0.0, omega: 0.0),
+    ],
+)

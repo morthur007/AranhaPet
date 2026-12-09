@@ -1,0 +1,11 @@
+(
+    yaw_rate_stationary_cw: 0.01,
+    yaw_rate_stationary_ccw: 0.01,
+    yaw_rate_moving_max: 0.06,
+    moving: [
+        (speed: 15.0, cw: 0.3, ccw: 0.06),
+        (speed: 25.0, cw: 0.08, ccw: 0.08),
+        (speed: 35.0, cw: 0.3, ccw: 0.12),
+        (speed: 45.0, cw: 0.3, ccw: 0.12),
+    ],
+)

@@ -1,0 +1,3 @@
+// Dentro do alcance mínimo (|l1-l2| = 90, d = 50): dobra total.
+(name: "inside_min", target: (40.0, 30.0),
+ kind: TwoBone(l1: 150.0, l2: 60.0, bend: Left))

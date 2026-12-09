@@ -1,0 +1,4 @@
+// Alvo exatamente no alcance máximo (d = l1 + l2 = 200): o pé encosta, mas reached=false
+// porque o clamp usa eps (ver DECISIONS #3).
+(name: "max_reach", target: (200.0, 0.0),
+ kind: TwoBone(l1: 100.0, l2: 100.0, bend: Left))

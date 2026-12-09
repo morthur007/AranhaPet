@@ -1,0 +1,2 @@
+(name: "four_curl", target: (30.0, -90.0),
+ kind: Fabrik(lengths: [60.0, 50.0, 40.0, 30.0], angles_deg: [-30.0, 20.0, 60.0, 110.0], tolerance: 0.001, max_iters: 100))

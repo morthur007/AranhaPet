@@ -1,0 +1,3 @@
+// Mesmo alvo que bend_left: o cotovelo deve ficar abaixo (direita na tela).
+(name: "bend_right", target: (120.0, 50.0),
+ kind: TwoBone(l1: 100.0, l2: 100.0, bend: Right))

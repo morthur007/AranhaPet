@@ -1,0 +1,3 @@
+// Além do alcance total: cadeia reta em direção ao alvo, converged=false.
+(name: "beyond", target: (300.0, -200.0),
+ kind: Fabrik(lengths: [80.0, 60.0, 40.0], angles_deg: [10.0, 50.0, 90.0], tolerance: 0.001, max_iters: 100))

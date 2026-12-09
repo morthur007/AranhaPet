@@ -1,0 +1,10 @@
+(
+    name: "z_tie_rejected",
+    world: (screen: (min: (x: 0.000000, y: 0.000000), max: (x: 2400.000000, y: 1800.000000)), windows: [(id: "z1", rect: (min: (x: 800.000000, y: 700.000000), max: (x: 1200.000000, y: 1000.000000)), z: 1), (id: "z2", rect: (min: (x: 1300.000000, y: 700.000000), max: (x: 1700.000000, y: 1000.000000)), z: 1)], rail_offset: 0.0, margin_extra: 10.0),
+    start: (x: 1000.000000, y: 700.000000),
+    heading: 0.000000000000,
+    command: (kind: "Follow", rail: "window:z1", s: 0.000000, dir: 1),
+    ticks: 1,
+    actions: [],
+    cross_track_limit: 10.00,
+)

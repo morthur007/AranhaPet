@@ -1,0 +1,3 @@
+// 2 ossos (mesmo caso do two_bone_ik: dá para comparar o pé).
+(name: "two_bone", target: (80.0, 120.0),
+ kind: Fabrik(lengths: [100.0, 100.0], angles_deg: [20.0, 70.0], tolerance: 0.001, max_iters: 100))

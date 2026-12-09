@@ -1,0 +1,11 @@
+(
+    name: "window_resize",
+    world: (screen: (min: (x: 0.0, y: 0.0), max: (x: 2400.0, y: 1800.0)), windows: [(id: "mobile", rect: (min: (x: 800.0, y: 700.0), max: (x: 1400.0, y: 1100.0)), z: 1)], rail_offset: 0.0, margin_extra: 10.0),
+    start: (x: 900.0, y: 700.0),
+    heading: 0.0,
+    command: (kind: "Follow", rail: "window:mobile", s: 0.0, dir: 1),
+    ticks: 900,
+    actions: [(tick: 60, kind: "Resize", id: "mobile", rect: Some((min: (x: 800.0, y: 700.0), max: (x: 1450.0, y: 1100.0))))],
+    cross_track_limit: 10.0,
+    expect_release: true,
+)

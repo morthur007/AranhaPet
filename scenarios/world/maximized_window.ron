@@ -1,0 +1,10 @@
+(
+    name: "maximized_window",
+    world: (screen: (min: (x: 0.000000, y: 0.000000), max: (x: 2400.000000, y: 1800.000000)), windows: [(id: "maximized", rect: (min: (x: 0.000000, y: 0.000000), max: (x: 2400.000000, y: 1800.000000)), z: 1)], rail_offset: 0.0, margin_extra: 10.0),
+    start: (x: 1200.000000, y: 280.000000),
+    heading: 0.000000000000,
+    command: (kind: "Follow", rail: "screen", s: 0.000000, dir: 1),
+    ticks: 2000,
+    actions: [],
+    cross_track_limit: 10.00,
+)

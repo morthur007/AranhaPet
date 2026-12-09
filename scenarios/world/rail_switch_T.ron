@@ -1,0 +1,12 @@
+(
+    name: "rail_switch_T",
+    world: (screen: (min: (x: 0.000000, y: 0.000000), max: (x: 2400.000000, y: 1800.000000)), windows: [(id: "left", rect: (min: (x: 600.000000, y: 600.000000), max: (x: 1200.000000, y: 1000.000000)), z: 1), (id: "right", rect: (min: (x: 1200.000000, y: 800.000000), max: (x: 1600.000000, y: 1200.000000)), z: 2)], rail_offset: 0.0, margin_extra: 10.0),
+    start: (x: 1200.000000, y: 900.000000),
+    heading: 1.570796326795,
+    command: (kind: "Goal", rail: "window:right", s: 1400.000000, dir: 1),
+    ticks: 2000,
+    actions: [],
+    expects_translation: true,
+    cross_track_limit: 10.00,
+    expect_surface_switch: true,
+)

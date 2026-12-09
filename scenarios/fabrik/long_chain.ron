@@ -1,0 +1,5 @@
+// 8 segmentos (como uma teia ou uma perna longa).
+(name: "long_chain", target: (110.0, -70.0),
+ kind: Fabrik(lengths: [30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0],
+              angles_deg: [0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0, 105.0],
+              tolerance: 0.001, max_iters: 200))

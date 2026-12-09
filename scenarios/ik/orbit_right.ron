@@ -1,0 +1,3 @@
+// Alvo orbitando em 16 ângulos, bend Right.
+(name: "orbit_right", target: (150.0, 0.0), orbit: Some(16),
+ kind: TwoBone(l1: 100.0, l2: 100.0, bend: Right))

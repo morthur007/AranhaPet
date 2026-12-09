@@ -1,0 +1,4 @@
+// Cadeia inicial quase reta, alvo fora do eixo (o caso exatamente colinear no eixo é a
+// limitação conhecida do FABRIK; ver DECISIONS #12).
+(name: "near_straight", target: (60.0, 60.0),
+ kind: Fabrik(lengths: [60.0, 50.0, 40.0], angles_deg: [0.0, 0.0, 0.0], tolerance: 0.001, max_iters: 100))

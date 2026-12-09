@@ -1,0 +1,9 @@
+// Curva contínua: raio nominal aproximado v/omega = 437.5 px.
+(
+    name: "circle",
+    dt: 0.016666666666666666,
+    ticks: 900,
+    body: (pos: (0.0, 0.0), heading: 0.0, max_accel: 180.0, max_omega: 1.2),
+    species_file: "../../species/generic.ron",
+    commands: [(from_tick: 0, until_tick: 900, v: 35.0, omega: 0.08)],
+)

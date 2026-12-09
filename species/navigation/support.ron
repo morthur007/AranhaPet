@@ -1,0 +1,2 @@
+// Histerese dos referenciais de apoio do navegador.
+(exit_radius_factor: 1.5, min_dwell_ticks: 60)
