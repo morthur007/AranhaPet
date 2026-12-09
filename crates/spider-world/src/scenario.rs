@@ -434,7 +434,30 @@ pub fn run_scenario_observed(
     scenario: &ScenarioFile,
     species: LoadedSpecies,
     body_extent: f64,
-    mut observe: impl FnMut(&spider_core::FrameReport, &ControlOutput, &Navigator, Option<MotorPhase>, Vec2) -> Result<(), String>,
+    observe: impl FnMut(
+        &spider_core::FrameReport,
+        &ControlOutput,
+        &Navigator,
+        Option<MotorPhase>,
+        Vec2,
+    ) -> Result<(), String>,
+) -> Result<ScenarioArtifacts, String> {
+    run_scenario_observed_with_body(scenario, species, body_extent, None, observe)
+}
+
+/// Opt-in preview renderer; original route strip and all goldens stay unchanged.
+pub fn run_scenario_observed_with_body(
+    scenario: &ScenarioFile,
+    species: LoadedSpecies,
+    body_extent: f64,
+    drawing: Option<&crate::render::BodyDrawing<'_>>,
+    mut observe: impl FnMut(
+        &spider_core::FrameReport,
+        &ControlOutput,
+        &Navigator,
+        Option<MotorPhase>,
+        Vec2,
+    ) -> Result<(), String>,
 ) -> Result<ScenarioArtifacts, String> {
     if !body_extent.is_finite() || body_extent < 0.0 {
         return Err("invalid body extent".into());
@@ -443,7 +466,8 @@ pub fn run_scenario_observed(
     nav_config.validate()?;
     let r_max = calculate_r_max(&species.gait.legs);
     let world_config: WorldConfig = scenario.world.clone().try_into()?;
-    let mut world = World::build(world_config, r_max.max(body_extent)).map_err(|error| error.to_string())?;
+    let mut world =
+        World::build(world_config, r_max.max(body_extent)).map_err(|error| error.to_string())?;
     let body_limits = BodyLimits {
         max_accel: nav_config.max_accel,
         max_omega: nav_config.max_omega,
@@ -1023,7 +1047,17 @@ pub fn run_scenario_observed(
         current_ld,
     );
     let nav_plots_svg = render_nav_plots(&samples, 1200.0, 720.0);
-    let frame_strip_svg = render_route_strip(&world, &route_snapshot, &frame_visuals, 1200.0);
+    let frame_strip_svg = if let Some(drawing) = drawing {
+        crate::render::render_route_strip_with_body(
+            &world,
+            &route_snapshot,
+            &frame_visuals,
+            1200.0,
+            drawing,
+        )
+    } else {
+        render_route_strip(&world, &route_snapshot, &frame_visuals, 1200.0)
+    };
     let metrics = ScenarioMetrics {
         ticks: scenario.ticks,
         violations: violations.clone(),
@@ -1223,7 +1257,10 @@ pub fn fuzz_world(seed: u64, ticks: usize, species: &LoadedSpecies) -> Result<u6
 }
 
 pub fn fuzz_world_observed(
-    seed: u64, ticks: usize, species: &LoadedSpecies, body_extent: f64,
+    seed: u64,
+    ticks: usize,
+    species: &LoadedSpecies,
+    body_extent: f64,
     mut observe: impl FnMut(&spider_core::FrameReport) -> Result<(), String>,
 ) -> Result<u64, String> {
     if !body_extent.is_finite() || body_extent < 0.0 {

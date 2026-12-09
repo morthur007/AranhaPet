@@ -116,6 +116,9 @@ register('species', 'I', 'nav.nav_k_ld', 'nav.vertex_turn_angle', 'nav.turn_stop
          'gait.swing_dur_min', 'gait.swing_dur_max', 'gait.cooldown_ticks',
          'nav.support_switch.exit_radius_factor', 'nav.support_switch.min_dwell_ticks', 'size.time_scale')
 register('species', 'P', 'size.reach_px')
+for (cat, path), dim in list(REGISTRY.items()):
+    if cat == 'species' and path[0] == 'envelope':
+        REGISTRY[('envelope', path[1:])] = dim
 register('yaw', 'V', 'moving.*.speed')
 register('yaw', 'I', 'yaw_rate_stationary_cw', 'yaw_rate_stationary_ccw', 'yaw_rate_moving_max',
          'moving.*.cw', 'moving.*.ccw')
@@ -145,6 +148,7 @@ def category(path):
     if 'species' in parts:
         if path.name == 'canon.ron': return 'canon'
         if path.parent.name == 'yaw': return 'yaw'
+        if path.parent.name == 'envelopes': return 'envelope'
         if path.parent.name in ('motor', 'turn'): return 'motor'
         if path.parent.name == 'navigation': return 'support'
         return 'species'

@@ -1,0 +1,11 @@
+// Experimental explicit envelope. No change to certified generic RON.
+(
+    parts: [
+        (kind: Cephalothorax, polygon: [(110.0,0.0),(105.0,45.0),(70.0,60.0),(-70.0,60.0),(-105.0,45.0),(-110.0,0.0),(-105.0,-45.0),(-70.0,-60.0),(70.0,-60.0),(105.0,-45.0)], hosts_hips: true, collides_with_legs: true),
+        (kind: Abdomen, polygon: [(-175.0,-12.0),(-115.0,-12.0),(-115.0,12.0),(-175.0,12.0)], hosts_hips: false, collides_with_legs: true),
+        (kind: Chelicerae, polygon: [(111.0,-8.0),(130.0,-8.0),(130.0,8.0),(111.0,8.0)], hosts_hips: false, collides_with_legs: true),
+    ],
+    com_offset: (-1.0,0.0),
+    anchors: (eyes: (100.0,0.0), mouth: (130.0,0.0), spinneret: (-175.0,0.0)),
+    body_clearance: 6.0,
+)

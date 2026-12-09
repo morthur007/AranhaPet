@@ -79,3 +79,10 @@
 | 63 | A navegação integrada de `generic` usa `gait_yaw_rate = 0.08` rad/s também em movimento | O limite de 0,12 rad/s passou do primeiro canto do fuzz, mas a retomada em `Following` chegou a 0,61 rad/s. Depois de limitar simultaneamente a velocidade linear em curva, 0,12 ainda deixou folga de 5,918 px em outro giro. 0,08 rad/s, já usado nos cenários curvos da marcha, passou nas três seeds e preservou pelo menos 6,719 px nos cenários de mundo. |
 | 64 | Alvo de seguimento 2 px para dentro da zona segura e realinhamento de reentrada abaixo de 5° | O seguimento após o giro ultrapassava a borda da zona segura. A margem atua apenas no alvo de direção. O alinhamento mais preciso evita a retomada lenta pelo conector após fechar uma janela. |
 | 65 | O limiar de 0,8 se aplica à eficiência de translação | Aprovado pelo usuário. A eficiência total permanece no relatório, junto com o tempo de giro estacionário. A janela móvel continua contribuindo para a distância mundial percorrida. |
+
+## Estágio 3.1 — candidato, pendente de certificação
+
+- 66: régua canônica em `species/canon.ron`; tamanho físico somente em `spider-bridge`; carregadores históricos preservados para os experimentos wide.
+- 67: registry dimensional fail-closed; normalização offline não sobrescreve originais; tempo reservado 1.
+- 68: envelope explícito com COM fornecido, host poligonal e folga corporal de 6 u. Invariantes antigas continuam ativas. Margem usa o maior alcance/extent.
+- 69: novo desenho somente como prévia; nenhuma alteração de snapshot aceita ainda. Consulte `docs/ESTAGIO3_1.md`.

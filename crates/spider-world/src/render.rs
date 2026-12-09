@@ -241,12 +241,39 @@ pub fn render_nav_plots(samples: &[NavSample], width: f64, height: f64) -> Strin
     svg
 }
 
+/// Body geometry for the Stage 3.1 preview. Does not affect simulation.
+pub struct BodyDrawing<'a> {
+    pub parts: &'a [Vec<Vec2>],
+    pub reference_diameter: f64,
+}
+
 #[must_use]
 pub fn render_route_strip(
     world: &World,
     route: &[Vec2],
     frames: &[FrameVisual],
     width: f64,
+) -> String {
+    render_route_strip_impl(world, route, frames, width, None)
+}
+
+#[must_use]
+pub fn render_route_strip_with_body(
+    world: &World,
+    route: &[Vec2],
+    frames: &[FrameVisual],
+    width: f64,
+    body: &BodyDrawing<'_>,
+) -> String {
+    render_route_strip_impl(world, route, frames, width, Some(body))
+}
+
+fn render_route_strip_impl(
+    world: &World,
+    route: &[Vec2],
+    frames: &[FrameVisual],
+    width: f64,
+    body: Option<&BodyDrawing<'_>>,
 ) -> String {
     let height = 430.0;
     let mut svg = header(width, height);
@@ -327,7 +354,8 @@ pub fn render_route_strip(
         // As poses são desenhadas no referencial local do corpo, mantendo a
         // orientação relativa e as oito articulações reais registradas no tick.
         let local = |point: Vec2| (point - frame.body.pos).rotate(-frame.body.heading);
-        let card_scale = ((card_w - 20.0) / 540.0).min(88.0 / 540.0);
+        let reference_diameter = body.map_or(540.0, |drawing| drawing.reference_diameter);
+        let card_scale = ((card_w - 20.0) / reference_diameter).min(88.0 / reference_diameter);
         let to_card = |point: Vec2| Vec2::new(cx + point.x * card_scale, cy + point.y * card_scale);
         for leg in &frame.legs {
             let hip = to_card(local(leg.hip));
@@ -336,7 +364,22 @@ pub fn render_route_strip(
             let color = if leg.stance { "#2a9d8f" } else { "#b77906" };
             svg.push_str(&format!(r##"<path d="M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}" fill="none" stroke="{}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="{:.2}" cy="{:.2}" r="2.5" fill="#475569"/><circle cx="{:.2}" cy="{:.2}" r="2.8" fill="{}"/>"##, hip.x, hip.y, joint.x, joint.y, foot.x, foot.y, color, joint.x, joint.y, foot.x, foot.y, color));
         }
-        svg.push_str(&format!(r##"<ellipse cx="{cx:.2}" cy="{cy:.2}" rx="{:.2}" ry="{:.2}" fill="#475569" stroke="#1e293b" stroke-width="1.2"/><line x1="{cx:.2}" y1="{cy:.2}" x2="{:.2}" y2="{cy:.2}" stroke="#fff" stroke-width="1.8"/>"##, 110.0 * card_scale, 50.0 * card_scale, cx + 28.0 * card_scale));
+        if let Some(drawing) = body {
+            for polygon in drawing.parts {
+                let coords = polygon
+                    .iter()
+                    .map(|p| {
+                        let q = to_card(*p);
+                        format!("{:.2},{:.2}", q.x, q.y)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                svg.push_str(&format!(r##"<polygon points="{coords}" fill="#475569" stroke="#1e293b" stroke-width="1.2"/>"##));
+            }
+            svg.push_str(&format!(r##"<line x1="{cx:.2}" y1="{cy:.2}" x2="{:.2}" y2="{cy:.2}" stroke="#fff" stroke-width="1.8"/>"##, cx + drawing.reference_diameter * (28.0/540.0) * card_scale));
+        } else {
+            svg.push_str(&format!(r##"<ellipse cx="{cx:.2}" cy="{cy:.2}" rx="{:.2}" ry="{:.2}" fill="#475569" stroke="#1e293b" stroke-width="1.2"/><line x1="{cx:.2}" y1="{cy:.2}" x2="{:.2}" y2="{cy:.2}" stroke="#fff" stroke-width="1.8"/>"##, 110.0 * card_scale, 50.0 * card_scale, cx + 28.0 * card_scale));
+        }
         svg.push_str(&format!(r##"<text x="{cx:.2}" y="{:.2}" text-anchor="middle" font-family="{}" font-size="10" fill="#334155">tick {} · {}</text>"##, y + 132.0, FONT, frame.tick, if frame.violation { "violação" } else if frame.surface_switch { "troca" } else { "marcha" }));
     }
     svg.push_str("</svg>");

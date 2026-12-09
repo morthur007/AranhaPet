@@ -142,3 +142,21 @@ Comprimento de arco e projeção ponto-polilinha; subtração/interseção de in
 ### Cenários e renderização
 Os 15 arquivos em `scenarios/world/` cobrem reta, canto duro, curva suave, loop de janela, loop da tela, troca em T, oclusão, arraste, troca durante carga, oclusão durante carga, fechamento, janela maximizada, resize, movimento rápido e empate de z. `z_tie_rejected` é teste negativo esperado.
 `spider-world maps` gera os quatro mapas de referência. `spider-world suite` gera `world_map`, `path_overlay`, `nav_plots`, tira de quadros, contact sheet, CSV e relatórios. Como os retângulos e suas bordas são axis-aligned, `rail_corner_smooth` não constitui uma curva física de 15°; o classificador suave é coberto por teste sintético. Uma superfície curva/rotacionada exige extensão separada do modelo. O fuzz integrado varia mundos/objetivos por 10.000 ticks, executa a marcha e compara A* com Dijkstra, repetindo cada seed para verificar determinismo.
+
+## Estágio 3.1 (candidato)
+
+Os valores antes chamados px na mecânica passam a ser
+interpretados como unidades canônicas u; na escala 1
+permanecem idênticos.
+
+O desktop transforma pontos com uma transformação afim,
+vetores livres e grandezas lineares apenas pelo fator,
+nunca tempo/ângulos.
+
+A entrada de produção é `spider_bridge::CanonicalSpecies`,
+sem reescala silenciosa. Envelope é dado canônico adicional;
+o núcleo original continua invariável.
+
+Ver `docs/ESTAGIO3_1.md`, `SCALE_AUDIT.md`, `NAV_CONTRACT.md`.
+Validação experimental pendente; não alterar goldens.
+EOF

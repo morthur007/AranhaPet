@@ -1,0 +1,22 @@
+# From Fedora stage3-final at 4a7707eaa5752fa9088658e481cfa34b65291374
+carried_then_occluded ea51b0348049cd8b
+maximized_window 23ea5b76c919f20a
+occluded_span 42aa3215f1ffa6a6
+rail_corner_hard 96976d060596d570
+rail_corner_hard_mirror e258cfd0dc18f234
+rail_corner_smooth 5e3233f4535a5894
+rail_corner_smooth_mirror 16b25ae9eb831396
+rail_loop_window d2f181bc62cbf1b8
+rail_loop_window_mirror 64548fe4218e9192
+rail_straight fbd9b745b2103971
+rail_switch_T bb1773c83f39c0a3
+screen_border_loop 4c168f835b304a56
+screen_border_loop_mirror 50b07f535589fc2d
+switch_carried 67093f728c1ff343
+window_close c48cf9c33cc04cc2
+window_drag dc76f7fcdd0903cb
+window_fast_move 909b986a90e57aa6
+window_resize b45476a41f3440f5
+fuzz:1 9901a8b35c83f599
+fuzz:1592598566 b74902add199d380
+fuzz:464367618 b2f38c1681385608
