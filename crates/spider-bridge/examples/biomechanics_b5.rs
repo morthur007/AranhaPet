@@ -39,7 +39,10 @@ fn case(
 ) -> Result<(), String> {
     let mut active =
         SpatialRuntime::new(species, Path::new("species/anatomy/generic.ron"), limits)?;
+    let started = std::time::Instant::now();
     let result = run(&mut active);
+    let elapsed = started.elapsed().as_secs_f64();
+    let gaps = active.body_clearance();
     let policy = active.policy();
     let audit = active.audit();
     let pass = result.is_ok()
@@ -47,7 +50,8 @@ fn case(
         && policy.accepted == audit.frames
         && policy.brakes == 0
         && policy.holds == 0
-        && policy.rejected == 0;
+        && policy.rejected == 0
+        && gaps.is_some_and(|g| g.min_leg_gap > 0.0 && g.min_floor_gap >= -1e-8);
     let hash = result
         .as_ref()
         .map_or_else(|_| String::new(), |h| format!("{h:016x}"));
@@ -65,13 +69,15 @@ fn case(
     totals.rejected += policy.rejected;
     writeln!(
         csv,
-        "{id},{hash},{pass},{},{},{},{},{},{:.9},{}",
+        "{id},{hash},{pass},{},{},{},{},{},{:.9},{},{},{elapsed:.6},{}",
         policy.accepted,
         policy.brakes,
         policy.holds,
         policy.rejected,
         active.transport_ticks(),
         active.max_body_speed(),
+        gaps.map_or_else(String::new, |g| format!("{:.9}", g.min_leg_gap)),
+        gaps.map_or_else(String::new, |g| format!("{:.9}", g.min_floor_gap)),
         audit.csv()
     )
     .map_err(|e| e.to_string())?;
@@ -100,7 +106,7 @@ fn main() -> Result<(), String> {
     let mut totals = Totals::default();
     let mut csv =
         BufWriter::new(fs::File::create(out.join("active.csv")).map_err(|e| e.to_string())?);
-    writeln!(csv, "case,planar_hash,case_pass,requested,brakes,holds,rejected,transport_ticks,max_body_speed,{}", Audit::HEADER).map_err(|e| e.to_string())?;
+    writeln!(csv, "case,planar_hash,case_pass,requested,brakes,holds,rejected,transport_ticks,max_body_speed,min_body_gap,min_body_floor_gap,paired_elapsed_s,{}", Audit::HEADER).map_err(|e| e.to_string())?;
     let mut paths = fs::read_dir("scenarios/world")
         .map_err(|e| e.to_string())?
         .map(|e| e.map(|v| v.path()))
