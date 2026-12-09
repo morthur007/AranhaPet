@@ -5,7 +5,6 @@
 pub mod angle;
 pub mod body;
 pub mod biomechanics;
-pub mod vec3;
 pub mod gait;
 pub mod geometry;
 pub mod ik;
@@ -13,6 +12,7 @@ pub mod invariants;
 pub mod leg;
 pub mod rng;
 pub mod vec2;
+pub mod vec3;
 
 pub use body::{Body, BodyError, BodyLimits};
 pub use gait::{

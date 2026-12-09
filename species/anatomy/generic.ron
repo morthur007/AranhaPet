@@ -1,0 +1,18 @@
+// Experimental only. Units u, radians, Hz; no calibrated physical claim.
+(
+    height: 32.0,
+    bob: 1.5,
+    pitch_gain: 0.0004,
+    roll_gain: 0.0008,
+    abdomen_gain: 0.0006,
+    frequency: 3.0,
+    damping: 1.0,
+    max_tilt: 0.16,
+    min_capsule_clearance: 0.0,
+    length_factor: 1.15,
+    fractions: (0.08, 0.05, 0.26, 0.12, 0.20, 0.19, 0.10),
+    radii: (3.0, 2.8, 3.0, 2.8, 2.4, 1.7, 1.1),
+    proximal_bend: 0.18,
+    distal_bend: -0.22,
+    hip_z: 0.0,
+)
