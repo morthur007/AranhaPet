@@ -41,3 +41,28 @@ altura, deflexão proximal e distal. Sem parâmetros usa o sidecar existente.
 Repetir a cobertura para candidatos promissores sem sobrescrever o baseline.
 `poses.jsonl` contém cada tick observado, geometria real, raios e alvos; `null`
 indica IK inválida. Não se fabrica pose alternativa nem se corrige pé inválido.
+
+## Replay interativo
+
+`python3 tools/spatial_viewer/build.py artifacts/stage22-world/rail_corner_smooth/poses.jsonl artifacts/stage22-world/viewer.html`
+
+Abra o HTML local no navegador com WebGL 2. Sem CDN, sem npm, sem servidor,
+sem dependências Cargo novas. Replay a 60 Hz, pausa, busca, velocidade, órbita,
+zoom, câmera seguindo o corpo ou fixa, projeção superior/oblíqua. Pontos de
+contato e geometria vêm do Rust; a malha corporal e sombras ainda são
+aproximações de inspeção. O modo oblíquo preserva XY no plano antes de zoom e
+centralização. Não é wgpu, nem overlay desktop, nem simulação ao vivo. Não se
+interpola poses entre ticks: isso evitaria esconder uma falha ou mover contatos.
+O arquivo pode ser grande: grave apenas um cenário por execução.
+
+## Runner
+
+```
+cargo fmt --all
+bash tools/run_stage22_b2_checks.sh 10000 rail_corner_smooth
+```
+
+O runner preserva os logs dos gates mesmo quando há falhas. Compacte o diretório
+indicado por ARTIFACTS; o HTML é opcional no TAR (reconstruível a partir do JSONL).
+A aprovação requer inspeção visual e revisão dos limites/coverage, não apenas
+um exit code. A certificação anterior continua restrita ao perfil planar.

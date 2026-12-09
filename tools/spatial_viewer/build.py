@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Package actual Rust JSONL poses into an offline WebGL replay."""
+import argparse
+import json
+import math
+from pathlib import Path
+
+
+def finite_vector(value, n):
+    return isinstance(value, list) and len(value) == n and all(
+        type(x) in (float, int) and math.isfinite(x) for x in value
+    )
+
+
+def read_frames(path):
+    frames = []
+    with path.open(encoding="utf-8") as stream:
+        for line_no, line in enumerate(stream, 1):
+            f = json.loads(line)
+            if (type(f.get("tick")) is not int or f["tick"] < 0
+                    or (frames and f["tick"] != frames[-1]["tick"] + 1)
+                    or not finite_vector(f.get("body"), 3)
+                    or not finite_vector(f.get("angles"), 5)
+                    or type(f.get("issues")) is not int or f["issues"] < 0
+                    or not isinstance(f.get("legs"), list) or len(f["legs"]) != 8):
+                raise ValueError(f"invalid frame at line {line_no}")
+            legs = []
+            for leg in f["legs"]:
+                joints = leg.get("joints")
+                if (type(leg.get("stance")) is not bool
+                        or not finite_vector(leg.get("target"), 3)
+                        or not finite_vector(leg.get("radii"), 7)
+                        or any(r <= 0 for r in leg["radii"])
+                        or (joints is not None and (not isinstance(joints, list)
+                            or len(joints) != 8 or not all(finite_vector(p, 3) for p in joints)))):
+                    raise ValueError(f"invalid leg at line {line_no}")
+                # Whitelist numeric fields; never inject input strings into HTML.
+                legs.append({key: leg[key] for key in ("stance", "target", "radii", "joints")})
+            frames.append({**{key: f[key] for key in ("tick", "body", "angles", "issues")}, "legs": legs})
+    if not frames:
+        raise ValueError("empty pose trace")
+    return frames
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("trace", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    frames = read_frames(args.trace)
+    template = Path(__file__).with_name("viewer.html").read_text(encoding="utf-8")
+    payload = json.dumps(frames, separators=(",", ":"), allow_nan=False)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(template.replace("__POSE_DATA__", payload, 1), encoding="utf-8")
+    print(f"{args.output}: {len(frames)} frames, {args.output.stat().st_size} bytes")
+
+
+if __name__ == "__main__":
+    main()
