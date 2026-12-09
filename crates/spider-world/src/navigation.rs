@@ -529,7 +529,11 @@ impl Navigator {
             if closed_visible && !self.reentering && self.path.len() >= 2 {
                 let metric = PathMetric::new(&self.path);
                 let remaining = (metric.total - metric.project(body.pos).s).max(0.0);
-                if remaining <= config.nav_ld_min * 0.5 {
+                // A corner immediately beyond the lap seam must enter the
+                // path before its braking horizon, including discrete capture.
+                let brake_horizon = body.vel.abs() * 2.0 * dt
+                    + body.vel * body.vel / (2.0 * 0.8 * config.max_accel);
+                if remaining <= (config.nav_ld_min * 0.5).max(brake_horizon) {
                     // A new lap is not a new attachment. Do not manufacture a
                     // perpendicular reentry connector from normal cross-track
                     // error when already following the same interior surface.

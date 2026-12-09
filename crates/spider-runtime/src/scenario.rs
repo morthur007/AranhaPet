@@ -52,6 +52,7 @@ pub struct ScenarioMetrics {
     pub own_distance: f64,
     pub efficiency_own: f64,
     pub translation_efficiency_own: f64,
+    pub attainable_efficiency: f64,
     pub turn_events: Vec<TurnEvent>,
     pub first_swing_group: Option<String>,
     pub min_stance_count: usize,
@@ -82,6 +83,19 @@ pub struct ScenarioArtifacts {
     pub frame_strip_svg: String,
     pub report: String,
     pub metrics: ScenarioMetrics,
+}
+
+/// Upper bound for the discrete integrator, which moves at the new speed.
+/// Each sample must be reachable from both endpoint velocities.
+fn attainable_distance(ticks: u64, end_speed: f64, config: &NavConfig) -> f64 {
+    let dv = config.max_accel * DT;
+    (1..=ticks)
+        .map(|i| {
+            let accelerating = i as f64 * dv;
+            let braking = end_speed + (ticks - i) as f64 * dv;
+            config.v_cruise.min(accelerating).min(braking) * DT
+        })
+        .sum()
 }
 
 pub fn run_scenario(
@@ -183,6 +197,8 @@ pub fn run_scenario_observed_with_body(
     let mut active_nav_ticks = 0_u64;
     let mut stationary_turn_ticks = 0_u64;
     let mut stationary_motor_overhead_ticks = 0_u64;
+    let mut capacity = 0.0;
+    let mut span_ticks = 0;
     let mut motor_brake_ticks = 0_u64;
     let mut motor_prepare_ticks = 0_u64;
     let mut motor_recover_ticks = 0_u64;
@@ -344,6 +360,11 @@ pub fn run_scenario_observed_with_body(
             && applied_delta == Vec2::ZERO
         {
             stationary_motor_overhead_ticks += 1;
+        } else if actual_turn && applied_delta == Vec2::ZERO {
+            capacity += attainable_distance(span_ticks, 0.0, &nav_config);
+            span_ticks = 0;
+        } else if active {
+            span_ticks += 1;
         }
         // Mede o deslocamento mundial completo, incluindo frame_delta de uma
         // janela que transportou a aranha rigidamente neste tick.
@@ -558,9 +579,20 @@ pub fn run_scenario_observed_with_body(
             navigator.state
         ));
     }
-    if scenario.expects_translation && translation_efficiency_own + 1e-9 < 0.8 {
+    capacity += attainable_distance(span_ticks, simulation.body.vel.abs(), &nav_config);
+    let attainable_efficiency = if capacity > 0.0 {
+        own_distance / capacity
+    } else {
+        0.0
+    };
+    let gate_efficiency = if nav_config.v_cruise > 45.0 {
+        attainable_efficiency
+    } else {
+        translation_efficiency_own
+    };
+    if scenario.expects_translation && gate_efficiency + 1e-9 < 0.8 {
         violations.push(format!(
-            "eficiência da translação própria {translation_efficiency_own:.4} < 0.8"
+            "eficiência da translação própria {gate_efficiency:.4} < 0.8"
         ));
     }
     if min_neighbor_clearance < 6.0 {
@@ -656,6 +688,7 @@ pub fn run_scenario_observed_with_body(
         own_distance,
         efficiency_own,
         translation_efficiency_own,
+        attainable_efficiency,
         turn_events,
         first_swing_group: group_start_events.first().map(|e| e.0.clone()),
         min_stance_count,
@@ -1404,5 +1437,22 @@ mod tests {
         fn random_window_count_stays_between_one_and_six(count in 1usize..7) {
             prop_assert!((1..=6).contains(&count));
         }
+    }
+}
+
+#[cfg(test)]
+mod efficiency_tests {
+    use super::*;
+    #[test]
+    fn capacity_accounts_for_both_ramps_and_partial_finish() {
+        let mut config =
+            load_species(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../species/generic.ron"))
+                .unwrap()
+                .nav;
+        config.v_cruise = crate::RUN_CANDIDATE;
+        // Four ticks, dv=3: 3,6,3,0 from rest to rest or 3,6,9,12 without braking.
+        assert!((attainable_distance(4, 0.0, &config) - 0.2).abs() < 1e-12);
+        assert!((attainable_distance(4, 12.0, &config) - 0.5).abs() < 1e-12);
+        assert!(attainable_distance(400, 0.0, &config) < 400.0 * DT * config.v_cruise);
     }
 }

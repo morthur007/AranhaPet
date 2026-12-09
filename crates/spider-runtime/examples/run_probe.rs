@@ -1,5 +1,5 @@
 //! Experimental moving envelope. Measurements here do not enable Pace::Run.
-use spider_core::geometry::segment_distance;
+mod common;
 use spider_core::{Body, BodyLimits, FrameReport, Simulation, Vec2};
 use spider_world::invariants::{
     body_displacement_is_valid, foot_is_within_r_max, foot_step_is_valid, stance_anchor_is_valid,
@@ -52,30 +52,7 @@ impl Evidence {
         speed: f64,
     ) {
         let stance = frame.legs.iter().filter(|leg| leg.stance).count();
-        let mut clearance = f64::INFINITY;
-        for (a, b) in &sim.neighbor_pairs {
-            let a = frame
-                .legs
-                .iter()
-                .find(|leg| &leg.name == a)
-                .expect("configured neighbor");
-            let b = frame
-                .legs
-                .iter()
-                .find(|leg| &leg.name == b)
-                .expect("configured neighbor");
-            for (p, q) in [
-                (a.hip_world, a.joint_world),
-                (a.joint_world, a.ik_foot_world),
-            ] {
-                for (r, s) in [
-                    (b.hip_world, b.joint_world),
-                    (b.joint_world, b.ik_foot_world),
-                ] {
-                    clearance = clearance.min(segment_distance(p, q, r, s));
-                }
-            }
-        }
+        let clearance = common::minimum_clearance(sim, frame);
         if self.min_clearance.is_none_or(|old| clearance < old) {
             self.min_clearance = Some(clearance);
             self.min_tick = frame.tick;

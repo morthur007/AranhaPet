@@ -1,4 +1,5 @@
 //! Experimental navigation with an in-memory copy of the measured yaw table.
+mod common;
 use spider_runtime::{scenario::run_scenario_observed, RUN_CANDIDATE};
 use spider_world::{load_scenario, load_species, yaw::YawCell, NavState};
 use std::path::Path;
@@ -15,7 +16,7 @@ fn main() -> Result<(), String> {
             ccw: 0.12,
         });
     }
-    println!("scenario,peak_speed,ticks_at_speed,max_cross_track,max_cross_at_speed,min_ld_at_speed,max_ld_at_speed,min_clearance,violations,final_state,passed");
+    println!("scenario,peak_speed,ticks_at_speed,max_cross_track,max_cross_at_speed,min_ld_at_speed,max_ld_at_speed,min_clearance,violations,final_state,raw_efficiency,attainable_efficiency,passed");
     let mut passed = true;
     for name in ["rail_straight", "rail_corner_smooth", "rail_loop_window"] {
         let file = load_scenario(&root.join(format!("scenarios/world/{name}.ron")))?;
@@ -54,11 +55,13 @@ fn main() -> Result<(), String> {
                     m.own_distance > 2000.0 && m.final_state != NavState::Blocked
                 };
             println!(
-                "{name},{peak},{ticks},{},{cross},{low},{high},{},{},{:?},{ok}",
+                "{name},{peak},{ticks},{},{cross},{low},{high},{},{},{:?},{},{},{ok}",
                 m.max_cross_track,
                 m.min_neighbor_clearance,
                 m.violations.len(),
-                m.final_state
+                m.final_state,
+                m.translation_efficiency_own,
+                m.attainable_efficiency
             );
             for error in m.violations.iter().take(3) {
                 eprintln!("{name}: {error}");
@@ -138,6 +141,7 @@ fn smooth_bend(species: &spider_world::LoadedSpecies, sign: f64) -> Result<bool,
     let mut low = f64::INFINITY;
     let mut high = 0.0_f64;
     let mut errors = 0;
+    let mut clearance = f64::INFINITY;
     for _ in 0..3000 {
         let report = runtime.tick(
             &mut sim,
@@ -147,6 +151,7 @@ fn smooth_bend(species: &spider_world::LoadedSpecies, sign: f64) -> Result<bool,
             &species.nav,
             &[],
         )?;
+        clearance = clearance.min(common::minimum_clearance(&sim, &report.frame));
         let control = report.control;
         errors += report.frame.violations.len()
             + usize::from(report.invalid_path_edge.is_some() || report.unsafe_path_point.is_some());
@@ -162,9 +167,13 @@ fn smooth_bend(species: &spider_world::LoadedSpecies, sign: f64) -> Result<bool,
             break;
         }
     }
-    let ok = errors == 0 && ticks > 0 && max_error <= 15.0 && nav.state == NavState::Arrived;
+    let ok = clearance >= 8.0
+        && errors == 0
+        && ticks > 0
+        && max_error <= 15.0
+        && nav.state == NavState::Arrived;
     println!(
-        "bend_{sign},{peak},{ticks},{max_error},{cross},{low},{high},,{errors},{:?},{ok}",
+        "bend_{sign},{peak},{ticks},{max_error},{cross},{low},{high},{clearance},{errors},{:?},,,{ok}",
         nav.state
     );
     Ok(ok)
