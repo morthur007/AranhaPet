@@ -8,6 +8,7 @@
 const frames=JSON.parse(document.getElementById('poses').textContent), $=id=>document.getElementById(id);
 const canvas=$('view'), gl=canvas.getContext('webgl2',{antialias:true,alpha:false});
 function fatal(s){$('error').textContent=s;throw Error(s)}
+if(!Array.isArray(frames)||frames.length===0)fatal('Replay sem poses.');
 if(!gl)fatal('WebGL 2 indisponível neste navegador.');
 const vs=`#version 300 es
 in vec3 aPosition; in vec3 aNormal; in vec3 aColor;
@@ -26,7 +27,7 @@ function rotate(p,r,pitch,y){const [x,b,z]=p, a=[x,Math.cos(r)*b-Math.sin(r)*z,M
 let vertices=[];function vertex(p,n,c){vertices.push(...p,...n,...c)}function tri(a,b,c,n,col){vertex(a,n,col);vertex(b,n,col);vertex(c,n,col)}
 function tube(a,b,r,col){const d=unit(sub(b,a)), v=unit(cross(d,Math.abs(dot(d,up))>.95?[1,0,0]:up)), w=cross(d,v), n=10;for(let i=0;i<n;i++){const normal=j=>add(mul(v,Math.cos(j*2*Math.PI/n)),mul(w,Math.sin(j*2*Math.PI/n))), u=normal(i), q=normal(i+1), A=add(a,mul(u,r)), B=add(a,mul(q,r)), C=add(b,mul(q,r)), D=add(b,mul(u,r));vertex(A,u,col);vertex(B,q,col);vertex(C,q,col);vertex(A,u,col);vertex(C,q,col);vertex(D,u,col);tri(a,B,A,mul(d,-1),col);tri(b,D,C,d,col)}}
 function ellipsoid(center,radii,rot,col,n=18,m=10){const sample=(i,j)=>{const t=2*Math.PI*i/n,p=Math.PI*j/m,s=[Math.sin(p)*Math.cos(t),Math.sin(p)*Math.sin(t),Math.cos(p)];return [add(center,rot(s.map((x,k)=>x*radii[k]))),unit(rot(s.map((x,k)=>x/radii[k])))]};for(let j=0;j<m;j++)for(let i=0;i<n;i++){const a=sample(i,j),b=sample(i+1,j),c=sample(i+1,j+1),d=sample(i,j+1);for(const k of [a,b,c,a,c,d])vertex(k[0],k[1],col)}}
-const identity=p=>p;let index=0,playing=true,az=-.8,elev=.85,zoom=1,dirty=true,last=performance.now(),carry=0;
+const identity=p=>p;let index=0,playing=true,az=-.8,elev=.85,zoom=1,dirty=true,last=null,carry=0;
 const fixedCenter=frames[0].body.slice(0,2);$('seek').max=frames.length-1;
 function draw(){dirty=false;const f=frames[index], [yaw,pitch,roll,ap,ay]=f.angles, rot=p=>rotate(p,roll,pitch,yaw), center=$('follow').checked?[f.body[0],f.body[1],0]:[...fixedCenter,0];
 const W=Math.max(1,Math.round(canvas.clientWidth*Math.min(devicePixelRatio,2))),H=Math.max(1,Math.round(canvas.clientHeight*Math.min(devicePixelRatio,2)));if(canvas.width!==W||canvas.height!==H){canvas.width=W;canvas.height=H}gl.viewport(0,0,W,H);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
@@ -42,6 +43,8 @@ vertices=[];const step=50,gx=Math.floor(center[0]/step)*step,gy=Math.floor(cente
 // Actual joint roots, drawn as diagnostic spokes. Missing IK remains absent.
 if($('hiprig').checked){vertices=[];const col=[1,.72,.16];for(const l of f.legs){if(l.joints){vertex(f.body,up,col);vertex(l.joints[0],up,col);const p=l.joints[0];for(const axis of [[3,0,0],[0,3,0],[0,0,3]]){vertex(sub(p,axis),up,col);vertex(add(p,axis),up,col)}}}gl.disable(gl.DEPTH_TEST);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.DYNAMIC_DRAW);gl.drawArrays(gl.LINES,0,vertices.length/9);gl.enable(gl.DEPTH_TEST)}
 $('seek').value=index;$('status').textContent=`Tick ${f.tick} · ${(f.tick/60).toFixed(2)} s · ${f.issues} alertas shadow · ${f.legs.filter(l=>!l.joints).length} IK inválidas`;}
-function loop(now){const dt=Math.min(.2,(now-last)/1000);last=now;if(playing){carry+=dt*60*Number($('speed').value);const n=Math.floor(carry);if(n){carry-=n;index=(index+n)%frames.length;dirty=true}}if(dirty)draw();requestAnimationFrame(loop)}
+// RAF timestamps can precede performance.now() at startup. Use only the RAF
+// clock, seed it on the first callback, and never accumulate negative time.
+function loop(now){const dt=last===null?0:Math.max(0,Math.min(.2,(now-last)/1000));last=now;if(playing){carry+=dt*60*Number($('speed').value);const n=Math.floor(carry);if(n>0){carry-=n;index=(index+n)%frames.length;dirty=true}}if(dirty)draw();requestAnimationFrame(loop)}
 $('play').onclick=()=>{playing=!playing;$('play').textContent=playing?'Pausar':'Reproduzir'};$('seek').oninput=()=>{index=Number($('seek').value);carry=0;dirty=true};function step(n){playing=false;$('play').textContent='Reproduzir';index=Math.max(0,Math.min(frames.length-1,index+n));carry=0;dirty=true}$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);for(const id of ['projection','follow','shadow','hiprig'])$(id).onchange=()=>{dirty=true};$('reset').onclick=()=>{az=-.8;elev=.85;zoom=1;dirty=true};let drag=null;canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId)};canvas.onpointerup=canvas.onpointercancel=()=>{drag=null};canvas.onpointermove=e=>{if(drag){az+=(e.clientX-drag[0])*.008;elev=Math.max(.08,Math.min(1.55,elev+(e.clientY-drag[1])*.008));drag=[e.clientX,e.clientY];dirty=true}};canvas.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.08,Math.min(8,zoom*Math.exp(-e.deltaY*.001)));dirty=true},{passive:false});window.addEventListener('resize',()=>dirty=true);requestAnimationFrame(loop);
 </script></html>

@@ -1,0 +1,51 @@
+// Run the actual inline viewer script, stubbing only browser/WebGL interfaces.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const template = fs.readFileSync(path.join(__dirname, 'viewer.html'), 'utf8');
+const source = template.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
+const poses = Array.from({length: 4}, (_, tick) => ({
+    tick, body: [0, 0, 32], angles: [0, 0, 0, 0, 0], issues: 0,
+    legs: Array.from({length: 8}, () => ({stance: true, target: [1, 2, 0],
+        radii: Array(7).fill(1), joints: null}))
+}));
+const gl = new Proxy({}, {get: (_, key) => {
+    if (key === 'getShaderParameter' || key === 'getProgramParameter') return () => true;
+    return () => 0;
+}});
+let callback;
+const elements = new Map();
+function element(id) {
+    if (!elements.has(id)) elements.set(id, {
+        value: id === 'speed' ? '1' : id === 'projection' ? 'orbit' : '0',
+        checked: id === 'follow', clientWidth: 640, clientHeight: 480,
+        textContent: id === 'poses' ? JSON.stringify(poses) : '',
+        getContext: () => gl, addEventListener() {}
+    });
+    return elements.get(id);
+}
+const context = vm.createContext({document: {getElementById: element},
+    window: {addEventListener() {}}, devicePixelRatio: 1,
+    performance: {now: () => 1000}, requestAnimationFrame: fn => {callback = fn;}});
+vm.runInContext(source, context);
+function tick(now, expected) {
+    assert.equal(typeof callback, 'function');
+    const fn = callback; callback = null; fn(now);
+    assert.match(element('status').textContent, new RegExp(`^Tick ${expected} ·`));
+    assert.equal(Number(element('seek').value), expected);
+    assert.equal(typeof callback, 'function');
+}
+// Initial RAF is earlier than performance.now(): old viewer indexes frames[-1].
+tick(990, 0);
+tick(1010, 1);
+// Defensive behavior for an out-of-order timestamp, plus ordinary wraparound.
+tick(1005, 1);
+tick(1055, 0);
+element('play').onclick(); tick(1100, 0);
+element('prev').onclick(); tick(1120, 0);
+element('next').onclick(); tick(1140, 1);
+element('seek').value = '3'; element('seek').oninput(); tick(1160, 3);
+element('next').onclick(); tick(1180, 3);
+element('play').onclick(); tick(1200, 0);
+console.log('Playback regression: PASS');
