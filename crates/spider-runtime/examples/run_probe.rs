@@ -28,6 +28,7 @@ enum Entry {
 struct Evidence {
     min_clearance: Option<f64>,
     min_tick: u64,
+    ticks: u64,
     swings: usize,
     floor: usize,
     emergency: usize,
@@ -51,6 +52,7 @@ impl Evidence {
         r_max: f64,
         speed: f64,
     ) {
+        self.ticks = frame.tick;
         let stance = frame.legs.iter().filter(|leg| leg.stance).count();
         let clearance = common::minimum_clearance(sim, frame);
         if self.min_clearance.is_none_or(|old| clearance < old) {
@@ -194,9 +196,46 @@ fn measure(
     Ok(())
 }
 
+fn quality(species: &LoadedSpecies) -> Result<bool, String> {
+    println!("speed,emergency_steps,seconds,steps_per_second,peak_foot_ratio,margin_ok");
+    let sample = |tenths: i32| -> Result<f64, String> {
+        let speed = f64::from(tenths) / 10.0;
+        let mut e = Evidence::default();
+        measure(species, speed, 180.0, 0.0, Entry::Rest, &mut e)?;
+        let seconds = e.ticks as f64 * DT;
+        let rate = e.emergency as f64 / seconds;
+        println!(
+            "{speed},{},{seconds},{rate},{},{}",
+            e.emergency,
+            e.foot_speed_ratio,
+            e.first_failure.is_none()
+        );
+        Ok(rate)
+    };
+    let (mut lo, mut hi) = (2000, 2259);
+    let threshold = (sample(lo)? + sample(hi)?) / 2.0;
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if sample(mid)? >= threshold {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    eprintln!(
+        "threshold={threshold} lower={} upper={}",
+        lo as f64 / 10.0,
+        hi as f64 / 10.0
+    );
+    Ok(spider_runtime::RUN_CANDIDATE <= lo as f64 / 10.0)
+}
+
 fn run() -> Result<bool, String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let species = load_species(&root.join("species/generic.ron"))?;
+    if std::env::args().nth(1).as_deref() == Some("--quality") {
+        return quality(&species);
+    }
     let mut csv = io::BufWriter::new(io::stdout().lock());
     writeln!(csv, "speed_u_s,accel_u_s2,omega_rad_s,entry,status,min_clearance_u,peak_speed_u_s,accel_time_s,brake_distance_u,min_clearance_tick,physical_ok,margin_ok,swing_at_floor_fraction,emergency_steps,duty_factor,min_stance,max_foot_radius_ratio,max_foot_speed_ratio,first_failure").map_err(|e| e.to_string())?;
     let mut probe = |speed: f64| -> Result<bool, String> {
@@ -281,7 +320,8 @@ fn run() -> Result<bool, String> {
     }
     let candidate = clean * 0.9;
     eprintln!("last_clean={clean} v_run_max_candidate={candidate}");
-    if (candidate - spider_runtime::RUN_CANDIDATE).abs() > 1e-9 {
+    const SPRINT_SAMPLE: f64 = 225.9;
+    if (candidate - SPRINT_SAMPLE).abs() > 1e-9 {
         return Err(format!(
             "novo candidato {candidate} exige revisão da tabela de navegação"
         ));

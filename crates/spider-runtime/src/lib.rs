@@ -56,8 +56,8 @@ pub struct RuntimeFrame {
     pub support_transferred: bool,
 }
 
-/// Generic running speed validated by the A2.2 sample.
-pub const RUN_CANDIDATE: f64 = 225.9;
+/// Generic Run ceiling below the A2.3 emergency-step transition.
+pub const RUN_CANDIDATE: f64 = 200.0;
 
 /// Build the sampled profile only for the exact generic configuration.
 pub fn running_config(config: &NavConfig, sim: &Simulation) -> Option<NavConfig> {
@@ -80,7 +80,7 @@ pub fn running_config(config: &NavConfig, sim: &Simulation) -> Option<NavConfig>
     }
     expected.v_cruise = RUN_CANDIDATE;
     let yaw = expected.yaw_table.as_mut()?;
-    for speed in [60.0, 80.0, 100.0, 130.0, 160.0, 200.0, RUN_CANDIDATE] {
+    for speed in [60.0, 80.0, 100.0, 130.0, 160.0, RUN_CANDIDATE] {
         yaw.moving.push(spider_world::yaw::YawCell {
             speed,
             cw: 0.12,
@@ -95,6 +95,7 @@ pub struct Runtime {
     pace: Option<Pace>,
     run_config: Option<NavConfig>,
     clamped_events: u64,
+    braking_for_reentry: bool,
     source: Source,
     requested_source: Source,
     previous_nav_state: Option<NavState>,
@@ -115,6 +116,7 @@ impl Runtime {
             pace: None,
             run_config: running_config(config, simulation),
             clamped_events: 0,
+            braking_for_reentry: false,
             source: Source::Navigation,
             requested_source: Source::Navigation,
             previous_nav_state: None,
@@ -283,7 +285,31 @@ impl Runtime {
             }
             _ => config,
         };
-        let (mut control, intent) = if switching {
+        // A detached body can travel farther than the cross-track tolerance
+        // before stopping. Build its connector from the actual stopping pose.
+        if config.v_cruise > 45.0
+            && navigator.reentering
+            && world_update.transitions.iter().any(|t| t.released)
+            && sim.body.vel.abs() > 1e-8
+        {
+            self.braking_for_reentry = true;
+        }
+        if self.braking_for_reentry && sim.body.vel.abs() <= 1e-8 {
+            navigator.issue_with_graph(
+                world,
+                graph,
+                sim.body.pos,
+                navigator.command.clone(),
+                config,
+            )?;
+            self.braking_for_reentry = false;
+        }
+        let (mut control, intent) = if self.braking_for_reentry {
+            (
+                ControlOutput::stopped(NavState::Reentering),
+                MotorIntent::Stop,
+            )
+        } else if switching {
             (ControlOutput::stopped(NavState::Idle), MotorIntent::Stop)
         } else {
             self.source = self.requested_source;

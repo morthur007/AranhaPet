@@ -87,8 +87,10 @@ pub struct NavConfig {
     pub motor: Option<crate::motor::MotorConfig>,
 }
 
-/// A2.2 generic moving probe at 225.9 u/s, all required entries.
+/// A2.3 generic moving probe at 200 u/s, all required entries.
 pub const RUN_ACCEL_SAFE: f64 = 180.0;
+
+const BRAKE_FRACTION: f64 = 0.8;
 
 impl NavConfig {
     pub fn validate(&self) -> Result<(), String> {
@@ -532,7 +534,7 @@ impl Navigator {
                 // A corner immediately beyond the lap seam must enter the
                 // path before its braking horizon, including discrete capture.
                 let brake_horizon = body.vel.abs() * 2.0 * dt
-                    + body.vel * body.vel / (2.0 * 0.8 * config.max_accel);
+                    + body.vel * body.vel / (2.0 * BRAKE_FRACTION * config.max_accel);
                 if remaining <= (config.nav_ld_min * 0.5).max(brake_horizon) {
                     // A new lap is not a new attachment. Do not manufacture a
                     // perpendicular reentry connector from normal cross-track
@@ -541,11 +543,14 @@ impl Navigator {
                         && self.state == NavState::Following
                         && self.turning_target.is_none()
                         && self.pending_transfers.is_empty()
-                        && matches!(&self.support, SupportFrame::Surface(_))
+                        && (matches!(&self.support, SupportFrame::Surface(_))
+                            || (rail == "screen" && config.v_cruise > 45.0))
                         && self.support == support_for_rail(world, &rail)
                     {
                         world.project_visible(&rail, body.pos).filter(|p| {
-                            p.distance <= config.vertex_tol && inside_steering_inset(world, p.point)
+                            p.distance <= config.vertex_tol
+                                && (inside_steering_inset(world, p.point)
+                                    || (rail == "screen" && config.v_cruise > 45.0))
                         })
                     } else {
                         None
@@ -654,7 +659,14 @@ impl Navigator {
         if let Some((hard_s, _, _)) = next_corner {
             turn_target_s = turn_target_s.min(hard_s);
         }
-        let turn_target = path.point_at(turn_target_s);
+        let mut turn_target = path.point_at(turn_target_s);
+        // At running speed align to the same inset lane as Pure Pursuit.
+        if config.v_cruise > 45.0 {
+            if let Ok(inset) = world.safe_zone.inset(SCREEN_STEERING_INSET) {
+                turn_target.x = turn_target.x.clamp(inset.min.x, inset.max.x);
+                turn_target.y = turn_target.y.clamp(inset.min.y, inset.max.y);
+            }
+        }
         let at_precise_corner = next_corner.is_some_and(|(_, index, _)| {
             precise_corner(path.points[index]) && body.pos.dist(path.points[index]) <= capture
         });
@@ -662,6 +674,7 @@ impl Navigator {
         let initial_error = signed_heading_error(body, turn_target);
         if self.turning_target.is_none()
             && !at_precise_corner
+            && !(config.v_cruise > 45.0 && turn_target.dist(body.pos) <= capture)
             && initial_error.abs() > config.turn_stop_angle
         {
             self.turning_target = Some((turn_target - body.pos).angle());
@@ -715,6 +728,12 @@ impl Navigator {
             let waypoint = path.points[index];
             let precise = precise_corner(waypoint);
             let physical_distance = body.pos.dist(waypoint);
+            let boundary_capture =
+                if config.v_cruise > 45.0 && !inside_steering_inset(world, waypoint) {
+                    config.vertex_tol.min(SCREEN_STEERING_INSET)
+                } else {
+                    config.vertex_tol
+                };
             let brake_distance = if precise {
                 // Reserve one current-speed tick before applying the existing
                 // braking law. The final command cannot request more than the
@@ -722,15 +741,15 @@ impl Navigator {
                 speed_limit = speed_limit.min(physical_distance / dt);
                 (physical_distance - body.vel.abs() * dt).max(0.0)
             } else {
-                (distance - config.vertex_tol).max(0.0)
+                (distance - boundary_capture).max(0.0)
             };
-            let a_brake = 0.8 * config.max_accel;
+            let a_brake = BRAKE_FRACTION * config.max_accel;
             speed_limit = speed_limit.min((2.0 * a_brake * brake_distance).sqrt());
             vertex_s = Some(s_vertex);
             let captured = if precise {
                 physical_distance <= capture
             } else {
-                distance <= config.vertex_tol
+                distance <= boundary_capture
             };
             if captured {
                 let outgoing = path.points[index + 1] - path.points[index];
@@ -763,7 +782,7 @@ impl Navigator {
         }
 
         if matches!(self.command, NavCommand::Goal { .. }) {
-            let a_brake = 0.8 * config.max_accel;
+            let a_brake = BRAKE_FRACTION * config.max_accel;
             speed_limit = speed_limit
                 .min((2.0 * a_brake * (remaining - config.goal_tolerance).max(0.0)).sqrt());
         }
@@ -796,7 +815,8 @@ impl Navigator {
         // for many seconds under the unchanged low-speed moving envelope.
         // Use exactly the existing Pure Pursuit target, including its inset.
         if let Some(motor) = config.motor.as_ref().filter(|_| {
-            measured_speed < config.v_giro_max
+            (measured_speed < config.v_giro_max
+                || (config.v_cruise > 45.0 && measured_speed < 15.0))
                 && alpha.abs() >= CORNER_ALIGNMENT
                 && curvature.abs() > EPS
                 && yaw_limit / curvature.abs() < speed_limit
