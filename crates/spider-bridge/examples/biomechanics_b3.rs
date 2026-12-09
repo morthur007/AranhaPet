@@ -265,7 +265,7 @@ fn case(
     let result = run(&mut e);
     let hash = result
         .as_ref()
-        .map_or_else(String::new, |h| format!("{h:016x}"));
+        .map_or_else(|_| String::new(), |h| format!("{h:016x}"));
     if let Err(error) = &result {
         fs::write(path.join("runtime-error.txt"), error).map_err(|e| e.to_string())?;
         totals.planar_fail += 1;
