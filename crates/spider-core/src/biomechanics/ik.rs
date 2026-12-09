@@ -26,6 +26,8 @@ pub enum SolveError {
     InvalidInput,
     Singular,
     Unreachable,
+    /// No sampled pose satisfies the explicit hard constraints.
+    Constraint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

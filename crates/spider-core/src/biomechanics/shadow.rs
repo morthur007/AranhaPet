@@ -1,5 +1,8 @@
 //! Stateful, read-only observer of canonical frames. Transport is explicit.
-use super::{segment_distance, solve_leg, Anatomy, LegGeometry, SolveError};
+use super::{
+    segment_distance, solve_leg, solve_leg_bounded, Anatomy, LegConstraints, LegGeometry,
+    LegRequest, SolveError,
+};
 use crate::{vec3::Vec3, FrameReport, Vec2};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +122,7 @@ pub struct Shadow3D {
     abd_yaw: Spring,
     previous: Option<Frame3D>,
     previous_v: f64,
+    constraints: Option<LegConstraints>,
 }
 impl Shadow3D {
     pub fn new(config: PoseConfig, profiles: Vec<LegProfile>) -> Result<Self, String> {
@@ -146,8 +150,18 @@ impl Shadow3D {
             abd_yaw: Spring::default(),
             previous: None,
             previous_v: 0.0,
+            constraints: None,
         })
     }
+    /// Opt in before the first observation. The default path is unchanged.
+    pub fn with_constraints(mut self, limits: LegConstraints) -> Result<Self, String> {
+        if !limits.valid() || self.previous.is_some() {
+            return Err("invalid constraints or observer already started".into());
+        }
+        self.constraints = Some(limits);
+        Ok(self)
+    }
+
     /// Exactly one observation per consecutive frame, or start with any tick.
     /// `transport` is the external support translation since the previous
     /// frame (zero for pure locomotion); it is removed from foot velocity.
@@ -261,7 +275,26 @@ impl Shadow3D {
             let hip = body.transform(Vec3::from_xy(local, p.hip_z));
             let target = Vec3::from_xy(l.foot_world, if l.stance { 0.0 } else { l.swing_height });
             let outward = Vec3::from_xy(l.foot_world - l.hip_world, 0.0);
-            let geometry = solve_leg(hip, target, outward, Vec3::UP, p.anatomy);
+            let geometry = if let Some(limits) = next.constraints {
+                let previous = next
+                    .previous
+                    .as_ref()
+                    .and_then(|f| f.legs.iter().find(|l| l.name == p.name))
+                    .and_then(|l| l.geometry.ok());
+                solve_leg_bounded(
+                    LegRequest {
+                        hip,
+                        foot: target,
+                        outward,
+                        anatomy: p.anatomy,
+                        previous,
+                        dt,
+                    },
+                    limits,
+                )
+            } else {
+                solve_leg(hip, target, outward, Vec3::UP, p.anatomy)
+            };
             if let Ok(g) = geometry {
                 update_min(&mut out.min_reach_margin, g.reach_margin);
                 for (i, j) in g.joints.iter().enumerate() {
