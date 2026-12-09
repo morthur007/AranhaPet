@@ -204,12 +204,12 @@ fn cost_is_exact_and_rejected_replacement_is_atomic() {
 }
 
 #[test]
-fn source_change_stops_before_face_and_run_stays_locked() {
+fn source_change_stops_before_face() {
     let (mut f, command) = Fixture::new("rail_straight");
     assert!(Runtime::walkable(&f.world, "window:main", 269.3, 1.0));
     assert!(!Runtime::walkable(&f.world, "window:main", 269.3, 10.0));
     f.run.set_pace(Pace::Creep).unwrap();
-    assert!(f.run.set_pace(Pace::Run).is_err());
+
     f.issue(command).unwrap();
     for _ in 0..40 {
         assert!(f.tick().control.v_des <= 15.0);
@@ -269,4 +269,21 @@ fn failed_world_batch_leaves_world_graph_and_pose_intact() {
     assert_eq!(f.graph.nodes, original_nodes);
     f.tick();
     assert!(!f.run.events().contains(&NavEvent::SupportReleased));
+}
+
+#[test]
+fn run_uses_generic_profile_and_returns_to_walk() {
+    let (mut f, command) = Fixture::new("rail_straight");
+    f.issue(command).unwrap();
+    f.run.set_pace(Pace::Run).unwrap();
+    for _ in 0..80 {
+        f.tick();
+    }
+    assert_eq!(f.sim.body.vel, spider_runtime::RUN_CANDIDATE);
+    assert_eq!(f.run.clamped_events(), 0);
+    f.run.set_pace(Pace::Walk).unwrap();
+    assert!(f.tick().control.v_des <= 45.0);
+    f.sim.gait.k += 1.0;
+    let mut altered = Runtime::new(&f.config, &f.sim).unwrap();
+    assert!(altered.set_pace(Pace::Run).is_err());
 }

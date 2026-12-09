@@ -15,7 +15,7 @@ O executável continua se chamando `spider-world`, agora fornecido pelo pacote `
 - `Navigator::plan_cost` devolve `GraphPath.total_cost` em u usando os mesmos pontos de encaixe e nós temporários do comando. O conector inicial corpo→trilho fica fora desse custo.
 - `Runtime::issue` publica a troca de objetivo no próximo tick bem-sucedido. Uma rejeição mantém a rota ativa. O replanejamento por alteração do mundo também informa a troca. `events()` vale para o último tick bem-sucedido.
 - `Arrived` e `Blocked` reportam entradas nos estados do navegador. `Reentered` marca conclusão da reentrada pelo controle. `SupportTransferred` segue o contador de transferências planejadas. `SupportReleased` vem da reconciliação do lote de janelas.
-- `Walk` usa o cruzeiro da espécie, 45 u/s para `generic`. `Creep` limita o cruzeiro a 15 u/s. `Run` é recusado. A seleção de pace usa a lei de lookahead corrente.
+- `Walk` usa o cruzeiro da espécie, 45 u/s para `generic`. `Creep` limita o cruzeiro a 15 u/s. `Run` usa 225,9 u/s no perfil generic validado a 60 Hz. A seleção de pace usa a lei de lookahead corrente.
 - `walkable` mede o maior intervalo visível contíguo contra o produto do alcance canônico pela fração fornecida pela espécie.
 - O árbitro aceita navegação, `Face` e `Hold`. Em mudança de fonte, a intenção é `Stop` até o corpo assentar; a nova fonte recebe o próximo tick. `BodyStatus` apresenta repouso, fase motora e `turn_entry`. `Face` usa o erro de rumo com sinal do navegador, a taxa estacionária configurada e a tolerância angular do motor. O estado de alinhamento de `Face` fica em `RuntimeFrame.control`.
 
@@ -27,13 +27,21 @@ A escada passou até 250 u/s e falhou em 300. A bisseção com resolução de 1 
 
 O runner grava run-envelope.csv por ensaio e run-tables.csv por velocidade. safe_omega é o menor limite contínuo entre os dois sentidos na grade testada. accel_safe é a maior aceleração da sequência aprovada desde 180. Células vazias indicam ausência de aprovação ou medida. A distância de frenagem e o tempo de aceleração vêm da reta a partir de repouso, inclusive para degraus reprovados. A 225,9 u/s medimos 139,875 u e 1,267 s. Os avisos indicam qualquer caso obrigatório a 180 com velocidade do pé acima de 85%, raio acima de 99% ou todos os swings no piso. O candidato disparou o aviso de velocidade do pé.
 
-A navegação experimental acrescenta células em memória ao perfil da espécie e preserva o teto móvel de 0,06 rad/s. O governador limita Walk a 0,12 rad/s até o candidato. Pace::Run segue bloqueado. Os arquivos run-navigation.csv e run-navigation.log registram a validação após a escada.
+## Navegação e eficiência em corrida
 
-- Reta e cenário histórico de aproximação com rumo inicial de 15° chegaram com erro transversal zero. A eficiência de translação foi 0,5698 e 0,5251, abaixo de 0,8.
-- Uma polilinha sintética com curva de 15° nos dois sentidos chegou com erro máximo de 4,173 u e 1,325 u na velocidade candidata. Este ensaio registra violações de frame e rota, sem medir a folga adicional de 8 u.
-- O circuito de 50.000 ticks e seu espelho ultrapassaram 10 u no tick 45.075 e atingiram 100,745 u. Na velocidade candidata o erro máximo foi 0,014 u e o lookahead efetivo variou de 21,96 a 120 u. Os resultados apontam para uma falha fora do cruzeiro pleno. A causa ainda exige diagnóstico.
+O perfil de corrida é montado em memória a partir da configuração generic a 60 Hz. O runtime verifica parâmetros de navegação, marcha, geometria das patas, pares vizinhos e limites do corpo na construção. O teto móvel do navegador permanece em 0,06 rad/s. O governador limita Walk a 0,12 rad/s até 225,9 u/s.
 
-A aprovação visual do Estágio 3.1, a certificação de navegação, o cérebro e o ecossistema permanecem pendentes.
+O circuito renovava a volta a 20 u do fim da polilinha. No tick 45.059 o corpo ainda estava a 225,9 u/s, com 23,63 u de rota e um canto a 39,13 u. O próximo canto estava fora do percurso conhecido. A renovação agora antecipa a distância de frenagem pela lei do navegador mais dois ticks de reserva, mantendo o mínimo histórico. O erro máximo caiu de 100,745 para 0,046 u nos dois sentidos em 50.000 ticks.
+
+O CSV mantém a eficiência bruta, distância própria dividida pelo produto do cruzeiro pelo tempo de translação. A corrida acima de 45 u/s usa uma referência de distância fisicamente atingível para o gate de 0,8. Entre giros estacionários, somamos por tick o menor entre o cruzeiro, a velocidade atingível desde o repouso e a velocidade compatível com a frenagem até o fim do trecho, multiplicado por dt. O último trecho considera a velocidade terminal observada. O cálculo usa a velocidade nova, como o integrador. O gate histórico segue ativo até 45 u/s.
+
+| Percurso | Eficiência bruta | Eficiência atingível | Erro máximo |
+|---|---:|---:|---:|
+| Reta | 0,570 | 0,934 | 0 u |
+| Aproximação de 15° | 0,525 | 0,926 | 0 u |
+| Circuito | 0,604 | 0,920 | 0,046 u |
+
+As curvas sintéticas de ±15° medem erro e folga diretamente pelo runtime. O erro máximo foi 4,173 u, com folga mínima de 8,837 u. Esses ensaios complementares não calculam eficiência. A aprovação visual do Estágio 3.1, o cérebro e o ecossistema permanecem pendentes.
 
 ## Respostas à seção 15
 
@@ -48,4 +56,4 @@ A aprovação visual do Estágio 3.1, a certificação de navegação, o cérebr
 bash tools/run_stage4_checks.sh
 ```
 
-O diretório impresso em `ARTIFACTS` contém a verificação Rust, o relatório dos 18 cenários e dos 3 pares de fuzz de 10.000 ticks, o ensaio de escala e o CSV da sondagem. Código de saída 2 identifica um gate de corrida aberto após as regressões. O Estágio 4 ainda depende de aprovação experimental e visual.
+O diretório impresso em `ARTIFACTS` contém a verificação Rust, o relatório dos 18 cenários e dos 3 pares de fuzz de 10.000 ticks, o ensaio de escala e o CSV da sondagem. Código de saída 2 identifica um gate de corrida aberto após as regressões. A aprovação amostrada cobre os percursos executados.

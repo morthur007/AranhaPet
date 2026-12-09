@@ -1,21 +1,23 @@
 //! Experimental navigation with an in-memory copy of the measured yaw table.
 mod common;
 use spider_runtime::{scenario::run_scenario_observed, RUN_CANDIDATE};
-use spider_world::{load_scenario, load_species, yaw::YawCell, NavState};
+use spider_world::{load_scenario, load_species, NavState};
 use std::path::Path;
 
 fn main() -> Result<(), String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut species = load_species(&root.join("species/generic.ron"))?;
-    species.nav.v_cruise = RUN_CANDIDATE;
-    let yaw = species.nav.yaw_table.as_mut().ok_or("missing yaw")?;
-    for speed in [60.0, 80.0, 100.0, 130.0, 160.0, 200.0, RUN_CANDIDATE] {
-        yaw.moving.push(YawCell {
-            speed,
-            cw: 0.12,
-            ccw: 0.12,
-        });
-    }
+    let sim = spider_core::Simulation::new(
+        spider_core::Body::new(spider_core::Vec2::ZERO, 0.0),
+        spider_core::BodyLimits {
+            max_accel: species.nav.max_accel,
+            max_omega: species.nav.max_omega,
+        },
+        species.gait.clone(),
+        1.0 / 60.0,
+    )?;
+    species.nav = spider_runtime::running_config(&species.nav, &sim)
+        .ok_or("perfil de corrida incompatível")?;
     println!("scenario,peak_speed,ticks_at_speed,max_cross_track,max_cross_at_speed,min_ld_at_speed,max_ld_at_speed,min_clearance,violations,final_state,raw_efficiency,attainable_efficiency,passed");
     let mut passed = true;
     for name in ["rail_straight", "rail_corner_smooth", "rail_loop_window"] {

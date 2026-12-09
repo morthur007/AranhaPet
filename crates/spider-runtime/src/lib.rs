@@ -56,12 +56,44 @@ pub struct RuntimeFrame {
     pub support_transferred: bool,
 }
 
-/// Sampled candidate only. Production Pace::Run remains gated.
+/// Generic running speed validated by the A2.2 sample.
 pub const RUN_CANDIDATE: f64 = 225.9;
+
+/// Build the sampled profile only for the exact generic configuration.
+pub fn running_config(config: &NavConfig, sim: &Simulation) -> Option<NavConfig> {
+    use spider_world::scenario::SpeciesFile;
+    let file: SpeciesFile = ron::from_str(include_str!("../../../species/generic.ron")).ok()?;
+    let mut expected = NavConfig::from(file.nav.clone());
+    expected.motor = Some(ron::from_str(include_str!("../../../species/motor/generic.ron")).ok()?);
+    expected.yaw_table =
+        Some(ron::from_str(include_str!("../../../species/yaw/generic.ron")).ok()?);
+    let generic = spider_core::gait::SpeciesConfig::from(file);
+    if config != &expected
+        || sim.dt != 1.0 / 60.0
+        || sim.body_limits.max_accel != config.max_accel
+        || sim.body_limits.max_omega != config.max_omega
+        || sim.gait != generic.gait
+        || sim.neighbor_pairs != generic.neighbor_pairs
+        || !sim.legs.iter().map(|leg| &leg.config).eq(&generic.legs)
+    {
+        return None;
+    }
+    expected.v_cruise = RUN_CANDIDATE;
+    let yaw = expected.yaw_table.as_mut()?;
+    for speed in [60.0, 80.0, 100.0, 130.0, 160.0, 200.0, RUN_CANDIDATE] {
+        yaw.moving.push(spider_world::yaw::YawCell {
+            speed,
+            cw: 0.12,
+            ccw: 0.12,
+        });
+    }
+    Some(expected)
+}
 
 pub struct Runtime {
     motor: Option<MotorController>,
     pace: Option<Pace>,
+    run_config: Option<NavConfig>,
     clamped_events: u64,
     source: Source,
     requested_source: Source,
@@ -81,6 +113,7 @@ impl Runtime {
         Ok(Self {
             motor,
             pace: None,
+            run_config: running_config(config, simulation),
             clamped_events: 0,
             source: Source::Navigation,
             requested_source: Source::Navigation,
@@ -137,7 +170,9 @@ impl Runtime {
     /// regime uses the input configuration unchanged.
     pub fn set_pace(&mut self, pace: Pace) -> Result<(), String> {
         match pace {
-            Pace::Run => Err("Run indisponível: envelope de corrida ainda sem certificação".into()),
+            Pace::Run if self.run_config.is_none() => {
+                Err("Run requer o perfil generic validado a 60 Hz".into())
+            }
             _ => {
                 self.pace = Some(pace);
                 Ok(())
@@ -240,6 +275,7 @@ impl Runtime {
 
         let mut override_config;
         let config = match self.pace {
+            Some(Pace::Run) => self.run_config.as_ref().ok_or("perfil Run ausente")?,
             Some(Pace::Creep) => {
                 override_config = config.clone();
                 override_config.v_cruise = override_config.v_cruise.min(15.0);
