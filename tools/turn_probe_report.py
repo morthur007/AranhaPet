@@ -5,7 +5,7 @@ import itertools
 import math
 from pathlib import Path
 
-RATES = (0.01, 0.02, 0.03, 0.04, 0.06, 0.08, 0.12, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2)
+RATES = (0.01, 0.02, 0.03, 0.04, 0.06, 0.08, 0.12, 0.2, 0.3, 0.32, 0.34, 0.36, 0.38, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2)
 MODES = ("legacy", "settled", "preferred", "precise", "strict")
 PREFERRED_MODES = ("preferred", "precise", "strict")
 PRECISE_MODES = ("precise", "strict")

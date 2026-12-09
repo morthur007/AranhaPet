@@ -13,8 +13,9 @@ use std::{
 };
 
 const DT: f64 = 1.0 / 60.0;
-const RATES: [f64; 15] = [
-    0.01, 0.02, 0.03, 0.04, 0.06, 0.08, 0.12, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2,
+const RATES: [f64; 19] = [
+    0.01, 0.02, 0.03, 0.04, 0.06, 0.08, 0.12, 0.2, 0.3, 0.32, 0.34, 0.36, 0.38, 0.4, 0.5,
+    0.6, 0.8, 1.0, 1.2,
 ];
 const MODES: [&str; 5] = ["legacy", "settled", "preferred", "precise", "strict"];
 
@@ -427,7 +428,9 @@ const TRANSITIONS: [&str; 5] = [
     "walk_after_interrupt",
     "walk_after_half_turn",
 ];
-const TRANSITION_RATES: [f64; 9] = [0.12, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2];
+const TRANSITION_RATES: [f64; 13] = [
+    0.12, 0.2, 0.3, 0.32, 0.34, 0.36, 0.38, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2,
+];
 
 fn transition_trial(
     base: &Simulation,
