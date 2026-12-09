@@ -51,10 +51,8 @@ fn main() -> Result<(), String> {
                 .find_map(|f| f.active_group.as_deref())
                 .unwrap_or("none");
             let n = run.violations().len();
-            let valid = original_min >= 6.0
-                && m.distance_px >= 6.0
-                && original_violations == 0
-                && n == 0;
+            let valid =
+                original_min >= 6.0 && m.distance_px >= 6.0 && original_violations == 0 && n == 0;
             let status = if valid { "PASS" } else { "FAIL" };
             csv.push_str(&format!(
                 "{name},{variant},{first},{original_min:.9},{:.9},{:.9},{n},{original_first},{original_violations},{status}\n",
