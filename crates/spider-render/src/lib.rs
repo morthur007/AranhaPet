@@ -1,9 +1,9 @@
 //! Renderizador headless ("os olhos"): cenas -> SVG determinístico -> PNG (feature `png`).
 #![forbid(unsafe_code)]
 
-pub mod spatial;
 pub mod scene;
 pub mod sheet;
+pub mod spatial;
 pub mod svg;
 pub mod walk;
 
