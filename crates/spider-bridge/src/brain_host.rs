@@ -260,10 +260,40 @@ impl BrainHost {
             }
             let mut values = rail.vertex_s();
             values.extend(rail.visible.iter().map(|v| (v.start + v.end) * 0.5));
+            // Split visible intervals at actual segment boundaries. Interior
+            // destinations let exploration cross a junction rather than stop
+            // within goal_tolerance on the incoming rail.
+            for interval in &rail.visible {
+                for segment in rail.cumulative.windows(2) {
+                    let start = interval.start.max(segment[0]);
+                    let end = interval.end.min(segment[1]);
+                    if end > start {
+                        values.push((start + end) * 0.5);
+                    }
+                }
+            }
             values.sort_by(f64::total_cmp);
             values.dedup_by(|a, b| a.to_bits() == b.to_bits());
             for s in values {
-                if let Some(c) = self.route_candidate(&rail.id, s, None, true) {
+                let point = rail.point_at(s);
+                // A shared junction is a transit point, not evidence of a visit
+                // to the other surface. Even the entire arrival tolerance must
+                // be outside the attachment radius of competing walkable rails.
+                let guard = self.config.attach_dist + self.config.goal_tolerance;
+                let exclusive = self.world.rails.iter().all(|other| {
+                    other.id == rail.id
+                        || !Runtime::walkable(
+                            &self.world,
+                            &other.id,
+                            canonical_reach(),
+                            self.brain.temperament().min_walkable_len,
+                        )
+                        || self
+                            .world
+                            .project_visible(&other.id, point)
+                            .is_none_or(|p| p.distance > guard)
+                });
+                if let Some(c) = self.route_candidate(&rail.id, s, None, exclusive) {
                     result.push(c);
                 }
             }

@@ -774,9 +774,22 @@ impl Brain {
                     });
                     return Some(s.id);
                 }
-                let phase = if distance <= self.config.strike_radius * self.radius {
+                // A pace transition includes a physical stop and recovery in the
+                // host. Do not cancel a launched strike merely because the prey
+                // crosses the entry threshold while we settle. The outer stalk
+                // radius is the exit threshold; loss/size and reflex guards above
+                // remain immediate. Approach and Strike share the Run profile.
+                // A moving ant can outrun Creep. Once pursuing a terrestrial
+                // prey, keep the running approach across its endpoint turns.
+                let pursue_ant = s.kind == Kind::Ant
+                    && (self.phase == Phase::Approach
+                        || s.vel.vec().len() >= self.config.motion.creep);
+                let phase = if distance <= self.config.strike_radius * self.radius
+                    || (self.phase == Phase::Strike
+                        && distance <= self.config.stalk_radius * self.radius)
+                {
                     Phase::Strike
-                } else if distance <= self.config.stalk_radius * self.radius {
+                } else if distance <= self.config.stalk_radius * self.radius && !pursue_ant {
                     Phase::Stalk
                 } else {
                     Phase::Approach

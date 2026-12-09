@@ -88,7 +88,11 @@ def contract(rows, temperament, case):
     elif case in ('airborne_fly','unreachable_fly','oversized_fly'): ok=actions['Hunt']==0 and captures==acks==0
     elif case=='prey_and_threat': ok=first['action']=='Freeze' and defensive() and capture and all(int(r['tick'])>=4 for r in rows if r['capture']=='true')
     elif case=='groom': ok=first['action']=='Groom' and hold('Groom')>=120
-    elif case=='explore_T': ok=first['action']=='Explore' and int(rows[-1]['visit_left'])>0 and int(rows[-1]['visit_right'])>0 and any(r['transferred']=='true' for r in rows)
+    elif case=='explore_T':
+        # The T fixture's right rail begins at x=1200; arriving within 6 u of
+        # that junction is not a visit. Require an exclusive right-side pose.
+        right_exclusive=any((float(r['body_x'])>1231.0 or float(r['body_y'])>1031.0) and int(r['visit_right'])>0 for r in rows)
+        ok=first['action']=='Explore' and int(rows[-1]['visit_left'])>0 and int(rows[-1]['visit_right'])>0 and any(r['transferred']=='true' for r in rows) and right_exclusive
     else: raise AssertionError(case)
     if case not in ('moving_fly','prey_and_threat') and captures!=0: ok=False
     if not ok: raise ValueError(f'behavior contract failed (first={first["action"]}, reflex={first["reflex"]}, captures={captures}/{acks}, holds={hold("Rest")}/{hold("Observe")}/{hold("Groom")}, actions={dict(actions)})')

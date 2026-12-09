@@ -58,4 +58,10 @@ class Gate(unittest.TestCase):
         self.assertEqual(contract(self.read(shy),'shy','medium_cursor')['reflex'],'true')
         with self.assertRaises(ValueError): contract(self.read(shy),'bold','medium_cursor')
 
+    def test_shared_junction_cannot_fake_exploration(self):
+        rows=[row(i,'Explore','Approach','GoTo',visit_left=1,visit_right=1,transferred='true' if i==10 else 'false',body_x=1200,body_y=794) for i in range(3600)]
+        with self.assertRaises(ValueError): contract(self.read(rows),'generic','explore_T')
+        rows[-1]['body_x']='1400';rows[-1]['body_y']='800'
+        self.assertEqual(contract(self.read(rows),'generic','explore_T')['transfers'],1)
+
 if __name__=='__main__':unittest.main()
