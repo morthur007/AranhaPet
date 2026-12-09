@@ -13,8 +13,10 @@ use std::{
 };
 
 const DT: f64 = 1.0 / 60.0;
-const RATES: [f64; 9] = [0.01, 0.02, 0.03, 0.04, 0.06, 0.08, 0.12, 0.2, 0.3];
-const MODES: [&str; 3] = ["legacy", "settled", "preferred"];
+const RATES: [f64; 15] = [
+    0.01, 0.02, 0.03, 0.04, 0.06, 0.08, 0.12, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2,
+];
+const MODES: [&str; 5] = ["legacy", "settled", "preferred", "precise", "strict"];
 
 #[derive(Deserialize)]
 struct TurnConfig {
@@ -22,6 +24,7 @@ struct TurnConfig {
     ccw: String,
     max_prepare_ticks: u64,
     max_recover_ticks: u64,
+    prepare_home_tolerance: f64,
 }
 
 struct Stats {
@@ -90,6 +93,24 @@ fn settle(sim: &mut Simulation, limit: u64, frames: &mut Vec<FrameReport>) -> Re
     Err("posture settle timeout".into())
 }
 
+fn settle_precise(
+    sim: &mut Simulation,
+    limit: u64,
+    tolerance: f64,
+    frames: &mut Vec<FrameReport>,
+) -> Result<u64, String> {
+    for elapsed in 0..=limit {
+        let entry = sim.turn_entry();
+        if entry.settled && entry.max_home_error <= tolerance {
+            return Ok(elapsed);
+        }
+        if elapsed < limit {
+            frames.push(sim.step_precise_turn_prepare(tolerance)?);
+        }
+    }
+    Err("precise posture settle timeout".into())
+}
+
 fn write_visuals(out: &Path, run: &WalkRun) -> Result<(), String> {
     for (suffix, svg) in [
         ("timeline", render_gait_timeline(run)),
@@ -125,8 +146,17 @@ fn trial(
     let entry = sim.turn_entry();
     let mut frames = Vec::new();
     let entry_tick = sim.tick;
+    let precise = matches!(args.mode, "precise" | "strict");
+    let preferential = matches!(args.mode, "preferred" | "precise" | "strict");
     let prep_ticks = if args.mode == "legacy" {
         0
+    } else if precise {
+        settle_precise(
+            &mut sim,
+            args.config.max_prepare_ticks,
+            args.config.prepare_home_tolerance,
+            &mut frames,
+        )?
     } else {
         settle(&mut sim, args.config.max_prepare_ticks, &mut frames)?
     };
@@ -139,6 +169,9 @@ fn trial(
         &args.config.ccw
     };
     let mut first_active = None;
+    let mut first_trigger = String::new();
+    let mut first_swing_trigger = String::new();
+    let mut previous_trigger = String::new();
     let mut angle = 0.0;
     let mut t90 = None;
     // 180 degrees, with a clipped final angular command and a bounded loop.
@@ -149,11 +182,29 @@ fn trial(
             break;
         }
         let omega = args.omega.signum() * args.omega.abs().min(remaining / DT);
-        let frame = if args.mode == "preferred" && first_active.is_none() {
+        let inspecting = preferential && first_active.is_none();
+        let mut trigger = String::new();
+        if inspecting {
+            let triggers = sim.turn_group_triggers(omega)?;
+            trigger = format!("tick={}; {triggers:?}", sim.tick + 1);
+            if first_trigger.is_empty() && triggers.iter().any(|(_, needs, _, _)| *needs) {
+                first_trigger = trigger.clone();
+            }
+        }
+        let frame = if inspecting && args.mode == "strict" {
+            sim.step_with_strict_turn_group(omega, wanted)
+                .map_err(|error| format!("{error}; {trigger}; previous={previous_trigger}"))?
+        } else if inspecting {
             sim.step_with_turn_group(omega, wanted)?
         } else {
             sim.step(0.0, omega)?
         };
+        if inspecting && frame.active_group.is_some() {
+            first_swing_trigger = format!("previous={previous_trigger}; current={trigger}");
+        }
+        if inspecting {
+            previous_trigger = trigger;
+        }
         if frame.body.pos.dist(base.body.pos) >= 1e-9 {
             return Err("stationary turn translated the body".into());
         }
@@ -227,9 +278,11 @@ fn trial(
         entry.stance_count.to_string(),
         f(entry.max_home_error),
         entry.settled.to_string(),
-        f(prepared.max_home_error),
-        prepared.settled.to_string(),
-        if args.mode == "preferred" {
+        format!("{:.12}", prepared.max_home_error),
+        (prepared.settled
+            && (!precise || prepared.max_home_error <= args.config.prepare_home_tolerance))
+            .to_string(),
+        if preferential {
             (*wanted).clone()
         } else {
             "none".into()
@@ -250,7 +303,230 @@ fn trial(
         violations.to_string(),
         format!("{:016x}", sim.trajectory_hash()),
         String::new(),
+        if precise {
+            format!("{:.12}", args.config.prepare_home_tolerance)
+        } else {
+            String::new()
+        },
+        first_trigger,
+        first_swing_trigger,
     ])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopAt {
+    BeforeSwing,
+    DuringSwing,
+    QuarterTurn,
+    HalfTurn,
+}
+
+struct Segment {
+    angle: f64,
+    first_group: String,
+    active_at_stop: bool,
+}
+
+// A segment is deliberately stopped with a real command on the next tick.
+// The caller must prepare the posture again before reversing direction.
+fn yaw_segment(
+    sim: &mut Simulation,
+    frames: &mut Vec<FrameReport>,
+    config: &TurnConfig,
+    omega: f64,
+    stop: StopAt,
+) -> Result<Segment, String> {
+    let wanted = if omega > 0.0 { &config.cw } else { &config.ccw };
+    let origin = sim.body.pos;
+    let target = if stop == StopAt::QuarterTurn {
+        PI / 2.0
+    } else {
+        PI
+    };
+    let mut angle = 0.0_f64;
+    let mut first = None;
+    let max_ticks = (target / omega.abs() / DT).ceil() as u64 + 2;
+    for _ in 0..max_ticks {
+        let command = omega.signum() * omega.abs().min((target - angle.abs()) / DT);
+        let frame = if first.is_none() {
+            sim.step_with_strict_turn_group(command, wanted)?
+        } else {
+            sim.step(0.0, command)?
+        };
+        if frame.body.pos.dist(origin) >= 1e-9 {
+            return Err("transition yaw translated the body".into());
+        }
+        angle += frame.body.omega * DT;
+        if first.is_none() {
+            first = frame.active_group.clone();
+        }
+        let active = frame.active_group.is_some();
+        frames.push(frame);
+        if stop == StopAt::BeforeSwing {
+            if active {
+                return Err("expected interruption before first swing".into());
+            }
+            return Ok(Segment {
+                angle,
+                first_group: "none".into(),
+                active_at_stop: false,
+            });
+        }
+        if stop == StopAt::DuringSwing && active {
+            // The next tick moves the swinging feet; the interruption is not
+            // merely a cancellation at the zero-displacement takeoff tick.
+            let frame = sim.step(0.0, omega)?;
+            if frame.body.pos.dist(origin) >= 1e-9 || frame.active_group.is_none() {
+                return Err("expected active swing at interruption".into());
+            }
+            angle += frame.body.omega * DT;
+            frames.push(frame);
+            return Ok(Segment {
+                angle,
+                first_group: first.ok_or("missing first group")?,
+                active_at_stop: true,
+            });
+        }
+        if angle.abs() >= target - 1e-10 {
+            if stop == StopAt::DuringSwing {
+                return Err("no active swing reached before half-turn".into());
+            }
+            return Ok(Segment {
+                angle,
+                first_group: first.ok_or("missing first group")?,
+                active_at_stop: active,
+            });
+        }
+    }
+    Err("transition yaw timeout".into())
+}
+
+fn recover_precise(
+    sim: &mut Simulation,
+    frames: &mut Vec<FrameReport>,
+    config: &TurnConfig,
+) -> Result<u64, String> {
+    let pos = sim.body.pos;
+    frames.push(sim.step_precise_turn_prepare(config.prepare_home_tolerance)?);
+    let ticks = 1 + settle_precise(
+        sim,
+        config.max_recover_ticks,
+        config.prepare_home_tolerance,
+        frames,
+    )?;
+    if sim.body.pos.dist(pos) >= 1e-9 {
+        return Err("recovery translated the body".into());
+    }
+    Ok(ticks)
+}
+
+const TRANSITIONS: [&str; 5] = [
+    "cancel_before_swing",
+    "cancel_during_swing",
+    "reverse_during_swing",
+    "walk_after_interrupt",
+    "walk_after_half_turn",
+];
+const TRANSITION_RATES: [f64; 9] = [0.12, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2];
+
+fn transition_trial(
+    base: &Simulation,
+    prefix_frames: &[FrameReport],
+    config: &TurnConfig,
+    omega: f64,
+    kind: &str,
+) -> Result<Vec<String>, String> {
+    let mut sim = base.clone();
+    let mut frames = prefix_frames.to_vec();
+    let prepare_ticks = settle_precise(
+        &mut sim,
+        config.max_prepare_ticks,
+        config.prepare_home_tolerance,
+        &mut frames,
+    )?;
+    let stop = match kind {
+        "cancel_before_swing" => StopAt::BeforeSwing,
+        "walk_after_half_turn" => StopAt::HalfTurn,
+        _ => StopAt::DuringSwing,
+    };
+    let segment = yaw_segment(&mut sim, &mut frames, config, omega, stop)?;
+    let stop_tick = sim.tick;
+    let mut recovery_ticks = recover_precise(&mut sim, &mut frames, config)?;
+    let mut reverse_angle = 0.0;
+    let mut reverse_group = String::from("none");
+    if kind == "reverse_during_swing" {
+        let reversed = yaw_segment(&mut sim, &mut frames, config, -omega, StopAt::QuarterTurn)?;
+        reverse_angle = reversed.angle;
+        reverse_group = reversed.first_group;
+        recovery_ticks += recover_precise(&mut sim, &mut frames, config)?;
+    }
+    let mut walk_distance = 0.0;
+    let mut walk_ticks = 0;
+    if kind.starts_with("walk_") {
+        let origin = sim.body.pos;
+        for _ in 0..120 {
+            frames.push(sim.step(45.0, 0.0)?);
+        }
+        walk_ticks = 120;
+        walk_distance = sim.body.pos.dist(origin);
+        if (sim.body.vel - 45.0).abs() > 1e-8 || walk_distance <= 0.0 {
+            return Err("walking did not resume".into());
+        }
+    }
+    let measurement = stats(&sim, &frames)?;
+    Ok(vec![
+        "ok".into(),
+        prepare_ticks.to_string(),
+        stop_tick.to_string(),
+        segment.active_at_stop.to_string(),
+        segment.first_group,
+        format!("{:.12}", segment.angle),
+        recovery_ticks.to_string(),
+        reverse_group,
+        format!("{reverse_angle:.12}"),
+        walk_ticks.to_string(),
+        format!("{walk_distance:.9}"),
+        format!("{:.9}", measurement.min),
+        measurement.tick.to_string(),
+        measurement.pair,
+        measurement.violations.to_string(),
+        format!("{:016x}", sim.trajectory_hash()),
+        String::new(),
+    ])
+}
+
+fn run_transitions(species: &LoadedSpecies, config: &TurnConfig, out: &Path) -> Result<(), String> {
+    let file = fs::File::create(out.join("turn_transitions.csv")).map_err(|e| e.to_string())?;
+    let mut writer = BufWriter::new(file);
+    writeln!(writer, "speed,walk_ticks,omega,transition,entry_hash,status,prepare_ticks,stop_tick,active_at_stop,first_group,angle_rad,recovery_ticks,reverse_group,reverse_angle_rad,resume_ticks,resume_distance_px,min_px,min_tick,pair,violations,hash,error").map_err(|e| e.to_string())?;
+    for (speed, ticks) in [(0.0, 0), (35.0, 60), (45.0, 120)] {
+        let (base, frames) = prefix(species, speed, ticks)?;
+        for rate in TRANSITION_RATES {
+            for sign in [-1.0, 1.0] {
+                let omega = sign * rate;
+                for kind in TRANSITIONS {
+                    let row = match transition_trial(&base, &frames, config, omega, kind) {
+                        Ok(row) => row,
+                        Err(error) => {
+                            let mut row = vec![String::new(); 17];
+                            row[0] = "error".into();
+                            row[16] = error;
+                            row
+                        }
+                    };
+                    writeln!(
+                        writer,
+                        "{speed},{ticks},{omega},{kind},{:016x},{}",
+                        base.trajectory_hash(),
+                        row.iter().map(|s| csv(s)).collect::<Vec<_>>().join(",")
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn csv(s: &str) -> String {
@@ -272,12 +548,23 @@ fn main() -> Result<(), String> {
         ron::from_str(&fs::read_to_string("species/turn/generic.ron").map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     let species = load_species(Path::new("species/generic.ron"))?;
+    if !config.prepare_home_tolerance.is_finite()
+        || config.prepare_home_tolerance <= 0.0
+        || config.prepare_home_tolerance > 1e-9
+        || config.prepare_home_tolerance > species.gait.gait.settle_threshold
+        || RATES.iter().any(|rate| *rate > species.nav.max_omega)
+    {
+        return Err("invalid experimental turn configuration".into());
+    }
     let file = fs::File::create(out.join("turn_probe.csv")).map_err(|e| e.to_string())?;
     let mut writer = BufWriter::new(file);
-    writeln!(writer, "speed,walk_ticks,omega,mode,entry_tick,entry_hash,status,entry_active_group,entry_last_group,entry_stance,entry_home_error,entry_settled,prepared_home_error,prepared_settled,preferred_group,first_yaw_active_group,prepare_ticks,turn_ticks,recover_ticks,t90_total_s,t180_total_s,prefix_min_px,prepare_min_px,yaw_min_px,recover_min_px,min_px,min_tick,pair,violations,hash,error").map_err(|e| e.to_string())?;
-    let mut starts = vec![(0.0, 0)];
+    writeln!(writer, "speed,walk_ticks,omega,mode,entry_tick,entry_hash,status,entry_active_group,entry_last_group,entry_stance,entry_home_error,entry_settled,prepared_home_error,prepared_settled,preferred_group,first_yaw_active_group,prepare_ticks,turn_ticks,recover_ticks,t90_total_s,t180_total_s,prefix_min_px,prepare_min_px,yaw_min_px,recover_min_px,min_px,min_tick,pair,violations,hash,error,prepare_tolerance_px,first_trigger,first_swing_trigger").map_err(|e| e.to_string())?;
+    let mut starts: Vec<(f64, u64)> = vec![(0.0, 0)];
     for speed in [15.0, 25.0, 35.0, 45.0] {
         starts.extend((60..=180).step_by(stride).map(|ticks| (speed, ticks)));
+    }
+    if !60usize.is_multiple_of(stride) {
+        starts.push((45.0, 120));
     }
     for (speed, walk_ticks) in starts {
         let (base, frames) = prefix(&species, speed, walk_ticks)?;
@@ -285,13 +572,8 @@ fn main() -> Result<(), String> {
             for sign in [-1.0, 1.0] {
                 let omega = rate * sign;
                 for mode in MODES {
-                    let visual_tick = if 60usize.is_multiple_of(stride) {
-                        120
-                    } else {
-                        60
-                    };
                     let visual = (speed - 45.0_f64).abs() < 1e-9
-                        && walk_ticks == visual_tick
+                        && walk_ticks == 120
                         && (rate - 0.2_f64).abs() < 1e-9;
                     let args = Trial {
                         config: &config,
@@ -304,7 +586,7 @@ fn main() -> Result<(), String> {
                     let fields = match result {
                         Ok(row) => row,
                         Err(error) => {
-                            let mut row = vec![String::new(); 25];
+                            let mut row = vec![String::new(); 28];
                             row[0] = "error".into();
                             row[24] = error;
                             row
@@ -324,5 +606,7 @@ fn main() -> Result<(), String> {
         writer.flush().map_err(|e| e.to_string())?;
         eprintln!("completed speed={speed} walk_ticks={walk_ticks}");
     }
+    writer.flush().map_err(|e| e.to_string())?;
+    run_transitions(&species, &config, out)?;
     Ok(())
 }

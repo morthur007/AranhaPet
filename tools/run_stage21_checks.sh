@@ -32,7 +32,7 @@ if run_step probe cargo run --release --locked -p spider-world --example turn_pr
     run_step report python3 tools/turn_probe_report.py "$OUT" --stride "$STRIDE" || true
 fi
 # A visual failure is independent of a mechanical result; keep the CSV.
-for mode in legacy settled preferred; do
+for mode in legacy settled preferred precise strict; do
     for dir in cw ccw; do
         for kind in timeline trail strip contact; do
             for ext in svg png; do

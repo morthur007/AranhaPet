@@ -543,13 +543,21 @@ impl Simulation {
 
         if self.active_group().is_none() {
             if let Some(group) = preferred_group.filter(|_| strict_first) {
-                if self.group_order.iter().any(|name| self.group_needs_step(name)) {
+                if self
+                    .group_order
+                    .iter()
+                    .any(|name| self.group_needs_step(name))
+                {
                     if !self.group_can_start(group, next_tick) {
-                        return Err(format!("strict first swing blocked at tick {next_tick}: {group}"));
+                        return Err(format!(
+                            "strict first swing blocked at tick {next_tick}: {group}"
+                        ));
                     }
-                    if self.group_order.iter().any(|name| {
-                        name != group && self.group_reach_emergency(name)
-                    }) {
+                    if self
+                        .group_order
+                        .iter()
+                        .any(|name| name != group && self.group_reach_emergency(name))
+                    {
                         return Err(format!("strict first swing would defer another reach emergency at tick {next_tick}"));
                     }
                     self.start_group(group, next_tick)?;
@@ -1193,7 +1201,9 @@ mod tests {
                     let before = sim.clone();
                     let triggers = sim.turn_group_triggers(omega).expect("triggers");
                     assert_eq!(sim, before);
-                    let frame = sim.step_with_strict_turn_group(omega, "A").expect("strict entry");
+                    let frame = sim
+                        .step_with_strict_turn_group(omega, "A")
+                        .expect("strict entry");
                     assert!(frame.violations.is_empty());
                     assert!(frame.body.pos.dist(before.body.pos) < 1e-9);
                     if frame.active_group.is_some() {
@@ -1224,7 +1234,8 @@ mod tests {
                 assert_eq!(sim, before);
                 return;
             }
-            sim.step_with_strict_turn_group(0.3, "A").expect("approach trigger");
+            sim.step_with_strict_turn_group(0.3, "A")
+                .expect("approach trigger");
         }
         panic!("no first swing trigger");
     }
