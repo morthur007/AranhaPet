@@ -1,0 +1,12 @@
+Spider — Estágio 3 / corrigido6
+
+O código do projeto está em projeto-estagio3/.
+As três correções e os testes adicionados estão descritos em projeto-estagio3/docs/CORRECOES_ESTAGIO3_CORRIGIDO6.md.
+
+A toolchain Rust não está instalada neste ambiente; execute no Fedora 43:
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets --locked -- -D warnings
+  env PROPTEST_CASES=10000 cargo test --workspace --locked
+  ./tools/run_stage3_checks.sh
+
+Não é uma versão declarada aprovada até esses comandos passarem.

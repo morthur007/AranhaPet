@@ -1,0 +1,305 @@
+--- a/crates/spider-world/src/geometry.rs
++++ b/crates/spider-world/src/geometry.rs
+@@ -29,14 +29,12 @@
+     pub fn contains_strict(self, p: Vec2) -> bool {
+         p.x > self.min.x && p.x < self.max.x && p.y > self.min.y && p.y < self.max.y
+     }
+-    #[must_use]
+     pub fn inset(self, amount: f64) -> Result<Self, String> {
+         Self::new(
+             Vec2::new(self.min.x + amount, self.min.y + amount),
+             Vec2::new(self.max.x - amount, self.max.y - amount),
+         )
+     }
+-    #[must_use]
+     pub fn expanded(self, amount: f64) -> Result<Self, String> {
+         Self::new(
+             Vec2::new(self.min.x - amount, self.min.y - amount),
+@@ -107,14 +105,17 @@
+         // subtração aproximada que poderia ocultar/mostrar trechos incorretos.
+         return None;
+     }
+-    clip_segment_rect(
+-        a,
+-        b,
+-        Rect {
+-            min: Vec2::new(rect.min.x + 1e-9, rect.min.y + 1e-9),
+-            max: Vec2::new(rect.max.x - 1e-9, rect.max.y - 1e-9),
+-        },
+-    )
++    // Um segmento paralelo a uma borda e exatamente sobre ela não está no
++    // interior aberto do retângulo. No eixo variável, os extremos exatos do
++    // recorte são os limites do retângulo; subtrair esse intervalo fechado é
++    // conservador e evita deixar uma faixa numericamente dentro da janela.
++    if d.x.abs() <= 1e-12 && !(a.x > rect.min.x && a.x < rect.max.x) {
++        return None;
++    }
++    if d.y.abs() <= 1e-12 && !(a.y > rect.min.y && a.y < rect.max.y) {
++        return None;
++    }
++    clip_segment_rect(a, b, rect)
+ }
+ 
+ /// Subtrai um intervalo de uma lista, preservando a ordem crescente.
+@@ -179,8 +180,14 @@
+                 prop_assert!(t.start >= 0.0 && t.end <= 1.0 && t.end >= t.start);
+                 let p = a.lerp(b, t.start);
+                 let q = a.lerp(b, t.end);
+-                prop_assert!(r.contains(p) || p.dist(r.min) < 1e-8 || p.dist(r.max) < 1e-8);
+-                prop_assert!(r.contains(q) || q.dist(r.min) < 1e-8 || q.dist(r.max) < 1e-8);
++                let inside_with_roundoff = |point: Vec2| {
++                    point.x >= r.min.x - 1e-8
++                        && point.x <= r.max.x + 1e-8
++                        && point.y >= r.min.y - 1e-8
++                        && point.y <= r.max.y + 1e-8
++                };
++                prop_assert!(inside_with_roundoff(p), "p={p:?}, t={:?}", t.start);
++                prop_assert!(inside_with_roundoff(q), "q={q:?}, t={:?}", t.end);
+             }
+         }
+     }
+--- a/crates/spider-world/src/graph.rs
++++ b/crates/spider-world/src/graph.rs
+@@ -264,7 +264,7 @@
+     }
+     let t = q.cross(s) / denominator;
+     let u = q.cross(r) / denominator;
+-    if t >= -EPS && t <= 1.0 + EPS && u >= -EPS && u <= 1.0 + EPS {
++    if (-EPS..=1.0 + EPS).contains(&t) && (-EPS..=1.0 + EPS).contains(&u) {
+         vec![(a.lerp(b, t.clamp(0.0, 1.0)), t.clamp(0.0, 1.0), u.clamp(0.0, 1.0))]
+     } else {
+         Vec::new()
+--- a/crates/spider-world/src/navigation.rs
++++ b/crates/spider-world/src/navigation.rs
+@@ -316,11 +316,21 @@
+             return Ok(self.record_output(tick, output));
+         }
+ 
+-        // Giro geral ao entrar, receber objetivo ou reentrar no trilho.
+-        let first_target = path.point_at((projection.s + 1.0).min(path.total));
+-        let initial_error = wrap_pi((first_target - body.pos).angle() - body.heading);
++        // Giro geral ao entrar, receber objetivo ou reentrar no trilho. Usa o
++        // mesmo alvo de Pure Pursuit (Ld à frente), limitado ao próximo vértice
++        // duro. Um ponto a apenas 1 px da projeção aponta quase perpendicular
++        // ao trilho quando o corpo está deslocado lateralmente e pode provocar
++        // uma rotação para o lado errado.
++        let turn_ld = (config.nav_k_ld * body.vel.abs())
++            .clamp(config.nav_ld_min, config.nav_ld_max);
++        let mut turn_target_s = (projection.s + turn_ld).min(path.total);
++        if let Some((hard_s, _, _)) = path.next_hard_vertex(projection.s, config.vertex_turn_angle) {
++            turn_target_s = turn_target_s.min(hard_s);
++        }
++        let turn_target = path.point_at(turn_target_s);
++        let initial_error = wrap_pi((turn_target - body.pos).angle() - body.heading);
+         if self.turning_target.is_none() && initial_error.abs() > config.turn_stop_angle {
+-            self.turning_target = Some((first_target - body.pos).angle());
++            self.turning_target = Some((turn_target - body.pos).angle());
+             self.turning_exit = config.turn_resume_angle;
+         }
+ 
+@@ -338,7 +348,7 @@
+                     state: self.state,
+                     cross_track_error: projection.distance,
+                     curvature: 0.0,
+-                    target: Some(first_target),
++                    target: Some(turn_target),
+                     nav_ld: 0.0,
+                     path_s: projection.s,
+                     remaining,
+@@ -678,7 +688,7 @@
+         id: start_id, point: start_projection.point, rail_positions: vec![RailPosition { rail_id: start_projection.rail_id.clone(), s: start_projection.s }],
+     });
+     graph.adjacency.push(Vec::new());
+-    for (node, cost) in attachment_nodes(&base_graph, world, &start_projection)? {
++    for (node, cost) in attachment_nodes(base_graph, world, &start_projection)? {
+         graph.add_undirected_edge(start_id, node, cost, &start_projection.rail_id);
+     }
+     let goal_id = graph.nodes.len();
+@@ -686,7 +696,7 @@
+         id: goal_id, point: goal_projection.point, rail_positions: vec![RailPosition { rail_id: goal_projection.rail_id.clone(), s: goal_projection.s }],
+     });
+     graph.adjacency.push(Vec::new());
+-    for (node, cost) in attachment_nodes(&base_graph, world, &goal_projection)? {
++    for (node, cost) in attachment_nodes(base_graph, world, &goal_projection)? {
+         graph.add_undirected_edge(goal_id, node, cost, &goal_projection.rail_id);
+     }
+     // Mesmo trilho/mesma aresta: a ligação direta é válida e não corta vértice.
+@@ -892,10 +902,12 @@
+         ).expect("world");
+         let start = Vec2::new(500.0, 500.0);
+         let end = start + Vec2::new(100.0, 100.0 * 30.0_f64.to_radians().tan());
+-        let mut navigator = Navigator::default();
+-        navigator.command = NavCommand::Follow { rail: "screen".into(), dir: 1 };
+-        navigator.state = NavState::Following;
+-        navigator.path = vec![start, end];
++        let mut navigator = Navigator {
++            command: NavCommand::Follow { rail: "screen".into(), dir: 1 },
++            state: NavState::Following,
++            path: vec![start, end],
++            ..Navigator::default()
++        };
+         let mut body = Body::new(start, 0.0);
+ 
+         let from_rest = navigator.update(&world, body, &config(), 1.0 / 60.0, 1)
+@@ -1022,10 +1034,12 @@
+         ).expect("simulation");
+         let before_body = simulation.body.pos;
+         let before_feet = simulation.legs.iter().map(|leg| leg.foot_world()).collect::<Vec<_>>();
+-        let mut navigator = Navigator::default();
+-        navigator.command = NavCommand::Follow { rail: "window:mobile".into(), dir: 1 };
+-        navigator.state = NavState::Following;
+-        navigator.support = SupportFrame::Surface("mobile".into());
++        let mut navigator = Navigator {
++            command: NavCommand::Follow { rail: "window:mobile".into(), dir: 1 },
++            state: NavState::Following,
++            support: SupportFrame::Surface("mobile".into()),
++            ..Navigator::default()
++        };
+ 
+         let delta = Vec2::new(10.0, 0.0);
+         let change = world.replace_window(crate::world::Window {
+@@ -1064,10 +1078,12 @@
+             species.gait.clone(),
+             1.0 / 60.0,
+         ).expect("simulation");
+-        let mut navigator = Navigator::default();
+-        navigator.command = NavCommand::Follow { rail: "window:mobile".into(), dir: 1 };
+-        navigator.state = NavState::Following;
+-        navigator.support = SupportFrame::Surface("mobile".into());
++        let mut navigator = Navigator {
++            command: NavCommand::Follow { rail: "window:mobile".into(), dir: 1 },
++            state: NavState::Following,
++            support: SupportFrame::Surface("mobile".into()),
++            ..Navigator::default()
++        };
+         let before_body = simulation.body.pos;
+         let before_feet = simulation.legs.iter().map(|leg| leg.foot_world()).collect::<Vec<_>>();
+ 
+@@ -1115,9 +1131,11 @@
+         ).expect("simulation");
+         let before_body = simulation.body.pos;
+         let before_feet = simulation.legs.iter().map(|leg| leg.foot_world()).collect::<Vec<_>>();
+-        let mut navigator = Navigator::default();
+-        navigator.state = NavState::Following;
+-        navigator.support = SupportFrame::Surface("left".into());
++        let mut navigator = Navigator {
++            state: NavState::Following,
++            support: SupportFrame::Surface("left".into()),
++            ..Navigator::default()
++        };
+         let graph = NavigationGraph::build(&world);
+         assert!(navigator.try_switch_surface(&world, &graph, &simulation, "window:right", &species.nav));
+         assert_eq!(navigator.support, SupportFrame::Surface("right".into()));
+@@ -1143,13 +1161,15 @@
+ 
+     #[test]
+     fn hard_vertex_turn_releases_vertex_and_targets_outgoing_segment() {
+-        let mut nav = Navigator::default();
+-        nav.command = NavCommand::Goal { rail: "test".into(), s: 200.0 };
+-        nav.state = NavState::Turning;
+-        nav.path = vec![Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.0, 100.0)];
+-        nav.turning_target = Some(std::f64::consts::FRAC_PI_2);
+-        nav.turning_exit = 5.0_f64.to_radians();
+-        nav.turning_vertex_s = Some(100.0);
++        let mut nav = Navigator {
++            command: NavCommand::Goal { rail: "test".into(), s: 200.0 },
++            state: NavState::Turning,
++            path: vec![Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.0, 100.0)],
++            turning_target: Some(std::f64::consts::FRAC_PI_2),
++            turning_exit: 5.0_f64.to_radians(),
++            turning_vertex_s: Some(100.0),
++            ..Navigator::default()
++        };
+         let output = nav.update(
+             &World::build(
+                 crate::world::WorldConfig {
+@@ -1210,7 +1230,12 @@
+                 if output.state == NavState::Arrived { break; }
+                 body.update(output.v_des, output.omega_des, dt, limits).expect("body update");
+             }
+-            prop_assert_eq!(navigator.state, NavState::Arrived, "navegação não chegou ao objetivo");
++            prop_assert_eq!(
++                navigator.state,
++                NavState::Arrived,
++                "navegação não chegou: start=({:.3},{:.3}), heading={:.6}, pos={:?}, heading_final={:.6}, vel={:.6}, cross_track={:.6}, path={:?}, reentering={}",
++                start_x, 500.0 + offset, heading, body.pos, body.heading, body.vel, final_cross_track, navigator.path, navigator.reentering,
++            );
+             prop_assert!(final_cross_track < 5.0, "erro transversal final {:.4}px", final_cross_track);
+         }
+     }
+--- a/crates/spider-world/src/render.rs
++++ b/crates/spider-world/src/render.rs
+@@ -6,6 +6,7 @@
+ use crate::world::{Rail, World};
+ 
+ const FONT: &str = "DejaVu Sans, sans-serif";
++type NavPanel = (&'static str, fn(&NavSample) -> f64);
+ 
+ #[derive(Debug, Clone, Copy)]
+ pub struct ScenarioRender<'a> {
+@@ -125,7 +126,7 @@
+     }
+     let panel_count = 4usize;
+     let panel_height = (height - 60.0) / panel_count as f64;
+-    let panels: [(&str, fn(&NavSample) -> f64); 3] = [
++    let panels: [NavPanel; 3] = [
+         ("Erro transversal (px)", |sample: &NavSample| sample.cross_track_error),
+         ("Velocidade comandada (px/s)", |sample: &NavSample| sample.v_des),
+         ("Velocidade angular comandada (rad/s)", |sample: &NavSample| sample.omega_des),
+@@ -325,6 +326,10 @@
+     format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width:.0}" height="{height:.0}" viewBox="0 0 {width:.2} {height:.2}">"##)
+ }
+ 
++fn escape_xml(value: &str) -> String {
++    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -350,6 +355,3 @@
+     }
+ }
+ 
+-fn escape_xml(value: &str) -> String {
+-    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+-}
+--- a/crates/spider-world/src/scenario.rs
++++ b/crates/spider-world/src/scenario.rs
+@@ -739,7 +739,12 @@
+         }
+         let frame = simulation.step(output.v_des, output.omega_des)?;
+         if !frame.violations.is_empty() {
+-            return Err(format!("invariante da marcha no tick {tick}: {:?}", frame.violations));
++            return Err(format!(
++                "invariante da marcha no tick {tick}: {:?}; nav_state={:?}, v_des={:.6}, omega_des={:.6}, body_pos=({:.6},{:.6}), heading={:.6}, vel={:.6}, goal={:?}, path={:?}",
++                frame.violations, output.state, output.v_des, output.omega_des,
++                frame.body.pos.x, frame.body.pos.y, frame.body.heading, frame.body.vel,
++                navigator.command, navigator.path,
++            ));
+         }
+         if frame.legs.iter().filter(|leg| leg.stance).count() < 4 {
+             return Err(format!("menos de quatro pés em stance no tick {tick}"));
+@@ -819,7 +824,10 @@
+         let species = load_species(&species_path);
+         assert!(species.is_ok(), "{:?}", species.err());
+         let species = species.expect("species");
+-        assert!((calculate_r_max(&species.gait.legs) - 269.3).abs() < 1e-9);
++        let r_max = calculate_r_max(&species.gait.legs);
++        let exact_expected = 90.0_f64.hypot(42.0) + 90.0 + 80.0;
++        assert!((r_max - exact_expected).abs() < 1e-9);
++        assert!(((r_max * 10.0).round() / 10.0 - 269.3).abs() < 1e-9);
+     }
+ 
+     #[test]
+--- a/scenarios/world/window_resize.ron
++++ b/scenarios/world/window_resize.ron
+@@ -5,7 +5,7 @@
+     heading: 0.0,
+     command: (kind: "Follow", rail: "window:mobile", s: 0.0, dir: 1),
+     ticks: 900,
+-    actions: [(tick: 60, kind: "Resize", id: "mobile", rect: (min: (x: 800.0, y: 700.0), max: (x: 1450.0, y: 1100.0)))],
++    actions: [(tick: 60, kind: "Resize", id: "mobile", rect: Some((min: (x: 800.0, y: 700.0), max: (x: 1450.0, y: 1100.0))))],
+     cross_track_limit: 10.0,
+     expect_release: true,
+ )

@@ -1,0 +1,29 @@
+# Spider — Estágios 1, 2 v2 e 3
+
+Workspace Rust 1.100.1 para cinemática de uma aranha de oito patas, marcha tetrápode e mundo com trilhos/navegação.
+
+## Build e checks
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+PROPTEST_CASES=10000 cargo test --workspace --locked
+```
+
+## Estágio 3
+
+```bash
+cargo run --locked -p spider-world -- maps layouts/world --species species/generic.ron --out out/world-maps
+cargo run --locked -p spider-world -- suite scenarios/world --species species/generic.ron --out out/stage3 --fuzz-ticks 10000 --seeds 1,1592598566,464367618
+```
+
+Em Fedora/Linux, o script `tools/run_stage3_checks.sh` executa os checks, cenários, fuzz e renderizações, separando logs de artefatos.
+
+Leia `docs/ESTAGIO3.md` para arquitetura, invariantes, cenários e a limitação do modelo axis-aligned.
+
+**Validação:** este pacote foi preparado em um ambiente sem Rust instalado. Portanto, não afirma que a compilação/testes passaram; execute o script acima no Fedora 43 e examine `summary.txt` e os logs.
+
+
+## Última correção — candidato corrigido5
+
+Consulte [`CANDIDATO_CORRIGIDO5.md`](CANDIDATO_CORRIGIDO5.md), [`docs/RELATORIO_CORRECOES_CANDIDATO5.md`](docs/RELATORIO_CORRECOES_CANDIDATO5.md) e [`docs/APLICAR_CANDIDATO5_FEDORA43.md`](docs/APLICAR_CANDIDATO5_FEDORA43.md). O pacote ainda precisa ser compilado e executado no Fedora 43.
