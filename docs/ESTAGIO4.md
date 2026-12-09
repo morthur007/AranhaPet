@@ -19,26 +19,23 @@ O executável continua se chamando `spider-world`, agora fornecido pelo pacote `
 - `walkable` mede o maior intervalo visível contíguo contra o produto do alcance canônico pela fração fornecida pela espécie.
 - O árbitro aceita navegação, `Face` e `Hold`. Em mudança de fonte, a intenção é `Stop` até o corpo assentar; a nova fonte recebe o próximo tick. `BodyStatus` apresenta repouso, fase motora e `turn_entry`. `Face` usa o erro de rumo com sinal do navegador, a taxa estacionária configurada e a tolerância angular do motor. O estado de alinhamento de `Face` fica em `RuntimeFrame.control`.
 
-## A2 · Resultado da sondagem de corrida
+## A2.1 · Envelope de marcha medido
 
-O primeiro degrau, 45 u/s, executou 90 combinações a 60 Hz: 3 acelerações, 10 guinadas assinadas e 3 entradas. Cada combinação pediu 600 ticks de marcha com guinada constante, com prefixos de repouso, pós-frenagem ou marcha reta. O ensaio usa `MotorController` e o esqueleto `generic`. A coluna de frenagem no CSV soma os deslocamentos efetivamente produzidos por `MotorIntent::Stop` após o trecho. É uma medida do motor, distinta da distância percorrida sob a lei de aproximação do navegador.
+Cada degrau combina três entradas, acelerações de 180, 360 e 720 u/s² e onze guinadas assinadas, incluindo zero. A aprovação exige os 45 casos com |ω| ≤ 0,08. A partir de zero, cada sentido admite somente a sequência contínua de células aprovadas por todas as entradas e acelerações. A sondagem chama o motor diretamente para observar inclusive comandos que o runtime cortaria.
 
-| ω em rad/s | Casos aprovados | Menor folga |
-| --- | ---: | ---: |
-| −0,30 | 3/9 | 5,717 u |
-| −0,20 | 6/9 | 6,560 u |
-| −0,12 | 9/9 | 8,955 u |
-| −0,08 | 9/9 | 10,213 u |
-| −0,04 | 9/9 | 10,845 u |
-| +0,04 | 9/9 | 10,845 u |
-| +0,08 | 9/9 | 10,058 u |
-| +0,12 | 9/9 | 8,659 u |
-| +0,20 | 6/9 | 4,912 u |
-| +0,30 | 6/9 | 0,870 u |
+| v (u/s) | Obrigatórios | Limite negativo (módulo) | Limite positivo | Menor folga obrigatória | Maior raio/R_max | Maior velocidade do pé/900 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 45 | 45/45 | 0,12 | 0,12 | 10,058 u | 97,65% | 32,19% |
+| 60 | 45/45 | 0,12 | 0,08 | 8,603 u | 98,28% | 48,29% |
+| 80 | 38/45 | sem reta segura | sem reta segura | 3,605 u | 100,77% | 70,78% |
 
-Resultado: 75/90. Os 15 primeiros erros de caso foram quedas de folga abaixo da margem de 8 u. Houve casos abaixo do limite físico de 6 u. O runner para no primeiro degrau reprovado. O protocolo mede um prefixo por combinação; não extrapola cobertura de fases, guinadas intermediárias ou trajetórias de navegação. Os degraus de 60 a 300 u/s, a checagem de reta/curva/circuito em corrida, o ajuste de lookahead e a publicação de `v_run_max`, `safe_omega`, `brake_distance`, `accel_time` e `turn_cost` ficam pendentes.
+As sete falhas obrigatórias a 80 u/s ocorreram após frenagem. Duas foram a 360 u/s² e cinco a 720 u/s². Na reta a 720 u/s² a folga caiu a 5,230 u. A velocidade máxima de pé ficou abaixo do limite e o raio máximo ultrapassou o alcance em parte da amostra. O raio de curva sozinho é insuficiente para prever a falha. A 45 u/s e +0,12 rad/s (375 u) todas as entradas passaram. A 80 u/s e +0,08 rad/s (1.000 u) houve violações, inclusive físicas. A escada parou antes de 100 u/s.
 
-O cruzeiro legado preserva o teto de guinada móvel de 0,06 rad/s da tabela vigente. A menor folga da sondagem ocorreu sob um comando experimental que excede esse teto. Para continuar A2, a decisão em aberto é aceitar um envelope mais estreito e certificar seus degraus ou reabrir a marcha em dados. Cérebro, temperamentos, ecossistema, soak e etograma aguardam o Checkpoint A. A aprovação visual do Estágio 3.1 e a aceitação do snapshot ainda aguardam confirmação.
+O candidato calculado é 60 × 0,9 = 54 u/s. A validação de navegação nessa velocidade continua pendente e Run permanece bloqueado. O governador usa 0,12 até 45 u/s e o mínimo direcional 0,08 acima de 45 até 60 u/s, rejeitando velocidades superiores. A tabela da espécie continua limitando o navegador. Cada corte de Walk incrementa clamped_events. Turn estacionário segue o motor.
+
+O CSV mede a execução completa, incluindo prefixo e frenagem. Cada entrada usa 600 ticks de comando, precedidos por repouso ou 127 ticks de reta a 45 u/s, com ou sem frenagem até zero. A distância de parada soma os deslocamentos reais. physical_ok e margin_ok classificam a folga mínima em 6 e 8 u. O status também exige as demais invariantes. O tick da menor folga e a primeira falha são registrados separadamente. A fração de swings no piso conta inícios individuais por pata. emergency_steps conta os inícios em que a pata estava na faixa de emergência de alcance. duty_factor é a fração de amostras pata-tick em stance. O log run-envelope.log contém os limites por sinal e o candidato.
+
+O cérebro, ecossistema e certificação de navegação aguardam o Checkpoint A. A aprovação visual do Estágio 3.1 permanece aberta.
 
 ## Respostas à seção 15
 

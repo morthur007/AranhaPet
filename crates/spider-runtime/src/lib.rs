@@ -59,6 +59,7 @@ pub struct RuntimeFrame {
 pub struct Runtime {
     motor: Option<MotorController>,
     pace: Option<Pace>,
+    clamped_events: u64,
     source: Source,
     requested_source: Source,
     previous_nav_state: Option<NavState>,
@@ -77,12 +78,40 @@ impl Runtime {
         Ok(Self {
             motor,
             pace: None,
+            clamped_events: 0,
             source: Source::Navigation,
             requested_source: Source::Navigation,
             previous_nav_state: None,
             pending_events: Vec::new(),
             events: Vec::new(),
         })
+    }
+
+    pub fn clamped_events(&self) -> u64 {
+        self.clamped_events
+    }
+
+    // A2.1: lower directional limit across all entries and accelerations.
+    // The navigator still applies the species table at measured body speed.
+    fn govern(&mut self, intent: MotorIntent) -> Result<MotorIntent, String> {
+        let MotorIntent::Walk { v, omega } = intent else {
+            return Ok(intent);
+        };
+        let limit = if v.abs() <= 45.0 {
+            0.12
+        } else if v.abs() <= 60.0 {
+            0.08
+        } else {
+            return Err("velocidade fora do envelope de marcha".into());
+        };
+        if omega.abs() > limit {
+            self.clamped_events += 1;
+            return Ok(MotorIntent::Walk {
+                v,
+                omega: omega.clamp(-limit, limit),
+            });
+        }
+        Ok(intent)
     }
 
     pub fn motor_phase(&self) -> Option<MotorPhase> {
@@ -217,7 +246,7 @@ impl Runtime {
             }
             _ => config,
         };
-        let (control, intent) = if switching {
+        let (mut control, intent) = if switching {
             (ControlOutput::stopped(NavState::Idle), MotorIntent::Stop)
         } else {
             self.source = self.requested_source;
@@ -266,6 +295,10 @@ impl Runtime {
         let invalid_path_edge =
             first_invalid_path_edge(world, &navigator.path, navigator.reentry_connector_len());
         let unsafe_path_point = first_path_point_outside_safe_zone(world, &navigator.path);
+        let intent = self.govern(intent)?;
+        if let MotorIntent::Walk { omega, .. } = intent {
+            control.omega_des = omega;
+        }
         let result = match self.motor.as_mut() {
             Some(motor) => motor.step(sim, intent),
             None => sim.step(control.v_des, control.omega_des),
@@ -293,5 +326,70 @@ impl Runtime {
             support_before_control,
             support_transferred: navigator.transfer_count() != transfers_before,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spider_core::{Body, BodyLimits};
+    use std::path::Path;
+
+    #[test]
+    fn physical_failures_from_original_probe_are_clamped_and_replayed() {
+        let species = scenario::load_species(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../species/generic.ron"),
+        )
+        .unwrap();
+        let mut cases = 0;
+        for accel in [180.0, 360.0, 720.0] {
+            for yaw in [-0.30, 0.20, 0.30] {
+                if yaw < 0.0 && accel != 180.0 {
+                    continue;
+                }
+                let mut sim = Simulation::new(
+                    Body::new(Vec2::new(1400.0, 700.0), std::f64::consts::FRAC_PI_2),
+                    BodyLimits {
+                        max_accel: accel,
+                        max_omega: species.nav.max_omega,
+                    },
+                    species.gait.clone(),
+                    1.0 / 60.0,
+                )
+                .unwrap();
+                let mut runtime = Runtime::new(&species.nav, &sim).unwrap();
+                let brake = (45.0 / (accel * sim.dt)).ceil() as usize;
+                let prefix = if yaw < 0.0 { 0 } else { 127 + brake };
+                for tick in 0..prefix + 600 + brake {
+                    let request = if tick >= prefix && tick < prefix + 600 {
+                        MotorIntent::Walk {
+                            v: 45.0,
+                            omega: yaw,
+                        }
+                    } else if tick < prefix && tick < 127 {
+                        MotorIntent::Walk {
+                            v: 45.0,
+                            omega: 0.0,
+                        }
+                    } else {
+                        MotorIntent::Stop
+                    };
+                    let intent = runtime.govern(request).unwrap();
+                    if let MotorIntent::Walk { omega, .. } = intent {
+                        assert!(omega.abs() <= 0.12);
+                    }
+                    let frame = runtime
+                        .motor
+                        .as_mut()
+                        .unwrap()
+                        .step(&mut sim, intent)
+                        .unwrap();
+                    assert!(frame.violations.is_empty());
+                }
+                assert_eq!(runtime.clamped_events(), 600);
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 7);
     }
 }
