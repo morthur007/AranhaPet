@@ -142,12 +142,27 @@ register('walk', 'I', 'dt', 'ticks', 'body.heading', 'body.max_omega', 'commands
          'commands.*.until_tick', 'commands.*.omega')
 register('ik', 'L', 'root.*', 'target.*', 'surfaces.*.*.*', 'kind.l1', 'kind.l2', 'kind.lengths.*', 'kind.tolerance')
 register('ik', 'I', 'orbit', 'kind.angles_deg.*', 'kind.max_iters')
+# Behaviour data is already canonical; these dimensions are explicit, not an
+# instruction to normalize a temperament together with a foreign skeleton.
+register('temperament', 'L', 'goal_tolerance', 'motion.run_brake_distance')
+register('temperament', 'V', 'senses.motion_threshold', 'motion.creep', 'motion.walk', 'motion.run')
+register('temperament', 'I', 'senses.visual_radius', 'senses.half_fov_deg',
+         'senses.vibration_radius', 'senses.track_decay', 'senses.noise',
+         'rates.hunger', 'rates.energy_idle', 'rates.energy_move', 'rates.energy_rest',
+         'rates.fear_decay', 'rates.curiosity', 'rates.boredom', 'rates.alert_decay', 'rates.shelter',
+         'weights.rest', 'weights.explore', 'weights.observe', 'weights.hunt', 'weights.flee',
+         'weights.freeze', 'weights.investigate', 'weights.groom', 'motion.run_turn_rate',
+         'motion.walk_turn_rate', 'motion.turn_overhead', 'motion.run_accel_time',
+         'threat_radius', 'reflex_threshold', 'reflex_release', 'min_dwell_ticks',
+         'max_action_ticks', 'commitment', 'epsilon', 'impulsivity', 'max_prey_ratio',
+         'stalk_radius', 'strike_radius', 'capture_radius', 'min_walkable_len', 'circadian.*')
 
 def category(path):
     parts = path.parts
     if 'species' in parts:
         if path.name == 'canon.ron': return 'canon'
         if path.parent.name == 'yaw': return 'yaw'
+        if path.parent.name == 'temperament': return 'temperament'
         if path.parent.name == 'envelopes': return 'envelope'
         if path.parent.name in ('motor', 'turn'): return 'motor'
         if path.parent.name == 'navigation': return 'support'

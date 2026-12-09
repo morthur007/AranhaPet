@@ -1,0 +1,317 @@
+use crate::*;
+use serde::{Deserialize, Serialize};
+use spider_core::{rng::Pcg32, Vec2};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Drives {
+    pub hunger: f64, pub energy: f64, pub fear: f64, pub curiosity: f64,
+    pub boredom: f64, pub alertness: f64, pub shelter_need: f64, pub silk: f64,
+}
+impl Default for Drives {
+    fn default() -> Self { Self { hunger:0.45,energy:0.85,fear:0.0,curiosity:0.5,boredom:0.3,alertness:0.2,shelter_need:0.2,silk:1.0 } }
+}
+impl Drives {
+    fn valid(&self) -> bool { [self.hunger,self.energy,self.fear,self.curiosity,self.boredom,self.alertness,self.shelter_need,self.silk].iter().all(|x|(0.0..=1.0).contains(x)) }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PendingCapture { id: u64, nutrition: f64, tick: u64 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Brain {
+    config: Temperament,
+    radius: f64,
+    seed: u64,
+    next_tick: u64,
+    decisions: u64,
+    pub drives: Drives,
+    pub tracks: Vec<Track>,
+    pub visits: BTreeMap<String,u64>,
+    pub action: Action,
+    pub phase: Phase,
+    since: u64,
+    previous: Option<(Action,u64)>,
+    target: Option<u64>,
+    destination: Option<Candidate>,
+    current: Goal,
+    pending: Option<PendingCapture>,
+    reflex: bool,
+    last_feedback: Feedback,
+    scores: Vec<Score>,
+    trace: VecDeque<Decision>,
+}
+impl Brain {
+    pub fn new(config: Temperament, seed: u64, radius: f64) -> Result<Self,String> {
+        config.validate()?;
+        if !radius.is_finite() || radius<=0.0 { return Err("invalid canonical radius".into()); }
+        Ok(Self { config,radius,seed,next_tick:0,decisions:0,drives:Drives::default(),tracks:vec![],visits:BTreeMap::new(),action:Action::Rest,phase:Phase::Start,since:0,previous:None,target:None,destination:None,current:Goal::Hold,pending:None,reflex:false,last_feedback:Feedback::default(),scores:vec![],trace:VecDeque::new() })
+    }
+    pub fn temperament(&self) -> &Temperament { &self.config }
+    pub fn trace(&self) -> &VecDeque<Decision> { &self.trace }
+    pub fn save(&self) -> Result<String,String> { ron::ser::to_string(self).map_err(|e|e.to_string()) }
+    pub fn restore(config:Temperament,text:&str)->Result<Self,String> {
+        config.validate()?;
+        let b:Self=ron::from_str(text).map_err(|e|e.to_string())?;
+        if config!=b.config || !b.radius.is_finite() || b.radius<=0.0 || !b.drives.valid() || b.since>b.next_tick || b.previous.is_some_and(|(_,tick)|tick>b.next_tick) || b.trace.len()>128 || b.tracks.iter().any(|t| !t.stimulus.valid() || !(0.0..=1.0).contains(&t.confidence) || t.last_seen>=b.next_tick) || b.destination.as_ref().is_some_and(|c| !c.valid()) || b.pending.as_ref().is_some_and(|c| !(0.0..=1.0).contains(&c.nutrition) || c.tick>=b.next_tick) { return Err("invalid or incompatible brain state".into()); }
+        Ok(b)
+    }
+    fn validate_input(&self,p:&Percept)->Result<(),String> {
+        let mut ids=BTreeSet::new();
+        if p.tick!=self.next_tick || p.tick==u64::MAX || p.hour>=24 || !p.body.center.finite() || !p.body.eyes.finite() || !p.body.mouth.finite() || !p.body.heading.is_finite() || !p.body.speed.is_finite() || p.stimuli.iter().any(|s| !s.valid() || !ids.insert(s.id)) || p.candidates.iter().any(|c| !c.valid()) || !self.drives.valid() { return Err("invalid percept or nonsequential tick".into()); }
+        Ok(())
+    }
+    /// Pure canonical FOV; vibration is omnidirectional with linear attenuation.
+    pub fn perceive(&self,p:&Percept)->Vec<Stimulus> {
+        let mut visible=Vec::new();
+        let eyes=p.body.eyes.vec();
+        let forward=Vec2::from_angle(p.body.heading);
+        let fov=self.config.senses.half_fov_deg.to_radians().cos();
+        let mut stimuli=p.stimuli.clone();
+        stimuli.sort_by_key(|s|s.id);
+        for mut s in stimuli {
+            let offset=s.pos.vec()-eyes;
+            let d=offset.len();
+            let radius=self.radius;
+            let visible_now=match s.kind {
+                Kind::World=>true,
+                Kind::Vibration=>{
+                    let max=self.config.senses.vibration_radius*radius;
+                    s.intensity*=linear(1.0-p.body.center.distance(s.pos)/max);
+                    s.intensity>0.0
+                },
+                _=>d<=self.config.senses.visual_radius*radius && (d==0.0 || forward.dot(offset.normalized_or_zero())>=fov),
+            };
+            if visible_now {
+                // Per-stimulus deterministic noise; independent of utility draw count.
+                if self.config.senses.noise>0.0 {
+                    let mut rng=Pcg32::new(self.seed ^ p.tick,s.id);
+                    s.intensity=linear(s.intensity+(2.0*rng.next_f64()-1.0)*self.config.senses.noise);
+                }
+                visible.push(s);
+            }
+        }
+        visible
+    }
+    fn remember(&mut self,visible:&[Stimulus],tick:u64) {
+        for t in &mut self.tracks { t.confidence=linear(t.confidence-self.config.senses.track_decay*DT); t.stimulus.age+=DT; }
+        for s in visible {
+            let track=Track { stimulus:s.clone(),confidence:1.0,last_seen:tick };
+            if let Some(t)=self.tracks.iter_mut().find(|t|t.stimulus.id==s.id) { *t=track; } else { self.tracks.push(track); }
+        }
+        self.tracks.retain(|t|t.confidence>0.0);
+        self.tracks.sort_by_key(|t|t.stimulus.id);
+    }
+    fn threat(&self,p:&Percept,visible:&[Stimulus])->Option<(Stimulus,f64,f64)> {
+        let mut best:Option<(Stimulus,f64,f64)>=None;
+        for s in visible.iter().filter(|s|matches!(s.kind,Kind::Cursor|Kind::Vibration)) {
+            let distance=p.body.center.distance(s.pos);
+            let proximity=linear(1.0-distance/(self.radius*self.config.threat_radius));
+            let toward=(p.body.center.vec()-s.pos.vec()).normalized_or_zero();
+            let closing=s.vel.vec().dot(toward).max(0.0);
+            let speed_factor=if s.kind==Kind::Vibration {1.0} else {linear(closing/self.config.senses.motion_threshold.max(1e-9))};
+            let strength=s.intensity*proximity*speed_factor;
+            let arrival=if closing>0.0 {distance/closing} else {f64::INFINITY};
+            if best.as_ref().is_none_or(|(_,v,_)|strength>*v) {best=Some((s.clone(),strength,arrival));}
+        }
+        best
+    }
+    fn integrate(&mut self,p:&Percept,threat:f64,salience:f64) {
+        let r=&self.config.rates;
+        let d=&mut self.drives;
+        let moving=linear(p.body.speed.abs()/self.config.motion.run);
+        let resting=p.feedback.stopped && matches!(self.action,Action::Rest|Action::Groom);
+        d.hunger=linear(d.hunger+r.hunger*DT);
+        d.energy=linear(d.energy+DT*(if resting {r.energy_rest} else {-r.energy_idle-r.energy_move*moving}));
+        d.fear=linear((d.fear-r.fear_decay*DT).max(threat));
+        d.curiosity=linear(d.curiosity+DT*r.curiosity*(if matches!(self.action,Action::Explore|Action::Investigate){-1.0}else{1.0}));
+        d.boredom=linear(d.boredom+DT*r.boredom*(if matches!(self.action,Action::Explore|Action::Hunt|Action::Investigate){-1.0}else{1.0}));
+        d.alertness=linear((d.alertness-r.alert_decay*DT).max(salience));
+        d.shelter_need=linear(d.shelter_need+DT*r.shelter*(if resting{-1.0}else{1.0}));
+    }
+    fn cost(&self,p:&Percept,c:&Candidate,pace:Pace)->f64 {self.config.motion.travel_time(c.route_cost,c.heading_error,p.body.speed.abs(),pace)}
+    fn prey_candidate(&self,p:&Percept)->Option<(Stimulus,Candidate,f64)> {
+        p.candidates.iter().filter_map(|c| {
+            let id=c.stimulus?;
+            let t=self.tracks.iter().find(|t|t.stimulus.id==id)?;
+            let s=&t.stimulus;
+            if !s.edible() || s.size/self.radius>=self.config.max_prey_ratio {return None;}
+            let size=1.0-smoothstep(s.size/(self.radius*self.config.max_prey_ratio));
+            let cost=self.cost(p,c,Pace::Run);
+            let value=linear(size*t.confidence/(1.0+cost/10.0));
+            Some((s.clone(),c.clone(),value))
+        }).max_by(|a,b| a.2.total_cmp(&b.2).then_with(||b.0.id.cmp(&a.0.id)).then_with(||b.1.rail.cmp(&a.1.rail)).then_with(||b.1.s.total_cmp(&a.1.s)))
+    }
+    fn refuge(&self,p:&Percept,threat:&Stimulus,arrival:f64)->Option<Candidate> {
+        p.candidates.iter().filter(|c|c.refuge && c.stimulus.is_none() && c.point.distance(threat.pos)>p.body.center.distance(threat.pos) && self.cost(p,c,Pace::Run)<arrival)
+            .min_by(|a,b| self.cost(p,a,Pace::Run).total_cmp(&self.cost(p,b,Pace::Run)).then_with(||a.rail.cmp(&b.rail)).then_with(||a.s.total_cmp(&b.s))).cloned()
+    }
+    fn exploration(&self,p:&Percept)->Option<Candidate> {
+        p.candidates.iter().filter(|c|c.stimulus.is_none() && c.route_cost>self.config.goal_tolerance)
+            .min_by(|a,b|self.visits.get(&a.rail).copied().unwrap_or(0).cmp(&self.visits.get(&b.rail).copied().unwrap_or(0)).then_with(||self.cost(p,a,Pace::Walk).total_cmp(&self.cost(p,b,Pace::Walk))).then_with(||a.rail.cmp(&b.rail)).then_with(||a.s.total_cmp(&b.s))).cloned()
+    }
+    fn interest(&self,visible:&[Stimulus])->Option<Stimulus> {
+        visible.iter().filter(|s|s.kind!=Kind::World).max_by(|a,b|a.salience().total_cmp(&b.salience()).then_with(||b.id.cmp(&a.id))).cloned()
+    }
+    fn compute_scores(&self,p:&Percept,prey:f64,interest:f64,explore:bool,investigate:bool,escape:bool)->Vec<Score> {
+        let d=&self.drives;
+        let circ=self.config.circadian[p.hour as usize];
+        let active=if p.quiet{0.1}else{circ};
+        let candidates=[
+            (Action::Rest,vec![linear((1.0-d.energy).max(d.shelter_need).max(1.0-active)),1.0-d.fear]),
+            (Action::Explore,vec![d.curiosity.max(d.boredom),d.energy,1.0-d.fear,active,if explore{1.0}else{0.0}]),
+            (Action::Observe,vec![interest,d.alertness.max(0.2),1.0-d.fear]),
+            (Action::Hunt,vec![d.hunger,d.energy,1.0-d.fear,prey,active]),
+            (Action::Flee,vec![d.fear,if escape{1.0}else{0.0}]),
+            (Action::Freeze,vec![d.fear,if escape{0.0}else{1.0}]),
+            (Action::Investigate,vec![interest,d.curiosity,1.0-d.fear,active,if investigate{1.0}else{0.0}]),
+            (Action::Groom,vec![1.0-d.fear,1.0-d.hunger,d.boredom*0.3]),
+        ];
+        let mut scores:Vec<_>=candidates.into_iter().map(|(action,considerations)| Score {action,value:utility(self.config.weights.get(action),&considerations),considerations}).collect();
+        scores.sort_by(|a,b|b.value.total_cmp(&a.value).then_with(||a.action.cmp(&b.action)));
+        scores
+    }
+    fn start(&mut self,action:Action,tick:u64,target:Option<u64>,destination:Option<Candidate>) {
+        if self.action!=action {self.previous=Some((self.action,tick));}
+        self.action=action;self.since=tick;self.phase=Phase::Start;self.target=target;self.destination=destination;self.current=Goal::Hold;
+    }
+    fn decide(&mut self,p:&Percept,visible:&[Stimulus],threat:Option<&(Stimulus,f64,f64)>,force:bool) {
+        let prey=self.prey_candidate(p);
+        let interest=self.interest(visible);
+        let explore=self.exploration(p);
+        let investigate=interest.as_ref().and_then(|s|p.candidates.iter().filter(|c|c.stimulus==Some(s.id)).min_by(|a,b|self.cost(p,a,Pace::Creep).total_cmp(&self.cost(p,b,Pace::Creep))).cloned());
+        let escape=threat.and_then(|(s,_,arrival)|self.refuge(p,s,*arrival));
+        let strength=threat.map_or(0.0,|(_,v,_)|*v);
+        let reflex=strength>=self.config.reflex_threshold || (self.reflex && self.drives.fear>=self.config.reflex_release) || p.feedback.support_released;
+        self.scores=self.compute_scores(p,prey.as_ref().map_or(0.0,|(_,_,v)|*v),interest.as_ref().map_or(0.0,Stimulus::salience),explore.is_some(),investigate.is_some(),escape.is_some());
+        // A released-support escape must complete its reentry instead of
+        // changing to Freeze when the triggering world event disappears.
+        if self.reflex && self.action==Action::Flee && self.phase==Phase::Approach
+            && !p.feedback.blocked && !p.feedback.arrived
+            && strength<self.config.reflex_threshold
+            && p.tick-self.since<self.config.max_action_ticks
+            && self.destination.as_ref().is_some_and(|old|p.candidates.iter().any(|c|c.rail==old.rail && (c.s-old.s).abs()<=self.config.goal_tolerance)) {
+            return;
+        }
+        if reflex {
+            let selected=if escape.is_some() || (p.feedback.support_released && explore.is_some()) {Action::Flee}else{Action::Freeze};
+            if !self.reflex || self.action!=selected || p.feedback.blocked {self.start(selected,p.tick,None,escape.or(explore));}
+            self.reflex=true;
+            return;
+        }
+        if p.feedback.blocked {
+            self.reflex=false;
+            self.start(Action::Rest,p.tick,None,None);
+            self.phase=Phase::Hold;
+            return;
+        }
+        let elapsed=p.tick-self.since;
+        let ended=elapsed>=self.config.max_action_ticks || p.feedback.blocked || (matches!(self.phase, Phase::Hold | Phase::Eat) && self.action!=Action::Rest && elapsed>=self.config.min_dwell_ticks);
+        let old_valid=self.scores.iter().find(|s|s.action==self.action).is_some_and(|s|s.value>0.0);
+        if !force && !self.reflex && !ended && elapsed<self.config.min_dwell_ticks {return;}
+        self.reflex=false;
+        let mut choices=self.scores.iter().filter(|s|s.value>0.0 && !self.previous.is_some_and(|(a,t)|a==s.action && p.tick-t<self.config.min_dwell_ticks)).map(|s|(s.action,linear(s.value+if s.action==self.action && !ended && old_valid{self.config.commitment}else{0.0}))).collect::<Vec<_>>();
+        choices.sort_by(|a,b|b.1.total_cmp(&a.1).then_with(||a.0.cmp(&b.0)));
+        let mut selected=choices.first().map_or(Action::Rest,|x|x.0);
+        if let Some((_,best))=choices.first().copied() {
+            choices.retain(|(_,v)|best-*v<=self.config.epsilon);
+            if choices.len()>1 && self.config.impulsivity>0.0 {
+                let mut rng=Pcg32::new(self.seed,self.decisions);
+                if rng.next_f64()<self.config.impulsivity {
+                    let mut draw=rng.next_f64()*choices.iter().map(|x|x.1).sum::<f64>();
+                    for (a,v) in choices {draw-=v; if draw<=0.0 {selected=a;break;}}
+                }
+            }
+        }
+        self.decisions=self.decisions.wrapping_add(1);
+        if selected!=self.action || ended || self.phase==Phase::Start {
+            let (target,dest)=match selected {
+                Action::Hunt=>prey.map_or((None,None),|(s,c,_)|(Some(s.id),Some(c))),
+                Action::Observe=>(interest.map(|s|s.id),None),
+                Action::Investigate=>(interest.map(|s|s.id),investigate),
+                Action::Explore=>(None,explore),
+                Action::Rest=>(None,p.candidates.iter().filter(|c|c.refuge && c.stimulus.is_none() && c.route_cost>self.config.goal_tolerance).min_by(|a,b|self.cost(p,a,Pace::Walk).total_cmp(&self.cost(p,b,Pace::Walk))).cloned()),
+                Action::Flee=>(None,escape),
+                _=>(None,None),
+            };
+            self.start(selected,p.tick,target,dest);
+        }
+    }
+    fn advance(&mut self,p:&Percept,visible:&[Stimulus],arrived:bool)->Option<u64> {
+        let tol=self.config.goal_tolerance;
+        let current_target=self.target.and_then(|id|visible.iter().find(|s|s.id==id)).cloned();
+        if self.phase==Phase::Eat {self.current=Goal::Hold;return None;}
+        match self.action {
+            Action::Freeze|Action::Groom=>{self.phase=Phase::Hold;self.current=Goal::Hold;}
+            Action::Rest|Action::Explore|Action::Flee=>{
+                if self.phase==Phase::Hold || (arrived && matches!(self.phase,Phase::Approach)) {self.phase=Phase::Hold;self.current=Goal::Hold;}
+                else if let Some(c)=&self.destination {
+                    self.phase=Phase::Approach;
+                    let pace=if self.action==Action::Flee{Pace::Run}else{Pace::Walk};
+                    self.current=c.goal(pace,tol);
+                }else{self.phase=Phase::Hold;self.current=Goal::Hold;}
+            },
+            Action::Observe|Action::Investigate=>{
+                if self.phase==Phase::Hold || (self.phase==Phase::Face && arrived && p.feedback.stopped){self.phase=Phase::Hold;self.current=Goal::Hold;}
+                else if self.action==Action::Investigate && self.destination.is_some() && matches!(self.phase,Phase::Start|Phase::Approach) && !(self.phase==Phase::Approach && arrived){
+                    self.phase=Phase::Approach;
+                    if let Some(c)=&self.destination {self.current=c.goal(Pace::Creep,tol);}
+                }else if let Some(s)=current_target.or_else(||self.target.and_then(|id|self.tracks.iter().find(|t|t.stimulus.id==id).map(|t|t.stimulus.clone()))) {self.phase=Phase::Face;self.current=Goal::Face{target:s.pos};}
+                else {self.phase=Phase::Hold;self.current=Goal::Hold;}
+            },
+            Action::Hunt=>{
+                let Some(s)=current_target.filter(Stimulus::edible) else {self.phase=Phase::Hold;self.current=Goal::Hold;return None;};
+                if s.size/self.radius>=self.config.max_prey_ratio {self.phase=Phase::Hold;self.current=Goal::Hold;return None;}
+                let distance=p.body.mouth.distance(s.pos);
+                if distance<=self.config.capture_radius*self.radius {
+                    self.phase=Phase::Strike; self.current=Goal::Hold;
+                    self.pending=Some(PendingCapture{id:s.id,nutrition:s.nutrition(),tick:p.tick});
+                    return Some(s.id);
+                }
+                let phase=if distance<=self.config.strike_radius*self.radius{Phase::Strike}else if distance<=self.config.stalk_radius*self.radius{Phase::Stalk}else{Phase::Approach};
+                let pace=if phase==Phase::Stalk{Pace::Creep}else{Pace::Run};
+                // Only refresh a moving target after a meaningful change; no reissue per tick.
+                if self.phase!=phase || arrived || (p.tick.is_multiple_of(self.config.min_dwell_ticks) && p.tick-self.since>=self.config.min_dwell_ticks) {
+                    let best=p.candidates.iter().filter(|c|c.stimulus==Some(s.id)).min_by(|a,b|self.cost(p,a,pace).total_cmp(&self.cost(p,b,pace))).cloned();
+                    if let Some(c)=best {
+                        if self.destination.as_ref().is_none_or(|old|old.rail!=c.rail || (old.s-c.s).abs()>tol || arrived) {self.destination=Some(c);}
+                    }else{self.destination=None;}
+                }
+                self.phase=phase;
+                self.current=self.destination.as_ref().map_or(Goal::Hold,|c|c.goal(pace,tol));
+            }
+        }
+        None
+    }
+    pub fn tick(&mut self,p:&Percept)->Result<Decision,String> {
+        self.validate_input(p)?;
+        let arrived=p.feedback.arrived && !self.last_feedback.arrived;
+        let accepted=self.pending.take().filter(|c|p.feedback.captured==Some(c.id) && c.tick+1==p.tick);
+        if let Some(c)=accepted {
+            self.drives.hunger=linear(self.drives.hunger-c.nutrition);
+            self.tracks.retain(|t|t.stimulus.id!=c.id);
+            self.phase=Phase::Eat;self.since=p.tick;self.current=Goal::Hold;
+        }
+        let mut visible=self.perceive(p);
+        if self.phase==Phase::Eat {visible.retain(|s|Some(s.id)!=self.target);}
+        self.remember(&visible,p.tick);
+        let threat=self.threat(p,&visible);
+        let strength=threat.as_ref().map_or(0.0,|(_,v,_)|*v).max(if p.feedback.support_released { self.config.reflex_threshold } else { 0.0 });
+        let salience=visible.iter().map(Stimulus::salience).fold(0.0,f64::max);
+        self.integrate(p,strength,salience);
+        if arrived {if let Some(c)=&self.destination {let count=self.visits.entry(c.rail.clone()).or_default();*count=count.saturating_add(1);}}
+        let due=p.tick.is_multiple_of(DECISION_TICKS) || p.urgent || p.feedback.support_released || p.feedback.blocked || strength>=self.config.reflex_threshold;
+        let old_action=self.action;
+        let old_phase=self.phase;
+        let old_goal=self.current.clone();
+        if due && !(self.phase==Phase::Eat && p.tick-self.since<self.config.min_dwell_ticks && strength<self.config.reflex_threshold && !p.feedback.support_released) {self.decide(p,&visible,threat.as_ref(),p.tick==0);}
+        let capture=self.advance(p,&visible,arrived && old_action==self.action && old_goal==self.current);
+        let result=Decision{tick:p.tick,action:self.action,phase:self.phase,goal:self.current.clone(),capture,reflex:self.reflex,scores:self.scores.clone()};
+        if due || old_action!=self.action || old_phase!=self.phase || old_goal!=self.current || capture.is_some() {
+            if self.trace.len()==128 {self.trace.pop_front();}
+            self.trace.push_back(result.clone());
+        }
+        self.last_feedback=p.feedback.clone();
+        self.next_tick+=1;
+        Ok(result)
+    }
+}
