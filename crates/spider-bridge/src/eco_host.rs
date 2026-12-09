@@ -119,6 +119,13 @@ impl EcoSession {
     pub fn host(&self) -> &BrainHost {
         &self.host
     }
+    /// Explicit recovery uses the same host policy, without advancing either clock.
+    pub fn resume_spatial(&mut self) -> Result<(), String> {
+        if self.failed {
+            return Err("ecology session halted after failure".into());
+        }
+        self.host.resume_spatial()
+    }
     pub fn ecology(&self) -> &Eco {
         &self.eco
     }

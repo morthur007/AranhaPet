@@ -5,7 +5,7 @@ use crate::{
     CanonicalSpecies,
 };
 use spider_core::{
-    biomechanics::{Frame3D, Shadow3D},
+    biomechanics::{check_body_clearance, BodyClearance, Frame3D, Shadow3D},
     Vec2,
 };
 use spider_runtime::{
@@ -25,6 +25,7 @@ struct State {
     last: Option<Frame3D>,
     transport_ticks: u64,
     max_body_speed: f64,
+    body_clearance: Option<BodyClearance>,
 }
 
 pub struct SpatialRuntime {
@@ -49,6 +50,7 @@ impl SpatialRuntime {
                 last: None,
                 transport_ticks: 0,
                 max_body_speed: 0.0,
+                body_clearance: None,
             },
         })
     }
@@ -69,6 +71,11 @@ impl SpatialRuntime {
         self.state.max_body_speed
     }
 
+    /// Minimum conservative gaps across committed frames, including the initial pose.
+    pub fn body_clearance(&self) -> Option<BodyClearance> {
+        self.state.body_clearance
+    }
+
     /// One tick or no commit. Initial observer state is also transactional.
     pub fn tick(
         &mut self,
@@ -86,6 +93,7 @@ impl SpatialRuntime {
             if !initial_audit.passed() || !initial.violations.is_empty() {
                 return Err("initial compact posture rejected".into());
             }
+            state.body_clearance = Some(check_body_clearance(&pose)?);
             state.last = Some(pose);
         }
         let result = self
@@ -106,6 +114,13 @@ impl SpatialRuntime {
                         String::from_utf8_lossy(&evidence)
                     ));
                 }
+                let gap = check_body_clearance(&pose)?;
+                state.body_clearance = Some(state.body_clearance.map_or(gap, |previous| {
+                    BodyClearance {
+                        min_leg_gap: previous.min_leg_gap.min(gap.min_leg_gap),
+                        min_floor_gap: previous.min_floor_gap.min(gap.min_floor_gap),
+                    }
+                }));
                 state
                     .audit
                     .observe(&pose, limits, dt, &mut std::io::sink())?;

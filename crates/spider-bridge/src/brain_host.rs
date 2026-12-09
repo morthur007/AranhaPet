@@ -70,6 +70,7 @@ pub struct BrainHost {
     cached: Vec<Candidate>,
     support_history: SupportHistory,
     failed: bool,
+    spatial: Option<crate::spatial_runtime::SpatialRuntime>,
 }
 impl BrainHost {
     pub fn new(
@@ -127,8 +128,51 @@ impl BrainHost {
             cached: vec![],
             support_history: SupportHistory::default(),
             failed: false,
+            spatial: None,
         })
     }
+    /// Install the selected compact rig only on a fresh host. No clock,
+    /// envelope, or brain parameter is changed by this opt-in.
+    pub fn with_spatial(
+        mut self,
+        anatomy: &std::path::Path,
+        limits: crate::spatial_audit::AuditLimits,
+    ) -> Result<Self, String> {
+        if self.failed || self.sim.tick != 0 || self.spatial.is_some() {
+            return Err("spatial mode requires a fresh host".into());
+        }
+        self.spatial = Some(crate::spatial_runtime::SpatialRuntime::new(
+            &self.species, anatomy, limits,
+        )?);
+        Ok(self)
+    }
+
+    pub fn spatial(&self) -> Option<&crate::spatial_runtime::SpatialRuntime> {
+        self.spatial.as_ref()
+    }
+
+    /// Explicitly resume a latched spatial hold after the motor settles.
+    /// No retry loop and no skipped or synthesized ticks.
+    pub fn resume_spatial(&mut self) -> Result<(), String> {
+        if self.failed {
+            return Err("host halted after failed tick".into());
+        }
+        self.spatial.as_mut().ok_or("spatial mode disabled")?.resume(
+            &mut self.runtime,
+            spider_runtime::transaction::TickContext {
+                sim: &mut self.sim,
+                nav: &mut self.nav,
+                world: &mut self.world,
+                graph: &mut self.graph,
+                config: &self.config,
+                changes: &[],
+            },
+        )?;
+        self.cached.clear();
+        self.feedback.blocked = false;
+        Ok(())
+    }
+
     pub fn brain(&self) -> &Brain {
         &self.brain
     }
@@ -587,7 +631,11 @@ impl BrainHost {
         let mut decision = self.brain.tick(&percept)?;
         // Capture is evaluated at the pre-tick mouth position. Do not hand
         // out a capture request against a changing world snapshot.
-        let rejected = if changes.is_empty() {
+        let held = self.spatial.as_ref().is_some_and(|g| g.policy().latched());
+        let rejected = if held {
+            decision.capture = None;
+            true
+        } else if changes.is_empty() {
             self.dispatch(&decision.goal)?
         } else {
             decision.capture = None;
@@ -600,21 +648,40 @@ impl BrainHost {
             .iter()
             .map(|l| (l.config.name.clone(), l.foot_world(), l.mode.is_stance()))
             .collect::<Vec<_>>();
-        let frame = self.runtime.tick(
-            &mut self.sim,
-            &mut self.nav,
-            &mut self.world,
-            &mut self.graph,
-            &self.config,
-            changes,
-        )?;
+        let (frame, spatial_blocked) = if let Some(guard) = &mut self.spatial {
+            let (frame, disposition) = guard.tick(
+                &mut self.runtime,
+                spider_runtime::transaction::TickContext {
+                    sim: &mut self.sim,
+                    nav: &mut self.nav,
+                    world: &mut self.world,
+                    graph: &mut self.graph,
+                    config: &self.config,
+                    changes,
+                },
+            )?;
+            let blocked = disposition != spider_runtime::transaction::TickDisposition::Requested;
+            (frame, blocked)
+        } else {
+            (self.runtime.tick(
+                &mut self.sim,
+                &mut self.nav,
+                &mut self.world,
+                &mut self.graph,
+                &self.config,
+                changes,
+            )?, false)
+        };
+        if spatial_blocked {
+            decision.capture = None;
+        }
         let min_clearance = self.check_frame(&frame, previous, &feet)?;
         let stopped = self.runtime.body_status(&self.sim).stopped;
-        let active_matches = self.active == decision.goal && !self.stopping;
+        let active_matches = self.active == decision.goal && !self.stopping && !spatial_blocked;
         self.feedback = Feedback {
             stopped,
             arrived: active_matches && frame.control.state == NavState::Arrived,
-            blocked: rejected || (active_matches && frame.control.state == NavState::Blocked),
+            blocked: spatial_blocked || rejected || (active_matches && frame.control.state == NavState::Blocked),
             support_released: self.runtime.events().contains(&NavEvent::SupportReleased),
             captured: None,
         };
