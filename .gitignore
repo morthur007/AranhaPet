@@ -1,0 +1,6 @@
+/target/
+/artifacts/
+/out/
+*.png
+*.csv
+*.log
