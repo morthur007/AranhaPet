@@ -90,6 +90,16 @@ pub struct FrameReport {
     pub violations: Vec<Violation>,
 }
 
+/// Observed phase and posture; does not change scheduler state or the hash.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnEntry {
+    pub active_group: Option<String>,
+    pub last_group: Option<String>,
+    pub stance_count: usize,
+    pub max_home_error: f64,
+    pub settled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Simulation {
     pub body: Body,
@@ -470,6 +480,29 @@ impl Simulation {
     #[must_use]
     pub const fn trajectory_hash(&self) -> u64 {
         self.trajectory_hash
+    }
+
+    /// Read-only diagnostic for the experimental stationary turn protocol.
+    #[must_use]
+    pub fn turn_entry(&self) -> TurnEntry {
+        let max_home_error = self
+            .legs
+            .iter()
+            .map(|leg| {
+                leg.foot_world()
+                    .dist(leg.home_world(self.body.pos, self.body.heading))
+            })
+            .fold(0.0, f64::max);
+        TurnEntry {
+            active_group: self.active_group(),
+            last_group: self.last_group_started.clone(),
+            stance_count: self.legs.iter().filter(|leg| leg.mode.is_stance()).count(),
+            max_home_error,
+            settled: self.body.vel.abs() <= 1e-8
+                && self.body.omega.abs() <= 1e-8
+                && self.legs.iter().all(|leg| leg.mode.is_stance())
+                && max_home_error <= self.gait.settle_threshold,
+        }
     }
 
     fn active_group(&self) -> Option<String> {
@@ -938,6 +971,28 @@ mod tests {
             1.0 / 60.0,
         )
         .expect("configuração de espécie válida")
+    }
+
+    #[test]
+    fn turn_entry_is_read_only_and_requires_home_posture() {
+        let mut sim = simulation();
+        let before = sim.clone();
+        let entry = sim.turn_entry();
+        assert!(entry.settled);
+        assert_eq!(entry.stance_count, sim.legs.len());
+        assert_eq!(sim, before);
+        for _ in 0..120 {
+            sim.step(45.0, 0.0).expect("walk");
+        }
+        assert!(!sim.turn_entry().settled);
+        for _ in 0..300 {
+            let frame = sim.step(0.0, 0.0).expect("settle");
+            assert!(frame.violations.is_empty());
+            if sim.turn_entry().settled {
+                break;
+            }
+        }
+        assert!(sim.turn_entry().settled);
     }
 
     #[test]

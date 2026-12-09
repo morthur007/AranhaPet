@@ -52,3 +52,9 @@
 - Todo cenário de giro ou canto roda nos dois sentidos.
 - Eficiência medida no referencial da superfície; > 1 é bug.
 - Vermelho só para violação.
+
+## Exceção experimental — Estágio 2.1
+
+- A autorização de Stage 2.1 permite instrumentar o núcleo e testar preferência de grupo em giro estacionário por API explícita. `Simulation::step` legado e golden Stage 2 v2 permanecem invariáveis.
+- A preferência não interrompe swing, não ignora cooldown nem altera âncoras. Preparação e recuperação usam ticks normais.
+- Os resultados são candidatos amostrados, nunca tabelas de runtime automáticas. O navegador continua legado até nova validação. Consulte docs/ESTAGIO2_1.md.
