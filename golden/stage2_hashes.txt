@@ -1,0 +1,8 @@
+# Stage 2 v2 frozen regression hashes.
+# Approved v2 report: Rust 1.100.1 on Fedora 43; values were reported by the user as matching the independent Python reference.
+# Format: FNV-1a 64-bit trajectory hash; lowercase hexadecimal without 0x.
+walk.straight=09aa1a7ad9377fe5
+walk.accelerate_stop=88147d0ba9779b53
+walk.circle=fc5f7ba85e67fbf8
+walk.spin=1775f6e2e2feed74
+walk.zigzag=b6fb9e641774913f

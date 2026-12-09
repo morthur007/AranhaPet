@@ -1,0 +1,66 @@
+---
+source: crates/spider-render/tests/render.rs
+---
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="718" viewBox="0 0 640 718">
+<rect width="640" height="718" fill="#ffffff"/>
+<svg x="0" y="0" width="640" height="640" viewBox="-186 -186 372 372">
+<g id="layer-grid">
+<rect x="-186" y="-186" width="372" height="372" fill="#fafafa"/>
+<line x1="-150" y1="-186" x2="-150" y2="186" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="-148.07" y="-175.36" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">-150</text>
+<line x1="-100" y1="-186" x2="-100" y2="186" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="-98.07" y="-175.36" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">-100</text>
+<line x1="-50" y1="-186" x2="-50" y2="186" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="-48.07" y="-175.36" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">-50</text>
+<line x1="0" y1="-186" x2="0" y2="186" stroke="#cccccc" stroke-width="0.74"/>
+<text x="1.93" y="-175.36" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">0</text>
+<line x1="50" y1="-186" x2="50" y2="186" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="51.93" y="-175.36" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">50</text>
+<line x1="100" y1="-186" x2="100" y2="186" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="101.93" y="-175.36" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">100</text>
+<line x1="150" y1="-186" x2="150" y2="186" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="151.93" y="-175.36" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">150</text>
+<line x1="-186" y1="-150" x2="186" y2="-150" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="-184.07" y="-151.93" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">-150</text>
+<line x1="-186" y1="-100" x2="186" y2="-100" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="-184.07" y="-101.93" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">-100</text>
+<line x1="-186" y1="-50" x2="186" y2="-50" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="-184.07" y="-51.93" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">-50</text>
+<line x1="-186" y1="0" x2="186" y2="0" stroke="#cccccc" stroke-width="0.74"/>
+<text x="-184.07" y="-1.93" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">0</text>
+<line x1="-186" y1="50" x2="186" y2="50" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="-184.07" y="48.07" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">50</text>
+<line x1="-186" y1="100" x2="186" y2="100" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="-184.07" y="98.07" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">100</text>
+<line x1="-186" y1="150" x2="186" y2="150" stroke="#e6e6e6" stroke-width="0.74"/>
+<text x="-184.07" y="148.07" font-size="9.67" fill="#8a8a8a" font-family="DejaVu Sans, Verdana, sans-serif">150</text>
+</g>
+<g id="layer-surfaces">
+</g>
+<g id="layer-rings">
+<circle cx="0" cy="0" r="150" fill="none" stroke="#4a86c5" stroke-width="1.12" stroke-dasharray="7.44 4.46"/>
+</g>
+<g id="layer-ghost">
+<polyline points="0,0 60,0 110,0 150,0" fill="none" stroke="#b5b5b5" stroke-width="2.23" stroke-dasharray="4.46" stroke-linecap="round"/>
+</g>
+<g id="layer-bones">
+<line x1="0" y1="0" x2="59.24" y2="-9.53" stroke="#1f3a5f" stroke-width="5.21" stroke-linecap="round"/>
+<line x1="59.24" y1="-9.53" x2="87.96" y2="31.39" stroke="#1f3a5f" stroke-width="5.21" stroke-linecap="round"/>
+<line x1="87.96" y1="31.39" x2="60" y2="60" stroke="#1f3a5f" stroke-width="5.21" stroke-linecap="round"/>
+</g>
+<g id="layer-joints">
+<circle cx="59.24" cy="-9.53" r="5.21" fill="#ffffff" stroke="#1f3a5f" stroke-width="2.23"/>
+<circle cx="87.96" cy="31.39" r="5.21" fill="#ffffff" stroke="#1f3a5f" stroke-width="2.23"/>
+<circle cx="60" cy="60" r="5.21" fill="#ffffff" stroke="#1f3a5f" stroke-width="2.23"/>
+<circle cx="0" cy="0" r="7.44" fill="#2e8b57" stroke="#1f3a5f" stroke-width="1.49"/>
+</g>
+<g id="layer-targets">
+<path d="M48.84 60 L71.16 60 M60 48.84 L60 71.16" stroke="#d9822b" stroke-width="2.6" stroke-linecap="round" fill="none"/>
+</g>
+<g id="layer-violations">
+</g>
+</svg>
+<text x="8" y="669.6" font-size="16" fill="#222222" font-family="DejaVu Sans, Verdana, sans-serif">near_straight</text>
+<text x="8" y="691.6" font-size="16" fill="#222222" font-family="DejaVu Sans, Verdana, sans-serif">3 ossos, alcance 150</text>
+<text x="8" y="713.6" font-size="16" fill="#222222" font-family="DejaVu Sans, Verdana, sans-serif">iters=3 converged=true</text>
+</svg>
