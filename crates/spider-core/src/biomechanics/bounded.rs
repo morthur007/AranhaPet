@@ -44,7 +44,11 @@ fn max_delta(a: &LegGeometry, b: &LegGeometry) -> Option<f64> {
 fn admissible(g: &LegGeometry, req: LegRequest, limits: LegConstraints) -> Option<f64> {
     if g.reach_margin < limits.min_reach
         || g.joints.iter().any(|p| p.z < -1e-8)
-        || limits.bounds.violations(joint_angles(g)?).iter().any(|v| *v)
+        || limits
+            .bounds
+            .violations(joint_angles(g)?)
+            .iter()
+            .any(|v| *v)
     {
         return None;
     }
@@ -59,10 +63,7 @@ fn admissible(g: &LegGeometry, req: LegRequest, limits: LegConstraints) -> Optio
 }
 
 fn pole(outward: Vec3, deg: f64) -> Result<Vec3, SolveError> {
-    let side = Vec3::UP
-        .cross(outward)
-        .unit()
-        .ok_or(SolveError::Singular)?;
+    let side = Vec3::UP.cross(outward).unit().ok_or(SolveError::Singular)?;
     let (s, c) = deg.to_radians().sin_cos();
     Ok(Vec3::UP * c + side * s)
 }
@@ -104,9 +105,10 @@ pub fn solve_leg_bounded(
             continue;
         };
         let key = (delta, deg.abs());
-        if best.as_ref().is_none_or(|(d, a, _)| {
-            key.0.total_cmp(d).then(key.1.total_cmp(a)).is_lt()
-        }) {
+        if best
+            .as_ref()
+            .is_none_or(|(d, a, _)| key.0.total_cmp(d).then(key.1.total_cmp(a)).is_lt())
+        {
             best = Some((key.0, key.1, g));
         }
     }
@@ -145,8 +147,8 @@ mod tests {
     #[test]
     fn nominal_pose_is_unchanged() {
         let (req, limits) = fixture();
-        let original = solve_leg(req.hip, req.foot, req.outward, Vec3::UP, req.anatomy)
-            .expect("nominal pose");
+        let original =
+            solve_leg(req.hip, req.foot, req.outward, Vec3::UP, req.anatomy).expect("nominal pose");
         assert_eq!(solve_leg_bounded(req, limits), Ok(original));
     }
 
