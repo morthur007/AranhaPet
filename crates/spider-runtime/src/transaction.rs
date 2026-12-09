@@ -56,6 +56,9 @@ impl TransactionPolicy {
     /// Resume the previous source only from a fully stopped motor. Navigation
     /// is replanned from the actual stopping position. This operation is atomic.
     pub fn resume(&mut self, runtime: &mut Runtime, ctx: TickContext<'_>) -> Result<(), String> {
+        if !ctx.changes.is_empty() {
+            return Err("apply world inputs in a tick before resume".into());
+        }
         let source = self.saved_source.ok_or("no spatial hold to resume")?;
         if !runtime.body_status(ctx.sim).stopped {
             return Err("spatial hold has not settled".into());
