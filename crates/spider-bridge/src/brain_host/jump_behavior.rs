@@ -89,6 +89,7 @@ pub struct JumpBrainHost {
     hunt_preparation: Option<(u64, u64)>,
     hunt_retry_at: u64,
     preparation_stats: HuntPreparationStats,
+    last_preparation_veto: Option<JumpGate>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -98,6 +99,7 @@ pub struct HuntPreparationStats {
     pub cancelled: u64,
     pub timed_out: u64,
     pub rejected: u64,
+    pub spatial_wait_ticks: u64,
 }
 
 /// First veto in the actual proposal path; not a speculative second planner.
@@ -144,6 +146,7 @@ impl JumpBrainHost {
             hunt_preparation: None,
             hunt_retry_at: 0,
             preparation_stats: HuntPreparationStats::default(),
+            last_preparation_veto: None,
         })
     }
 
@@ -168,6 +171,11 @@ impl JumpBrainHost {
 
     pub fn preparation_stats(&self) -> HuntPreparationStats {
         self.preparation_stats
+    }
+
+    /// Actual veto encountered while evaluating deliberate preparation.
+    pub fn last_preparation_veto(&self) -> Option<JumpGate> {
+        self.last_preparation_veto
     }
 
     /// Target identity and the tick at which intentional braking began.
@@ -341,11 +349,27 @@ impl JumpBrainHost {
         }
     }
 
+    /// Query the original spring solver predicate on the actual observed pose.
+    fn spring_start_ready(&self) -> bool {
+        self.ground.spatial.as_ref().is_some_and(|spatial| {
+            spatial.jump_start_pose(&self.ground.sim).is_ok_and(|pose| {
+                spider_core::biomechanics::jump::dynamics::validate_start(
+                    &pose,
+                    crate::compact::constraints(spatial.limits()),
+                    spatial.limits().min_gap,
+                    self.ground.sim.gait.max_foot_speed,
+                )
+                .is_ok()
+            })
+        })
+    }
+
     /// Decide whether to request Hold instead of executing the current Hunt
     /// goal. Only the stopped predicate is omitted in the proposal preview;
     /// all geometry, energy, identity and cooldown checks still apply.
     /// The expensive real preflight is never called while moving.
     fn prepare_hunt(&mut self, decision: &Decision, stimuli: &[Stimulus], available: bool) -> bool {
+        self.last_preparation_veto = None;
         if !self.deliberate_hunt {
             return false;
         }
@@ -355,15 +379,19 @@ impl JumpBrainHost {
             && decision.action == Action::Hunt
             && decision.phase == Phase::Strike
             && !decision.reflex
-            && (!stopped || self.hunt_preparation.is_some())
         {
             match self.proposal(decision, stimuli, false) {
                 Ok((JumpCause::Hunt(id), _, _)) => Some(id),
-                _ => None,
+                Err(gate) => {
+                    self.last_preparation_veto = Some(gate);
+                    None
+                }
+                Ok(_) => None,
             }
         } else {
             None
         };
+        let ready = eligible.is_some() && stopped && self.spring_start_ready();
         if let Some((id, since)) = self.hunt_preparation {
             let expired = tick - since >= HUNT_PREPARATION_TICKS;
             if expired || eligible != Some(id) {
@@ -376,13 +404,17 @@ impl JumpBrainHost {
                 }
                 return false;
             }
-            // Keep the target latched until the stopped predicate is observed.
-            // At that point the ordinary proposal/preflight path runs below.
-            return !stopped;
+            if stopped && !ready {
+                self.preparation_stats.spatial_wait_ticks += 1;
+            }
+            return !ready;
         }
-        if let Some(id) = eligible {
+        if let Some(id) = eligible.filter(|_| !ready) {
             self.hunt_preparation = Some((id, tick));
             self.preparation_stats.started += 1;
+            if stopped {
+                self.preparation_stats.spatial_wait_ticks += 1;
+            }
             return true;
         }
         false

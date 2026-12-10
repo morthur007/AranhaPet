@@ -364,6 +364,52 @@ fn jump_metabolic_cost_is_charged_once_on_admitted_launch() {
     }
 }
 
+// Only the directed visual probe enables this trace. Output precedes each
+// assertion, so a failing test still leaves all committed frames available.
+fn trace_hunt(host: &JumpBrainHost, prey: &Stimulus, out: &BehaviorTick) {
+    if std::env::var_os("B4B_VISUAL").is_none() {
+        return;
+    }
+    let Some(frame) = host.spatial_pose() else {
+        return;
+    };
+    let body = frame.body;
+    let pose = host.pose();
+    let d = out.decision();
+    let (mode, stopped, launched, landed) = match out {
+        BehaviorTick::Ground(g) => ("ground", g.feedback.stopped, false, false),
+        BehaviorTick::Jump(j) => ("jump", j.motion.landed, j.launch.is_some(), j.motion.landed),
+    };
+    let legs = frame
+        .legs
+        .iter()
+        .map(|leg| {
+            let points = leg.geometry.as_ref().map_or_else(
+                |_| String::new(),
+                |g| {
+                    g.joints
+                        .iter()
+                        .map(|p| format!("{},{},{}", p.x, p.y, p.z))
+                        .collect::<Vec<_>>()
+                        .join("/")
+                },
+            );
+            format!("{}:{}:{}", leg.name, leg.stance, points)
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let rejection = host
+        .last_rejection()
+        .unwrap_or("")
+        .replace(['\t', '\n'], " ");
+    eprintln!("B4B_FRAME\t{}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{}\t{}\t{:?}",
+        host.clock(), d.action, d.phase, d.goal, host.last_gate(), host.last_preparation_veto(),
+        mode, stopped, launched, landed, body.origin.x, body.origin.y, body.origin.z,
+        body.yaw, pose.speed, body.pitch, body.roll, body.abdomen_pitch, body.abdomen_yaw,
+        pose.mouth.x, pose.mouth.y, prey.pos.x, prey.pos.y, host.jump_energy_spent(),
+        host.preparing_hunt(), host.preparation_stats(), rejection, legs, d.capture);
+}
+
 fn approach_until_preparation() -> (JumpBrainHost, Stimulus) {
     let (ground, _) = fixture(1100.0);
     let prey = fly(&ground, 80.0);
@@ -378,6 +424,7 @@ fn approach_until_preparation() -> (JumpBrainHost, Stimulus) {
         let out = host
             .tick_canonical(std::slice::from_ref(&prey), &[], 12, false, false, None)
             .expect("approach");
+        trace_hunt(&host, &prey, &out);
         let BehaviorTick::Ground(g) = out else {
             panic!("jump before deliberate preparation");
         };
@@ -411,10 +458,15 @@ fn moving_hunter_prepares_then_launches_and_captures() {
         let out = host
             .tick_canonical(stimuli, &[], 12, false, false, ack)
             .expect("hunt");
+        trace_hunt(&host, &prey, &out);
         if ack.is_some() {
             assert!(landed);
             assert!(host.brain().drives.hunger < before_hunger);
             assert_eq!(host.preparation_stats().launched, 1);
+            assert!(
+                host.preparation_stats().spatial_wait_ticks > 0,
+                "fixture must exercise spatial settling"
+            );
             assert_eq!(host.stats().hunts, 1);
             assert!(host.jump_energy_spent() > 0.0);
             return;
@@ -426,7 +478,7 @@ fn moving_hunter_prepares_then_launches_and_captures() {
             }
             BehaviorTick::Ground(g) => {
                 if g.decision.capture.is_some() {
-                    assert!(landed, "capture before prepared jump landed");
+                    assert!(landed, "capture before prepared jump landed: tick={} gate={:?} veto={:?} prep={:?} rejection={:?}", host.clock(), host.last_gate(), host.last_preparation_veto(), host.preparation_stats(), host.last_rejection());
                     ack = g.decision.capture;
                     assert_eq!(ack, Some(prey.id));
                 }

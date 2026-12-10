@@ -335,7 +335,9 @@ pub fn estimate_range(cfg: SpringJumpConfig) -> Result<f64, String> {
     body_path(cfg).map(|(_, evidence)| evidence.range)
 }
 
-fn validate_start(
+/// Check the existing spring-jump start contract without planning or mutation.
+/// A planar stop is not enough: the spatial suspension must also be nominal.
+pub fn validate_start(
     start: &Frame3D,
     limits: LegConstraints,
     min_gap: f64,
