@@ -79,12 +79,21 @@ fn time(n: u32) -> f64 {
     f64::from(n) * JUMP_DT
 }
 
-fn motion(i: u32, distance: f64) -> Motion {
+// All boundaries stay aligned to the canonical 60 Hz clock.
+fn boundaries(flight_ticks: u32) -> (u32, u32, u32) {
+    let flight_end = LAUNCH_END + flight_ticks * SUBSTEPS_PER_TICK;
+    let land_end = flight_end + (LAND_END - FLIGHT_END);
+    let jump_end = land_end + (JUMP_END - LAND_END);
+    (flight_end, land_end, jump_end)
+}
+
+fn motion(i: u32, distance: f64, flight_ticks: u32) -> Motion {
+    let (flight_end, land_end, jump_end) = boundaries(flight_ticks);
     let prep = time(PREP_END);
     let launch = time(LAUNCH_END - PREP_END);
-    let flight = time(FLIGHT_END - LAUNCH_END);
-    let land = time(LAND_END - FLIGHT_END);
-    let recover = time(JUMP_END - LAND_END);
+    let flight = time(flight_end - LAUNCH_END);
+    let land = time(land_end - flight_end);
+    let recover = time(jump_end - land_end);
     let vx = distance / (flight + (launch + land) * 0.5);
     let vz = GRAVITY * flight * 0.5;
     let launch_x = vx * launch * 0.5;
@@ -116,7 +125,7 @@ fn motion(i: u32, distance: f64) -> Motion {
         m.vz = vz * t / launch;
         m.front_x = m.x;
         m.front_z = FRONT_LIFT + m.z - (HEIGHT - CROUCH);
-    } else if i < FLIGHT_END {
+    } else if i < flight_end {
         let t = time(i - LAUNCH_END);
         let s = t / flight;
         m.phase = JumpPhase::Flight;
@@ -133,8 +142,8 @@ fn motion(i: u32, distance: f64) -> Motion {
         let u = t / (flight + land);
         m.rear_x = distance * smooth(u);
         m.rear_z = 16.0 * REAR_LIFT * u.powi(2) * (1.0 - u).powi(2);
-    } else if i < LAND_END {
-        let t = time(i - FLIGHT_END);
+    } else if i < land_end {
+        let t = time(i - flight_end);
         m.phase = JumpPhase::Land;
         m.x = land_x + vx * t - vx * t * t / (2.0 * land);
         m.z = launch_z - vz * t + vz * t * t / (2.0 * land);
@@ -145,7 +154,7 @@ fn motion(i: u32, distance: f64) -> Motion {
         m.rear_x = distance * smooth(u);
         m.rear_z = 16.0 * REAR_LIFT * u.powi(2) * (1.0 - u).powi(2);
     } else {
-        let s = time(i - LAND_END) / recover;
+        let s = time(i - land_end) / recover;
         m.phase = JumpPhase::Recover;
         m.x = distance;
         m.z = HEIGHT - CROUCH + CROUCH * smooth(s);
@@ -228,8 +237,26 @@ pub fn plan_jump(
     min_gap: f64,
     max_foot_speed: f64,
 ) -> Result<JumpPlan, String> {
+    if !(20.0..=100.0).contains(&distance) {
+        return Err("J1 distance must be 20..100 u".into());
+    }
+    plan_jump_timed(start, distance, 12, limits, min_gap, max_foot_speed)
+}
+
+/// Experimental range sweep. Flight time varies, gravity and all mechanical
+/// gates remain fixed. A requested range is NOT guaranteed reachable.
+/// The original J1 entry point still uses exactly twelve flight ticks.
+pub fn plan_jump_timed(
+    start: &Frame3D,
+    distance: f64,
+    flight_ticks: u32,
+    limits: LegConstraints,
+    min_gap: f64,
+    max_foot_speed: f64,
+) -> Result<JumpPlan, String> {
     if !distance.is_finite()
-        || !(20.0..=100.0).contains(&distance)
+        || !(20.0..=820.0).contains(&distance)
+        || !(12..=30).contains(&flight_ticks)
         || !limits.valid()
         || !min_gap.is_finite()
         || min_gap < 0.0
@@ -263,8 +290,9 @@ pub fn plan_jump(
                     != 1
             })
     {
-        return Err("jump requires settled nominal compact rig and distance 20..100 u".into());
+        return Err("jump requires settled nominal compact rig and distance 20..820 u, flight 12..30 ticks".into());
     }
+    let (flight_end, land_end, jump_end) = boundaries(flight_ticks);
     let (sin, cos) = start.body.yaw.sin_cos();
     let forward = Vec3::new(cos, sin, 0.0);
     let mut metrics = JumpMetrics {
@@ -277,9 +305,9 @@ pub fn plan_jump(
         min_rear_extension: f64::INFINITY,
         min_front_compression: f64::INFINITY,
     };
-    let mut samples: Vec<JumpSample> = Vec::with_capacity(JUMP_END as usize + 1);
-    for i in 0..=JUMP_END {
-        let m = motion(i, distance);
+    let mut samples: Vec<JumpSample> = Vec::with_capacity(jump_end as usize + 1);
+    for i in 0..=jump_end {
+        let m = motion(i, distance, flight_ticks);
         let shift = forward * m.x + Vec3::UP * (m.z - HEIGHT);
         let mut pose = start.clone();
         pose.tick = u64::from(i);
@@ -292,9 +320,9 @@ pub fn plan_jump(
                 let old = &prev.pose.legs[index];
                 let front = is_front(&leg.name);
                 let (x, z, stance) = if front {
-                    (m.front_x, m.front_z, i >= FLIGHT_END)
+                    (m.front_x, m.front_z, i >= flight_end)
                 } else {
-                    (m.rear_x, m.rear_z, !(LAUNCH_END..LAND_END).contains(&i))
+                    (m.rear_x, m.rear_z, !(LAUNCH_END..land_end).contains(&i))
                 };
                 leg.target = original.target + forward * x + Vec3::UP * z;
                 leg.stance = stance;
@@ -335,9 +363,9 @@ pub fn plan_jump(
             }
         }
         let count = pose.legs.iter().filter(|l| l.stance).count();
-        let expected = if i == 0 || i >= LAND_END {
+        let expected = if i == 0 || i >= land_end {
             8
-        } else if (LAUNCH_END..FLIGHT_END).contains(&i) {
+        } else if (LAUNCH_END..flight_end).contains(&i) {
             0
         } else {
             4
@@ -376,7 +404,7 @@ pub fn plan_jump(
         if is_front(&leg.name) {
             metrics.min_front_compression = metrics
                 .min_front_compression
-                .min(span(FLIGHT_END, i)? - span(LAND_END, i)?);
+                .min(span(flight_end, i)? - span(land_end, i)?);
         } else {
             metrics.min_rear_extension = metrics
                 .min_rear_extension
