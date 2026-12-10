@@ -318,7 +318,11 @@ impl Brain {
                     return None;
                 }
                 let size = 1.0 - smoothstep(s.size / (self.radius * self.config.max_prey_ratio));
-                let pace = if s.kind == Kind::Fly { Pace::Walk } else { Pace::Run };
+                let pace = if s.kind == Kind::Fly {
+                    Pace::Walk
+                } else {
+                    Pace::Run
+                };
                 let cost = self.cost(p, c, pace);
                 let value = linear(size * t.confidence / (1.0 + cost / 10.0));
                 Some((s.clone(), c.clone(), value))
@@ -781,10 +785,14 @@ impl Brain {
                 // reachable standoff, turn the mouth toward the target instead
                 // of issuing a new translation. Capture still uses the actual
                 // pre-tick mouth and unchanged radius above.
-                if s.kind == Kind::Fly && (p.feedback.stopped || matches!(&self.current, Goal::Face { .. })) {
+                if s.kind == Kind::Fly
+                    && (p.feedback.stopped || matches!(&self.current, Goal::Face { .. }))
+                {
                     let mouth_offset = p.body.mouth.distance(p.body.center);
                     let center_distance = p.body.center.distance(s.pos);
-                    if (center_distance - mouth_offset).abs() <= self.config.capture_radius * self.radius {
+                    if (center_distance - mouth_offset).abs()
+                        <= self.config.capture_radius * self.radius
+                    {
                         self.phase = Phase::Strike;
                         self.current = Goal::Face { target: s.pos };
                         return None;

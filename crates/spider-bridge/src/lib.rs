@@ -4,11 +4,11 @@
 pub mod biomechanics;
 pub mod brain_host;
 pub mod compact;
+pub mod dynamic_jump;
 pub mod eco_host;
 pub mod envelope;
 pub mod fixture;
 pub mod invariants;
-pub mod dynamic_jump;
 pub mod jump_world;
 pub mod motor_model;
 pub mod preview;

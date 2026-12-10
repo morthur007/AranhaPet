@@ -1,10 +1,16 @@
 //! Static-world preflight and target search for J2b. No Runtime mutation.
 use crate::{
-    compact::constraints, envelope::Envelope, invariants::check_envelope_frame,
-    jump_world::{check_world, preview_landing}, spatial_audit::AuditLimits,
+    compact::constraints,
+    envelope::Envelope,
+    invariants::check_envelope_frame,
+    jump_world::{check_world, preview_landing},
+    spatial_audit::AuditLimits,
 };
 use spider_core::{
-    biomechanics::{jump::dynamics::{estimate_range, plan_spring_jump, SpringJump, SpringJumpConfig}, Frame3D},
+    biomechanics::{
+        jump::dynamics::{estimate_range, plan_spring_jump, SpringJump, SpringJumpConfig},
+        Frame3D,
+    },
     Simulation, Vec2,
 };
 use spider_world::World;
@@ -15,7 +21,32 @@ pub fn spring_candidates() -> Vec<SpringJumpConfig> {
     for compression in [4.0, 8.0, 12.0, 16.0, 20.0, 24.0] {
         for angle_deg in [12.0, 18.0, 24.0, 30.0] {
             for stiffness_per_mass in [1200.0, 2400.0, 4800.0, 7200.0] {
-                result.push(SpringJumpConfig { compression, angle_deg, stiffness_per_mass, ..SpringJumpConfig::default() });
+                result.push(SpringJumpConfig {
+                    compression,
+                    angle_deg,
+                    stiffness_per_mass,
+                    ..SpringJumpConfig::default()
+                });
+            }
+        }
+    }
+    result
+}
+
+// Keep the 192-case calibration matrix unchanged. A finer compression
+// grid is used ONLY for a requested range; every candidate still passes
+// the same physical, IK and world preflight before being returned.
+fn spring_search_candidates() -> Vec<SpringJumpConfig> {
+    let mut result = Vec::new();
+    for half_units in 8..=48 {
+        for angle_deg in [12.0, 18.0, 24.0, 30.0] {
+            for stiffness_per_mass in [1200.0, 2400.0, 4800.0, 7200.0] {
+                result.push(SpringJumpConfig {
+                    compression: f64::from(half_units) * 0.5,
+                    angle_deg,
+                    stiffness_per_mass,
+                    ..SpringJumpConfig::default()
+                });
             }
         }
     }
@@ -36,19 +67,34 @@ impl SpringContext<'_> {
         if !self.sim.turn_entry().settled {
             return Err("dynamic jump requires settled motor geometry".into());
         }
-        let jump = plan_spring_jump(self.pose, cfg, constraints(self.limits), self.limits.min_gap, self.sim.gait.max_foot_speed)?;
+        let jump = plan_spring_jump(
+            self.pose,
+            cfg,
+            constraints(self.limits),
+            self.limits.min_gap,
+            self.sim.gait.max_foot_speed,
+        )?;
         check_world(&jump.plan, self.world, self.rail_id)?;
         // Unlike J2a, loading moves the body BACKWARD before takeoff. Require
         // every sampled center, including the crouch, to lie in one visible
         // straight interval of the specified rail.
-        let rail = self.world.rail(self.rail_id).ok_or("dynamic jump rail absent")?;
+        let rail = self
+            .world
+            .rail(self.rail_id)
+            .ok_or("dynamic jump rail absent")?;
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         for sample in &jump.plan.samples {
             let p = sample.pose.body.origin;
-            let projected = self.world.project_visible(self.rail_id, Vec2::new(p.x, p.y)).ok_or("dynamic jump center outside visible rail")?;
+            let projected = self
+                .world
+                .project_visible(self.rail_id, Vec2::new(p.x, p.y))
+                .ok_or("dynamic jump center outside visible rail")?;
             if projected.distance > 1e-7 {
-                return Err(format!("dynamic jump off rail substep {}", sample.pose.tick));
+                return Err(format!(
+                    "dynamic jump off rail substep {}",
+                    sample.pose.tick
+                ));
             }
             lo = lo.min(projected.s);
             hi = hi.max(projected.s);
@@ -65,21 +111,41 @@ impl SpringContext<'_> {
     /// Rank by predicted range error, then preload energy. Fully validate
     /// each promising candidate; never return an out-of-tolerance substitute.
     /// This is offline calibration, not a realtime controller.
-    pub fn search(&self, distance: f64, tolerance: f64) -> Result<(SpringJumpConfig, SpringJump), String> {
-        if !distance.is_finite() || distance <= 0.0 || !tolerance.is_finite() || tolerance <= 0.0 || tolerance >= distance {
+    pub fn search(
+        &self,
+        distance: f64,
+        tolerance: f64,
+    ) -> Result<(SpringJumpConfig, SpringJump), String> {
+        if !distance.is_finite()
+            || distance <= 0.0
+            || !tolerance.is_finite()
+            || tolerance <= 0.0
+            || tolerance >= distance
+        {
             return Err("invalid desired spring range or tolerance".into());
         }
-        let mut ranked = spring_candidates().into_iter().filter_map(|cfg| {
-            let error = (estimate_range(cfg).ok()? - distance).abs();
-            (error <= tolerance).then_some((error, 0.5 * cfg.stiffness_per_mass * cfg.compression.powi(2), cfg))
-        }).collect::<Vec<_>>();
+        let mut ranked = spring_search_candidates()
+            .into_iter()
+            .filter_map(|cfg| {
+                let error = (estimate_range(cfg).ok()? - distance).abs();
+                (error <= tolerance).then_some((
+                    error,
+                    0.5 * cfg.stiffness_per_mass * cfg.compression.powi(2),
+                    cfg,
+                ))
+            })
+            .collect::<Vec<_>>();
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         for (_, _, cfg) in ranked {
             match self.plan(cfg) {
-                Ok(jump) if (jump.evidence.range - distance).abs() <= tolerance => return Ok((cfg, jump)),
+                Ok(jump) if (jump.evidence.range - distance).abs() <= tolerance => {
+                    return Ok((cfg, jump))
+                }
                 _ => {}
             }
         }
-        Err(format!("no certified spring candidate within {distance} +/- {tolerance} u"))
+        Err(format!(
+            "no certified spring candidate within {distance} +/- {tolerance} u"
+        ))
     }
 }

@@ -302,10 +302,13 @@ impl BrainHost {
             if perpendicular > mouth || tangent.len() <= 1e-8 {
                 continue;
             }
-            let delta = (mouth * mouth - perpendicular * perpendicular).max(0.0).sqrt();
+            let delta = (mouth * mouth - perpendicular * perpendicular)
+                .max(0.0)
+                .sqrt();
             for local in [along - delta, along + delta] {
                 let s = segment[0] + local;
-                if !(segment[0]..=segment[1]).contains(&s) || !rail.is_visible(s)
+                if !(segment[0]..=segment[1]).contains(&s)
+                    || !rail.is_visible(s)
                     || result.iter().any(|c: &Candidate| (c.s - s).abs() <= 1e-8)
                 {
                     continue;

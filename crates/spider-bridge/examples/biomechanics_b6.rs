@@ -153,12 +153,20 @@ fn run(
         // Excluded from timing. The fixture uses 0.4 physical px / canonical u.
         // Record the exact pre-motor mouth, post-ecology prey, and takeoff events.
         if (b.brain.decision.action == Action::Hunt && tick.is_multiple_of(30))
-            || b.events.iter().any(|e| matches!(e, EcoEvent::TookOff(_) | EcoEvent::Captured(..)))
+            || b.events
+                .iter()
+                .any(|e| matches!(e, EcoEvent::TookOff(_) | EcoEvent::Captured(..)))
         {
-            let nearest = active.ecology().prey().iter().filter(|p| p.landed()).map(|p| {
-                let (x, y) = p.pos.xy();
-                Vec2::new(x / 0.4, y / 0.4).dist(pre_pose.mouth.vec())
-            }).min_by(f64::total_cmp);
+            let nearest = active
+                .ecology()
+                .prey()
+                .iter()
+                .filter(|p| p.landed())
+                .map(|p| {
+                    let (x, y) = p.pos.xy();
+                    Vec2::new(x / 0.4, y / 0.4).dist(pre_pose.mouth.vec())
+                })
+                .min_by(f64::total_cmp);
             writeln!(hunting, "tick={tick} pre_pose={pre_pose:?} nearest_landed_u={nearest:?} decision={:?} feedback={:?} prey={:?} events={:?} evidence={:?}",
                 b.brain.decision, b.brain.feedback, active.ecology().prey(), b.events, b.evidence).map_err(|e| e.to_string())?;
             if tick.is_multiple_of(3600) || b.confirmed.is_some() {
