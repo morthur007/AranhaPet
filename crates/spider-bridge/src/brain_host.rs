@@ -1,4 +1,6 @@
 //! Application-facing behavioural adapter; the brain never sees the runtime.
+
+pub mod jump_behavior;
 use crate::{
     canonical_reach, invariants::check_envelope_frame, CanonVec2, CanonicalSpecies, Scale,
     ScaleError, ScreenVec2, ScreenWorldInput,
@@ -694,6 +696,21 @@ impl BrainHost {
         urgent: bool,
         captured: Option<u64>,
     ) -> Result<BrainTick, String> {
+        let decision = self.decide_ground(stimuli, changes, hour, quiet, urgent, captured, true)?;
+        self.finish_ground(decision, changes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_ground(
+        &mut self,
+        stimuli: &[Stimulus],
+        changes: &[WorldInput],
+        hour: u8,
+        quiet: bool,
+        urgent: bool,
+        captured: Option<u64>,
+        allow_capture: bool,
+    ) -> Result<Decision, String> {
         let tick = self.sim.tick;
         let mut feedback = self.feedback.clone();
         feedback.captured = captured;
@@ -716,7 +733,14 @@ impl BrainHost {
             urgent,
             quiet,
         };
-        let mut decision = self.brain.tick(&percept)?;
+        self.brain.tick_with_capture_permission(&percept, allow_capture)
+    }
+
+    fn finish_ground(
+        &mut self,
+        mut decision: Decision,
+        changes: &[WorldInput],
+    ) -> Result<BrainTick, String> {
         // Capture is evaluated at the pre-tick mouth position. Do not hand
         // out a capture request against a changing world snapshot.
         let held = self.spatial.as_ref().is_some_and(|g| g.policy().latched());

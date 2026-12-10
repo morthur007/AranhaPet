@@ -59,6 +59,9 @@ impl SpatialRuntime {
     pub fn policy(&self) -> &TransactionPolicy {
         &self.policy
     }
+    pub(crate) fn limits(&self) -> AuditLimits {
+        self.limits
+    }
     pub fn audit(&self) -> &Audit {
         &self.state.audit
     }

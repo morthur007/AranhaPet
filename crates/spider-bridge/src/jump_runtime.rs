@@ -52,6 +52,16 @@ pub enum Tick {
     Jump(JumpTick),
 }
 
+/// Owned ground state used for an atomic handoff to/from the behavioural host.
+pub(crate) struct GroundParts {
+    pub(crate) sim: Simulation,
+    pub(crate) spatial: SpatialRuntime,
+    pub(crate) runtime: Runtime,
+    pub(crate) nav: Navigator,
+    pub(crate) world: World,
+    pub(crate) graph: NavigationGraph,
+}
+
 struct Landing {
     sim: Simulation,
     spatial: SpatialRuntime,
@@ -68,7 +78,8 @@ struct Active {
 
 /// Owns the states so clients cannot accidentally call the ordinary scheduler
 /// or edit the world while airborne. Construct once, advance via `tick` only.
-/// BrainHost/EcoSession do not yet use this experimental driver.
+/// The opt-in behavioural adapter borrows the certified ground state through
+/// an owned snapshot and returns it only after a completed jump.
 pub struct JumpRuntime {
     sim: Simulation,
     spatial: SpatialRuntime,
@@ -85,6 +96,45 @@ pub struct JumpRuntime {
 }
 
 impl JumpRuntime {
+    pub(crate) fn from_ground(parts: GroundParts, config: NavConfig, envelope: Envelope) -> Self {
+        let limits = parts.spatial.limits();
+        Self {
+            sim: parts.sim,
+            spatial: parts.spatial,
+            runtime: parts.runtime,
+            nav: parts.nav,
+            world: parts.world,
+            graph: parts.graph,
+            config,
+            envelope,
+            limits,
+            active: None,
+            pending: Vec::new(),
+            stats: JumpStats::default(),
+        }
+    }
+
+    pub(crate) fn current_sample(&self) -> Option<&JumpSample> {
+        self.active.as_ref().map(|a| &a.jump.plan.samples[a.cursor])
+    }
+
+    pub(crate) fn into_ground(self) -> Result<(GroundParts, Vec<WorldInput>), String> {
+        if self.active.is_some() {
+            return Err("cannot hand off an unfinished jump".into());
+        }
+        Ok((
+            GroundParts {
+                sim: self.sim,
+                spatial: self.spatial,
+                runtime: self.runtime,
+                nav: self.nav,
+                world: self.world,
+                graph: self.graph,
+            },
+            self.pending,
+        ))
+    }
+
     pub fn new(
         species: &CanonicalSpecies,
         anatomy: &Path,

@@ -109,6 +109,10 @@ impl Brain {
     pub fn temperament(&self) -> &Temperament {
         &self.config
     }
+    /// Currently selected stimulus, for the motor adapter only.
+    pub fn target_id(&self) -> Option<u64> {
+        self.target
+    }
     pub fn trace(&self) -> &VecDeque<Decision> {
         &self.trace
     }
@@ -692,7 +696,13 @@ impl Brain {
             self.start(selected, p.tick, target, dest);
         }
     }
-    fn advance(&mut self, p: &Percept, visible: &[Stimulus], arrived: bool) -> Option<u64> {
+    fn advance(
+        &mut self,
+        p: &Percept,
+        visible: &[Stimulus],
+        arrived: bool,
+        allow_capture: bool,
+    ) -> Option<u64> {
         let tol = self.config.goal_tolerance;
         let current_target = self
             .target
@@ -772,6 +782,9 @@ impl Brain {
                 if distance <= self.config.capture_radius * self.radius {
                     self.phase = Phase::Strike;
                     self.current = Goal::Hold;
+                    if !allow_capture {
+                        return None;
+                    }
                     self.pending = Some(PendingCapture {
                         id: s.id,
                         nutrition: s.nutrition(),
@@ -854,6 +867,16 @@ impl Brain {
         None
     }
     pub fn tick(&mut self, p: &Percept) -> Result<Decision, String> {
+        self.tick_with_capture_permission(p, true)
+    }
+
+    /// The same decision/integration clock, but no capture request or pending
+    /// nutrition while the motor has no certified grounded mouth contact.
+    pub fn tick_with_capture_permission(
+        &mut self,
+        p: &Percept,
+        allow_capture: bool,
+    ) -> Result<Decision, String> {
         self.validate_input(p)?;
         let arrived = p.feedback.arrived && !self.last_feedback.arrived;
         let accepted = self
@@ -915,6 +938,7 @@ impl Brain {
             p,
             &visible,
             arrived && old_action == self.action && old_goal == self.current,
+            allow_capture,
         );
         let result = Decision {
             tick: p.tick,
