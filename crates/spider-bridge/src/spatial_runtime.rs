@@ -28,6 +28,7 @@ struct State {
     body_clearance: Option<BodyClearance>,
 }
 
+#[derive(Clone)]
 pub struct SpatialRuntime {
     policy: TransactionPolicy,
     limits: AuditLimits,
@@ -74,6 +75,70 @@ impl SpatialRuntime {
     /// Minimum conservative gaps across committed frames, including the initial pose.
     pub fn body_clearance(&self) -> Option<BodyClearance> {
         self.state.body_clearance
+    }
+
+    /// Read the actual takeoff pose without advancing the observer. A fresh
+    /// runtime has not observed tick zero yet, so use a disposable clone.
+    pub(crate) fn jump_start_pose(&self, sim: &spider_core::Simulation) -> Result<Frame3D, String> {
+        if self.policy.latched() || !sim.turn_entry().settled {
+            return Err("jump requires an unlatched settled spatial runtime".into());
+        }
+        if let Some(pose) = &self.state.last {
+            if pose.tick != sim.tick {
+                return Err("jump start observer clock mismatch".into());
+            }
+            return Ok(pose.clone());
+        }
+        let frame = sim.clone().initial_frame()?;
+        self.state.shadow.clone().observe(&frame, sim.dt, Vec2::ZERO)
+    }
+
+    /// Preflight a neutral observer at the future landing. Preserve all
+    /// walking evidence and policy counters; jump evidence is separate.
+    pub(crate) fn landing_observer(
+        &self,
+        frame: &spider_core::FrameReport,
+        endpoint: &Frame3D,
+        dt: f64,
+    ) -> Result<Self, String> {
+        const TOL: f64 = 1e-7;
+        let mut state = self.state.clone();
+        state.shadow = state.shadow.neutral_after_jump();
+        let pose = state.shadow.observe(frame, dt, Vec2::ZERO)?;
+        if pose.body.origin.dist(endpoint.body.origin) > TOL
+            || (pose.body.yaw - endpoint.body.yaw).abs() > TOL
+            || (pose.body.pitch - endpoint.body.pitch).abs() > TOL
+            || (pose.body.roll - endpoint.body.roll).abs() > TOL
+            || (pose.body.abdomen_pitch - endpoint.body.abdomen_pitch).abs() > TOL
+            || (pose.body.abdomen_yaw - endpoint.body.abdomen_yaw).abs() > TOL
+            || pose.legs.len() != endpoint.legs.len()
+            || pose.legs.iter().any(|leg| {
+                !endpoint.legs.iter().any(|other| {
+                    leg.name == other.name
+                        && leg.anatomy == other.anatomy
+                        && leg.stance && other.stance
+                        && leg.target.dist(other.target) <= TOL
+                        && match (leg.geometry, other.geometry) {
+                            (Ok(a), Ok(b)) => a.joints.iter().zip(b.joints).all(|(x, y)| x.dist(y) <= TOL),
+                            _ => false,
+                        }
+                })
+            })
+        {
+            return Err("jump landing spatial continuity mismatch".into());
+        }
+        let mut current = Audit::default();
+        current.observe(&pose, self.limits, dt, &mut std::io::sink())?;
+        if !current.passed() || !frame.violations.is_empty() {
+            return Err("jump landing observer rejected".into());
+        }
+        let gap = check_body_clearance(&pose)?;
+        state.body_clearance = Some(state.body_clearance.map_or(gap, |previous| BodyClearance {
+            min_leg_gap: previous.min_leg_gap.min(gap.min_leg_gap),
+            min_floor_gap: previous.min_floor_gap.min(gap.min_floor_gap),
+        }));
+        state.last = Some(pose);
+        Ok(Self { policy: self.policy.clone(), limits: self.limits, state })
     }
 
     /// One tick or no commit. Initial observer state is also transactional.

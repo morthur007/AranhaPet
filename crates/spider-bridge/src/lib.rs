@@ -9,6 +9,7 @@ pub mod eco_host;
 pub mod envelope;
 pub mod fixture;
 pub mod invariants;
+pub mod jump_runtime;
 pub mod jump_world;
 pub mod motor_model;
 pub mod preview;
