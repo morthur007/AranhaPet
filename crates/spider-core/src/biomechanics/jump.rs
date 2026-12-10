@@ -1,8 +1,10 @@
 //! J1 offline, forward-only, same-plane jump candidate. No Runtime mutation.
 //! Kinematic propulsion and braking, ballistic flight, fixed gravity. This
 //! does not model forces, energy, dynamic stability or continuous collision.
-use super::{check_body_clearance, joint_angles, segment_distance, solve_leg_bounded,
-    Frame3D, Leg3D, LegConstraints, LegGeometry, LegRequest};
+use super::{
+    check_body_clearance, joint_angles, segment_distance, solve_leg_bounded, Frame3D, Leg3D,
+    LegConstraints, LegGeometry, LegRequest,
+};
 use crate::vec3::Vec3;
 
 pub const SUBSTEPS_PER_TICK: u32 = 16;
@@ -20,7 +22,13 @@ const REAR_LIFT: f64 = 12.0;
 const EPS: f64 = 1e-7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JumpPhase { Prepare, Launch, Flight, Land, Recover }
+pub enum JumpPhase {
+    Prepare,
+    Launch,
+    Flight,
+    Land,
+    Recover,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct JumpSample {
@@ -61,9 +69,15 @@ struct Motion {
     rear_z: f64,
 }
 
-fn smooth(s: f64) -> f64 { s * s * (3.0 - 2.0 * s) }
-fn smooth_derivative(s: f64) -> f64 { 6.0 * s * (1.0 - s) }
-fn time(n: u32) -> f64 { f64::from(n) * JUMP_DT }
+fn smooth(s: f64) -> f64 {
+    s * s * (3.0 - 2.0 * s)
+}
+fn smooth_derivative(s: f64) -> f64 {
+    6.0 * s * (1.0 - s)
+}
+fn time(n: u32) -> f64 {
+    f64::from(n) * JUMP_DT
+}
 
 fn motion(i: u32, distance: f64) -> Motion {
     let prep = time(PREP_END);
@@ -77,8 +91,17 @@ fn motion(i: u32, distance: f64) -> Motion {
     let launch_z = HEIGHT - CROUCH + vz * launch * 0.5;
     let front_z = FRONT_LIFT + vz * launch * 0.5;
     let land_x = launch_x + vx * flight;
-    let mut m = Motion { phase: JumpPhase::Prepare, x: 0.0, z: HEIGHT,
-        vx: 0.0, vz: 0.0, front_x: 0.0, front_z: 0.0, rear_x: 0.0, rear_z: 0.0 };
+    let mut m = Motion {
+        phase: JumpPhase::Prepare,
+        x: 0.0,
+        z: HEIGHT,
+        vx: 0.0,
+        vz: 0.0,
+        front_x: 0.0,
+        front_z: 0.0,
+        rear_x: 0.0,
+        rear_z: 0.0,
+    };
     if i < PREP_END {
         let s = time(i) / prep;
         m.z -= CROUCH * smooth(s);
@@ -104,7 +127,8 @@ fn motion(i: u32, distance: f64) -> Motion {
         // Hermite approach to a stationary front contact; derivative at
         // launch matches body velocity, derivative at touchdown is zero.
         m.front_x = (1.0 - smooth(s)) * launch_x
-            + s * (1.0 - s).powi(2) * flight * vx + smooth(s) * distance;
+            + s * (1.0 - s).powi(2) * flight * vx
+            + smooth(s) * distance;
         m.front_z = (1.0 - s).powi(2) * (front_z + (2.0 * front_z + vz * flight) * s);
         let u = t / (flight + land);
         m.rear_x = distance * smooth(u);
@@ -132,32 +156,55 @@ fn motion(i: u32, distance: f64) -> Motion {
     m
 }
 
-fn is_front(name: &str) -> bool { matches!(name, "L1" | "L2" | "R1" | "R2") }
+fn is_front(name: &str) -> bool {
+    matches!(name, "L1" | "L2" | "R1" | "R2")
+}
 fn geometry(leg: &Leg3D) -> Result<LegGeometry, String> {
-    leg.geometry.map_err(|e| format!("jump IK {}: {e:?}", leg.name))
+    leg.geometry
+        .map_err(|e| format!("jump IK {}: {e:?}", leg.name))
 }
 
-fn validate_pose(pose: &mut Frame3D, limits: LegConstraints, min_gap: f64) -> Result<(f64, f64), String> {
+fn validate_pose(
+    pose: &mut Frame3D,
+    limits: LegConstraints,
+    min_gap: f64,
+) -> Result<(f64, f64), String> {
     let mut reach = f64::INFINITY;
     let mut gap = f64::INFINITY;
     for (i, leg) in pose.legs.iter().enumerate() {
         let g = geometry(leg)?;
-        if !leg.anatomy.validate() || !leg.target.is_finite() || !g.reach_margin.is_finite()
-            || g.reach_margin < limits.min_reach || g.joints[7].dist(leg.target) > EPS
+        if !leg.anatomy.validate()
+            || !leg.target.is_finite()
+            || !g.reach_margin.is_finite()
+            || g.reach_margin < limits.min_reach
+            || g.joints[7].dist(leg.target) > EPS
             || g.joints.iter().any(|p| !p.is_finite() || p.z < -EPS)
-            || g.joints.windows(2).zip(leg.anatomy.lengths).any(|(p,l)| (p[0].dist(p[1])-l).abs() > EPS * l.max(1.0))
-            || limits.bounds.violations(joint_angles(&g).ok_or("jump joint angle")?).iter().any(|v| *v)
+            || g.joints
+                .windows(2)
+                .zip(leg.anatomy.lengths)
+                .any(|(p, l)| (p[0].dist(p[1]) - l).abs() > EPS * l.max(1.0))
+            || limits
+                .bounds
+                .violations(joint_angles(&g).ok_or("jump joint angle")?)
+                .iter()
+                .any(|v| *v)
             || (leg.stance && leg.target.z.abs() > EPS)
-        { return Err(format!("jump pose {} substep {}", leg.name, pose.tick)); }
+        {
+            return Err(format!("jump pose {} substep {}", leg.name, pose.tick));
+        }
         reach = reach.min(g.reach_margin);
-        for other in &pose.legs[i+1..] {
+        for other in &pose.legs[i + 1..] {
             let h = geometry(other)?;
             for (a, seg) in g.joints.windows(2).enumerate() {
                 for (b, next) in h.joints.windows(2).enumerate() {
-                    let value = segment_distance(seg[0],seg[1],next[0],next[1])
-                        - leg.anatomy.radii[a] - other.anatomy.radii[b];
+                    let value = segment_distance(seg[0], seg[1], next[0], next[1])
+                        - leg.anatomy.radii[a]
+                        - other.anatomy.radii[b];
                     if !value.is_finite() || value < min_gap {
-                        return Err(format!("jump gap {}:{a} {}:{b} substep {}: {value}", leg.name, other.name, pose.tick));
+                        return Err(format!(
+                            "jump gap {}:{a} {}:{b} substep {}: {value}",
+                            leg.name, other.name, pose.tick
+                        ));
                     }
                     gap = gap.min(value);
                 }
@@ -174,29 +221,65 @@ fn validate_pose(pose: &mut Frame3D, limits: LegConstraints, min_gap: f64) -> Re
 /// nominal-height compact rig with eight anchors. Caller must separately
 /// verify stopped motor, world/support and landing area before real use.
 /// No contact target is clamped and no partial plan is returned on failure.
-pub fn plan_jump(start: &Frame3D, distance: f64, limits: LegConstraints,
-    min_gap: f64, max_foot_speed: f64) -> Result<JumpPlan, String> {
-    if !distance.is_finite() || !(20.0..=100.0).contains(&distance)
-        || !limits.valid() || !min_gap.is_finite() || min_gap < 0.0
-        || !max_foot_speed.is_finite() || max_foot_speed <= 0.0
-        || !start.body.origin.is_finite() || !start.body.yaw.is_finite()
+pub fn plan_jump(
+    start: &Frame3D,
+    distance: f64,
+    limits: LegConstraints,
+    min_gap: f64,
+    max_foot_speed: f64,
+) -> Result<JumpPlan, String> {
+    if !distance.is_finite()
+        || !(20.0..=100.0).contains(&distance)
+        || !limits.valid()
+        || !min_gap.is_finite()
+        || min_gap < 0.0
+        || !max_foot_speed.is_finite()
+        || max_foot_speed <= 0.0
+        || !start.body.origin.is_finite()
+        || !start.body.yaw.is_finite()
         || (start.body.origin.z - HEIGHT).abs() > EPS
-        || [start.body.pitch,start.body.roll,start.body.abdomen_pitch,start.body.abdomen_yaw]
-            .iter().any(|a| !a.is_finite() || a.abs() > EPS)
-        || !start.issues.is_empty() || start.legs.len() != 8
-        || start.legs.iter().any(|l| !l.stance || l.target.z.abs() > EPS)
-        || ["L1","L2","L3","L4","R1","R2","R3","R4"].iter()
-            .any(|name| start.legs.iter().filter(|l| l.name.as_str() == *name).count() != 1)
-    { return Err("jump requires settled nominal compact rig and distance 20..100 u".into()); }
+        || [
+            start.body.pitch,
+            start.body.roll,
+            start.body.abdomen_pitch,
+            start.body.abdomen_yaw,
+        ]
+        .iter()
+        .any(|a| !a.is_finite() || a.abs() > EPS)
+        || !start.issues.is_empty()
+        || start.legs.len() != 8
+        || start
+            .legs
+            .iter()
+            .any(|l| !l.stance || l.target.z.abs() > EPS)
+        || ["L1", "L2", "L3", "L4", "R1", "R2", "R3", "R4"]
+            .iter()
+            .any(|name| {
+                start
+                    .legs
+                    .iter()
+                    .filter(|l| l.name.as_str() == *name)
+                    .count()
+                    != 1
+            })
+    {
+        return Err("jump requires settled nominal compact rig and distance 20..100 u".into());
+    }
     let (sin, cos) = start.body.yaw.sin_cos();
-    let forward = Vec3::new(cos,sin,0.0);
-    let mut metrics = JumpMetrics { min_reach: f64::INFINITY, min_leg_gap: f64::INFINITY,
-        min_body_gap: f64::INFINITY, min_floor_gap: f64::INFINITY, max_foot_speed: 0.0,
-        max_segment_rate_deg_s: 0.0, min_rear_extension: f64::INFINITY,
-        min_front_compression: f64::INFINITY };
+    let forward = Vec3::new(cos, sin, 0.0);
+    let mut metrics = JumpMetrics {
+        min_reach: f64::INFINITY,
+        min_leg_gap: f64::INFINITY,
+        min_body_gap: f64::INFINITY,
+        min_floor_gap: f64::INFINITY,
+        max_foot_speed: 0.0,
+        max_segment_rate_deg_s: 0.0,
+        min_rear_extension: f64::INFINITY,
+        min_front_compression: f64::INFINITY,
+    };
     let mut samples: Vec<JumpSample> = Vec::with_capacity(JUMP_END as usize + 1);
     for i in 0..=JUMP_END {
-        let m = motion(i,distance);
+        let m = motion(i, distance);
         let shift = forward * m.x + Vec3::UP * (m.z - HEIGHT);
         let mut pose = start.clone();
         pose.tick = u64::from(i);
@@ -208,57 +291,96 @@ pub fn plan_jump(start: &Frame3D, distance: f64, limits: LegConstraints,
                 let original = &start.legs[index];
                 let old = &prev.pose.legs[index];
                 let front = is_front(&leg.name);
-                let (x,z,stance) = if front {
-                    (m.front_x,m.front_z,i >= FLIGHT_END)
-                } else { (m.rear_x,m.rear_z,i < LAUNCH_END || i >= LAND_END) };
+                let (x, z, stance) = if front {
+                    (m.front_x, m.front_z, i >= FLIGHT_END)
+                } else {
+                    (m.rear_x, m.rear_z, i < LAUNCH_END || i >= LAND_END)
+                };
                 leg.target = original.target + forward * x + Vec3::UP * z;
                 leg.stance = stance;
                 let release_boundary = i == LAUNCH_END && !front;
                 if !stance && !release_boundary && leg.target.z <= 0.0 {
-                    return Err(format!("jump airborne foot on plane {} substep {i}",leg.name));
+                    return Err(format!(
+                        "jump airborne foot on plane {} substep {i}",
+                        leg.name
+                    ));
                 }
                 let hip = geometry(original)?.joints[0] + shift;
                 let delta = leg.target - hip;
-                let g = solve_leg_bounded(LegRequest { hip,foot:leg.target,
-                    outward:Vec3::new(delta.x,delta.y,0.0), anatomy:leg.anatomy,
-                    previous:Some(geometry(old)?),dt:JUMP_DT },limits)
-                    .map_err(|e| format!("jump IK {} substep {i}: {e:?}",leg.name))?;
+                let g = solve_leg_bounded(
+                    LegRequest {
+                        hip,
+                        foot: leg.target,
+                        outward: Vec3::new(delta.x, delta.y, 0.0),
+                        anatomy: leg.anatomy,
+                        previous: Some(geometry(old)?),
+                        dt: JUMP_DT,
+                    },
+                    limits,
+                )
+                .map_err(|e| format!("jump IK {} substep {i}: {e:?}", leg.name))?;
                 let moved = old.target.dist(leg.target);
-                if old.stance && stance && moved > EPS { return Err(format!("jump anchor moved {} {i}", leg.name)); }
+                if old.stance && stance && moved > EPS {
+                    return Err(format!("jump anchor moved {} {i}", leg.name));
+                }
                 pose.max_foot_speed = pose.max_foot_speed.max(moved / JUMP_DT);
-                for (a,b) in geometry(old)?.joints.windows(2).zip(g.joints.windows(2)) {
-                    let u = (a[1]-a[0]).unit().ok_or("jump previous segment")?;
-                    let v = (b[1]-b[0]).unit().ok_or("jump segment")?;
-                    pose.max_segment_delta_rad = pose.max_segment_delta_rad.max(u.dot(v).clamp(-1.0,1.0).acos());
+                for (a, b) in geometry(old)?.joints.windows(2).zip(g.joints.windows(2)) {
+                    let u = (a[1] - a[0]).unit().ok_or("jump previous segment")?;
+                    let v = (b[1] - b[0]).unit().ok_or("jump segment")?;
+                    pose.max_segment_delta_rad = pose
+                        .max_segment_delta_rad
+                        .max(u.dot(v).clamp(-1.0, 1.0).acos());
                 }
                 leg.geometry = Ok(g);
             }
         }
-        let count = pose.legs.iter().filter(|l|l.stance).count();
-        let expected = if i == 0 || i >= LAND_END { 8 } else if (LAUNCH_END..FLIGHT_END).contains(&i) { 0 } else { 4 };
-        if count != expected || pose.max_foot_speed > max_foot_speed + EPS
-            || pose.max_segment_delta_rad / JUMP_DT > limits.max_segment_rate + EPS {
+        let count = pose.legs.iter().filter(|l| l.stance).count();
+        let expected = if i == 0 || i >= LAND_END {
+            8
+        } else if (LAUNCH_END..FLIGHT_END).contains(&i) {
+            0
+        } else {
+            4
+        };
+        if count != expected
+            || pose.max_foot_speed > max_foot_speed + EPS
+            || pose.max_segment_delta_rad / JUMP_DT > limits.max_segment_rate + EPS
+        {
             return Err(format!("jump contact or rate gate substep {i}"));
         }
-        let (body_gap,floor_gap) = validate_pose(&mut pose,limits,min_gap)?;
-        metrics.min_reach = metrics.min_reach.min(pose.min_reach_margin.ok_or("jump reach")?);
-        metrics.min_leg_gap = metrics.min_leg_gap.min(pose.min_capsule_clearance.ok_or("jump gap")?);
+        let (body_gap, floor_gap) = validate_pose(&mut pose, limits, min_gap)?;
+        metrics.min_reach = metrics
+            .min_reach
+            .min(pose.min_reach_margin.ok_or("jump reach")?);
+        metrics.min_leg_gap = metrics
+            .min_leg_gap
+            .min(pose.min_capsule_clearance.ok_or("jump gap")?);
         metrics.min_body_gap = metrics.min_body_gap.min(body_gap);
         metrics.min_floor_gap = metrics.min_floor_gap.min(floor_gap);
         metrics.max_foot_speed = metrics.max_foot_speed.max(pose.max_foot_speed);
-        metrics.max_segment_rate_deg_s = metrics.max_segment_rate_deg_s.max(pose.max_segment_delta_rad.to_degrees()/JUMP_DT);
-        samples.push(JumpSample { phase:m.phase, velocity:forward*m.vx+Vec3::UP*m.vz,pose });
+        metrics.max_segment_rate_deg_s = metrics
+            .max_segment_rate_deg_s
+            .max(pose.max_segment_delta_rad.to_degrees() / JUMP_DT);
+        samples.push(JumpSample {
+            phase: m.phase,
+            velocity: forward * m.vx + Vec3::UP * m.vz,
+            pose,
+        });
     }
     // Evidence of actual rear extension and front compression while grounded.
-    let span = |index:u32, leg:usize| -> Result<f64,String> {
+    let span = |index: u32, leg: usize| -> Result<f64, String> {
         let l = &samples[index as usize].pose.legs[leg];
         Ok(geometry(l)?.joints[0].dist(l.target))
     };
-    for (i,leg) in start.legs.iter().enumerate() {
+    for (i, leg) in start.legs.iter().enumerate() {
         if is_front(&leg.name) {
-            metrics.min_front_compression = metrics.min_front_compression.min(span(FLIGHT_END,i)?-span(LAND_END,i)?);
+            metrics.min_front_compression = metrics
+                .min_front_compression
+                .min(span(FLIGHT_END, i)? - span(LAND_END, i)?);
         } else {
-            metrics.min_rear_extension = metrics.min_rear_extension.min(span(LAUNCH_END,i)?-span(PREP_END,i)?);
+            metrics.min_rear_extension = metrics
+                .min_rear_extension
+                .min(span(LAUNCH_END, i)? - span(PREP_END, i)?);
         }
     }
     if metrics.min_front_compression <= EPS || metrics.min_rear_extension <= EPS {

@@ -502,9 +502,9 @@ impl BrainHost {
             || !displacement_ok
             || !cross_ok
         {
-            let bad_edge = frame.invalid_path_edge.and_then(|i| {
-                self.nav.path.windows(2).nth(i).map(|p| (p[0], p[1]))
-            });
+            let bad_edge = frame
+                .invalid_path_edge
+                .and_then(|i| self.nav.path.windows(2).nth(i).map(|p| (p[0], p[1])));
             let bad_point = frame.unsafe_path_point.and_then(|i| self.nav.path.get(i));
             let own_displacement = f.body.pos.dist(previous + frame.world_update.delta);
             return Err(format!(
