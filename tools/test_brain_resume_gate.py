@@ -71,9 +71,9 @@ class GateTests(unittest.TestCase):
             for i in range(n):
                 energy-=.0001/60; hunger+=.0002/60
                 yield self.row() | dict(tick=str(i), action='Hunt', phase='Strike', goal='Hold', target='4294967297' if change and i else '4294967296', jump_gate='PreparingHunt', energy=str(energy), hunger=str(hunger))
-        self.assertEqual(check(trace(120),120)['errors'],[])
+        self.assertEqual(check(trace(150),150)['errors'],[])
         with self.assertRaisesRegex(ValueError,'preparation deadline'):
-            check(trace(121),121)
+            check(trace(151),151)
         with self.assertRaisesRegex(ValueError,'target identity'):
             check(trace(2,True),2)
 

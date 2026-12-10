@@ -9,7 +9,7 @@ A estratégia opt-in `with_deliberate_hunt` mantém o objetivo/target do cérebr
 mas emite Hold ao motor se o mesmo proposal J2d aceitaria o bote exceto pelo
 repouso. Não cria candidato geométrico, não chama preflight em movimento.
 A cada tick revalida alvo, fase, direção, pouso, energia e mundo. A preparação
-expira em 120 ticks, com retry de 120 ticks após cancelamento; esta espera
+expira em 150 ticks (2,5 s), com retry de 120 ticks após cancelamento; esta espera
 é só para Hunt e não impede fuga reflexa. Captura terrestre, quietude,
 perda de alvo e mudanças no mundo prevalecem. Uma preparação rejeitada
 pelo preflight volta ao objetivo terrestre. O débito metabólico continua
@@ -38,3 +38,13 @@ Se não houver oportunidades, ampliar só o diagnóstico ou usar ensaios
 controlados. Não atribuir causalidade a uma associação pós-salto. Não alterar
 pesos de utility antes dos resultados. Habituação e valência permanecem
 neutras (CLAUDE.md); nenhum aprendizado novo nesta etapa.
+
+## Ajuste do prazo após replay espacial
+
+Trace real B4b: preparação no tick 43, velocidade zero no 57, repouso
+planar no 111, timeout no 163 e pedido de captura terrestre no 215.
+No tick 163 a altura era 32.00000106979458 u, ainda fora de EPS=1e-7.
+Extrapolação do oscilador original sob Hold prevê cruzamento do limiar
+por volta do tick 173; não é um salto medido. O prazo de 150 ticks é
+um candidato comportamental, sem alterar a tolerância física ou retry.
+O teste de bote após movimento continua obrigatório; confirmar pelo replay.

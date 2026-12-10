@@ -18,9 +18,10 @@ use spider_world::{invariants::check_no_support_flapping, NavCommand, World};
 const MIN_ENERGY: f64 = 0.25;
 const RETRY_TICKS: u64 = 120;
 const RANGE_TOL: f64 = 5.0;
-// Behavioural deadline, not a motor safety tolerance. Use the existing
-// two-second retry interval to bound time spent waiting for settled feet.
-const HUNT_PREPARATION_TICKS: u64 = RETRY_TICKS;
+// Behavioural deadline, not a motor safety tolerance. The B4b replay
+// timed out at 120 ticks while the spatial height still exceeded EPS.
+// Allow 2.5 s for braking, foot settling and natural suspension decay.
+const HUNT_PREPARATION_TICKS: u64 = 150;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JumpCause {

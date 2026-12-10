@@ -44,7 +44,7 @@ def check(rows, ticks, full=False, cost=1.0):
             if r['mode']!='ground' or r['action']!='Hunt' or r['phase']!='Strike' or r['goal']!='Hold' or r['reflex']!='false' or r['request'] or not r['target']:
                 raise ValueError(f'invalid deliberate preparation {i}')
             preparation_ticks+=1
-            if preparation_ticks>120 or (preparation_ticks>1 and previous['target']!=r['target']):
+            if preparation_ticks>150 or (preparation_ticks>1 and previous['target']!=r['target']):
                 raise ValueError(f'preparation deadline or target identity {i}')
         else:
             preparation_ticks=0
