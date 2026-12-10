@@ -1314,7 +1314,13 @@ fn plan_goal(
         .shortest_path(start_id, goal_id)
         .ok_or_else(|| "A*: não há caminho entre os trechos visíveis".to_string())?;
     let mut points = Vec::new();
-    push_unique(&mut points, body_pos);
+    // If the connector is below the path deduplication threshold, begin at
+    // the exact rail projection, not the off-rail body position. Otherwise
+    // deduplication discards the projection and leaves an invalid rail edge.
+    // This changes the path only; the body itself is never snapped.
+    if start_projection.distance > PATH_POINT_EPS {
+        push_unique(&mut points, body_pos);
+    }
     for point in &graph_path.points {
         push_unique(&mut points, *point);
     }
