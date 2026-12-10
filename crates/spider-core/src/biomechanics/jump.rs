@@ -294,7 +294,7 @@ pub fn plan_jump(
                 let (x, z, stance) = if front {
                     (m.front_x, m.front_z, i >= FLIGHT_END)
                 } else {
-                    (m.rear_x, m.rear_z, i < LAUNCH_END || i >= LAND_END)
+                    (m.rear_x, m.rear_z, !(LAUNCH_END..LAND_END).contains(&i))
                 };
                 leg.target = original.target + forward * x + Vec3::UP * z;
                 leg.stance = stance;
