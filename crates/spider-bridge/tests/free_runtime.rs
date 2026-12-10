@@ -53,14 +53,21 @@ fn arrive(runtime: &mut FreeRuntime, target: Vec2, max_ticks: usize) {
         .expect("goal");
     for _ in 0..max_ticks {
         let frame = tick(runtime);
-        assert!(!runtime.latched(), "unexpected brake: {:?}", frame.disposition);
+        assert!(
+            !runtime.latched(),
+            "unexpected brake: {:?}",
+            frame.disposition
+        );
         if frame.arrived {
             assert!(runtime.settled());
             assert!(runtime.simulation().body.pos.dist(target) <= 6.0);
             return;
         }
     }
-    panic!("arrival timeout at {:?}, target={target:?}", runtime.simulation().body);
+    panic!(
+        "arrival timeout at {:?}, target={target:?}",
+        runtime.simulation().body
+    );
 }
 
 #[test]
@@ -147,7 +154,9 @@ fn edge_goal_and_invalid_goal_preserve_state() {
         })
         .is_err());
     assert_eq!(runtime.simulation(), &before);
-    assert!(runtime.issue(FreeCommand::Face { heading: f64::NAN }).is_err());
+    assert!(runtime
+        .issue(FreeCommand::Face { heading: f64::NAN })
+        .is_err());
     assert_eq!(runtime.simulation(), &before);
 }
 

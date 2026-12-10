@@ -10,7 +10,9 @@ use spider_core::{
     biomechanics::{check_body_clearance, Frame3D, Shadow3D},
     Body, BodyLimits, FrameReport, Simulation, Vec2,
 };
-use spider_runtime::{running_config, transaction::TickDisposition, MarginGuard, MarginStats, Pace};
+use spider_runtime::{
+    running_config, transaction::TickDisposition, MarginGuard, MarginStats, Pace,
+};
 use spider_world::{
     calculate_r_max,
     continuous::ContinuousWorld,
@@ -189,12 +191,9 @@ impl FreeRuntime {
 
     fn preview(&self, intent: MotorIntent) -> Result<(Self, MotorIntent), String> {
         let mut next = self.clone();
-        let (frame, applied) = next.guard.step_continuous(
-            &mut next.sim,
-            &mut next.motor,
-            intent,
-            &next.world,
-        )?;
+        let (frame, applied) =
+            next.guard
+                .step_continuous(&mut next.sim, &mut next.motor, intent, &next.world)?;
         if frame.tick != self.sim.tick + 1 || frame.legs.len() != self.last.legs.len() {
             return Err("free tick clock or leg count mismatch".into());
         }
@@ -218,7 +217,8 @@ impl FreeRuntime {
         check_envelope_frame(&next.envelope, &frame)?;
         let pose = next.shadow.observe(&frame, next.sim.dt, Vec2::ZERO)?;
         validate_spatial(&pose, next.world, next.limits, next.sim.dt)?;
-        next.audit.observe(&pose, next.limits, next.sim.dt, &mut std::io::sink())?;
+        next.audit
+            .observe(&pose, next.limits, next.sim.dt, &mut std::io::sink())?;
         next.last = frame;
         next.pose = pose;
         Ok((next, applied))
@@ -234,17 +234,26 @@ impl FreeRuntime {
                 self.sim.body,
                 self.sim.dt,
                 &cfg,
-                matches!(self.motor.phase(), MotorPhase::PrepareTurn | MotorPhase::Turning),
+                matches!(
+                    self.motor.phase(),
+                    MotorPhase::PrepareTurn | MotorPhase::Turning
+                ),
             )?
         };
         let candidate = self.preview(requested);
         let (mut next, applied, disposition) = match candidate {
             Ok((next, applied)) if self.latched => (next, applied, TickDisposition::Held),
-            Ok((next, applied)) if applied == MotorIntent::Stop && requested != MotorIntent::Stop => (
-                next,
-                applied,
-                TickDisposition::Brake { rejected: "planar reserve selected Stop".into() },
-            ),
+            Ok((next, applied))
+                if applied == MotorIntent::Stop && requested != MotorIntent::Stop =>
+            {
+                (
+                    next,
+                    applied,
+                    TickDisposition::Brake {
+                        rejected: "planar reserve selected Stop".into(),
+                    },
+                )
+            }
             Ok((next, applied)) => (next, applied, TickDisposition::Requested),
             Err(rejected) if !self.latched && requested != MotorIntent::Stop => {
                 match self.preview(MotorIntent::Stop) {

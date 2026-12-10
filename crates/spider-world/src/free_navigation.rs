@@ -1,16 +1,22 @@
 //! H1.2: spatial objectives -> motor requests, without rails or window state.
-use crate::{
-    continuous::ContinuousWorld, geometry::wrap_pi, motor::MotorIntent, NavConfig,
-};
+use crate::{continuous::ContinuousWorld, geometry::wrap_pi, motor::MotorIntent, NavConfig};
 use spider_core::{Body, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FreeCommand {
     Hold,
-    GoTo { target: Vec2, tolerance: f64 },
-    Face { heading: f64 },
+    GoTo {
+        target: Vec2,
+        tolerance: f64,
+    },
+    Face {
+        heading: f64,
+    },
     /// Diagnostic curved motion; speed is a request, not a body assignment.
-    Steer { speed: f64, omega: f64 },
+    Steer {
+        speed: f64,
+        omega: f64,
+    },
 }
 
 impl FreeCommand {
@@ -60,8 +66,14 @@ pub fn free_intent(
     config: &NavConfig,
     turning: bool,
 ) -> Result<MotorIntent, String> {
-    let motor = config.motor.as_ref().ok_or("free navigation requires motor")?;
-    let yaw = config.yaw_table.as_ref().ok_or("free navigation requires yaw table")?;
+    let motor = config
+        .motor
+        .as_ref()
+        .ok_or("free navigation requires motor")?;
+    let yaw = config
+        .yaw_table
+        .as_ref()
+        .ok_or("free navigation requires yaw table")?;
     if !body.pos.is_finite()
         || !body.heading.is_finite()
         || !body.vel.is_finite()
@@ -75,8 +87,7 @@ pub fn free_intent(
             MotorIntent::Stop
         } else {
             MotorIntent::Turn {
-                omega: (error / dt)
-                    .clamp(-motor.max_stationary_omega, motor.max_stationary_omega),
+                omega: (error / dt).clamp(-motor.max_stationary_omega, motor.max_stationary_omega),
             }
         }
     };
