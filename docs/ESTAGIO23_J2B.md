@@ -1,0 +1,12 @@
+# J2b — salto com dinâmica sagital reduzida
+
+- O J1 e o J2a continuam disponíveis e não mudam seus perfis.
+- Massa normalizada em 1. Quatro molas ativas paralelas, com rigidez total por unidade de massa, coordenada de compressão generalizada e amortecimento viscoso; não equivalem a quatro contatos 3D independentes nem a um modelo hidráulico. O corpo recua e abaixa durante o carregamento. O tempo de preparo cresce com o curso. A extensão é a solução analítica do oscilador amortecido. A reação ativa compensa a gravidade enquanto apoiada e respeita um cone de atrito efetivo; energia e força são normalizadas pela massa. O voo usa exclusivamente a gravidade de 1800 u/s². O pouso usa reação dissipativa constante calculada a partir da velocidade de impacto e da compressão vertical disponível. Preparação e recuperação são controladas; atitude fixa. Sem torque/rotação dinâmica, dinâmica de segmentos, distribuição real de forças ou estabilidade dinâmica garantida.
+- Os pés traseiros permanecem ancorados até a soltura. Durante o voo os pés acompanham o corpo e são suavemente transferidos para os pontos de contato futuros; dianteiros pousam primeiro. As velocidades absolutas dos pés continuam limitadas. A extensão e a compressão reais dos oito segmentos são auditadas no rig compacto pelo solver B6. Todas as amostras são verificadas a 960 Hz; replay a 60 Hz.
+- Preflight do mundo inclui o deslocamento para trás durante a preparação. O preview do pouso não é execução real nem transporte de janela. Nenhum relógio vivo avança.
+- A busca ordena uma matriz finita pela distância prevista e energia; só retorna trajetórias completas aceitas dentro da tolerância solicitada. Não assume que todo alcance é realizável. A matriz de 192 casos (96 em cada orientação) tem rejeições esperadas, sem relaxamento de nenhuma margem. O gate também exige busca em 20/50/100 u, replays idênticos e equivalência de classificações nas duas orientações. Os perfis de potência ainda são experimentais.
+- A execução ativa e a política de mudança de janela durante o voo ficam para o J2c. Não conectar ao cérebro antes de recertificar.
+
+## Execução
+
+`cargo fmt --all`, depois `bash tools/run_stage23_j2b_checks.sh`. Examinar `spring.csv`, `rejected.log`, `dynamics.csv`, `evidence.txt` e os HTML. O relatório não certifica forças reais ou colisões contínuas. A validação do B6 é independente: `cargo test --locked -p spider-bridge --test b6_fly_capture`, e `bash tools/run_stage22_b6_checks.sh 10000 3600`. O requisito de captura espontânea da sessão de uma hora não foi reduzido.
