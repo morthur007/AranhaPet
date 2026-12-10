@@ -1,5 +1,5 @@
 //! B6: paired real ecological clocks, with and without the active spatial gate.
-use spider_brain::{Kind, Temperament};
+use spider_brain::{Action, Kind, Phase, Temperament};
 use spider_bridge::{
     brain_host::{BrainHost, ScreenStimulus},
     eco_host::EcoSession,
@@ -7,9 +7,9 @@ use spider_bridge::{
     CanonVec2, CanonicalSpecies, Scale, ScreenRect, ScreenVec2,
 };
 use spider_core::Vec2;
-use spider_eco::{Eco, EcoConfig};
+use spider_eco::{Eco, EcoConfig, EcoEvent};
 use spider_world::{Rect, Window, WorldConfig};
-use std::{fs, io::Write, path::Path, time::Instant};
+use std::{collections::VecDeque, fs, io::Write, path::Path, time::Instant};
 
 fn fixture(root: &Path, temperament: &str, seed: u64, spatial: bool) -> Result<EcoSession, String> {
     let species = CanonicalSpecies::load(&root.join("species/generic.ron"))?;
@@ -97,6 +97,7 @@ fn timing(samples: &mut [f64]) -> (f64, f64, f64) {
 
 fn run(
     root: &Path,
+    out: &Path,
     name: &str,
     ticks: u64,
     seed: u64,
@@ -109,6 +110,18 @@ fn run(
     let mut pending = None;
     let mut captures = 0_u64;
     let mut tick = 0;
+    let mut hunt = 0_u64;
+    let mut strike = 0_u64;
+    let mut requests = 0_u64;
+    let mut spawned = 0_u64;
+    let mut landed_ticks = 0_u64;
+    let mut min_planar = f64::INFINITY;
+    let mut trace = VecDeque::with_capacity(120);
+    let mut coverage = std::io::BufWriter::new(
+        fs::File::create(out.join(format!("{name}-coverage.csv"))).map_err(|e| e.to_string())?,
+    );
+    writeln!(coverage, "tick,hunt_ticks,strike_ticks,capture_requests,spawned,landed_prey_ticks,captures,min_planar_gap,margin_interventions,margin_stops,margin_preview_ticks,max_stop_streak")
+        .map_err(|e| e.to_string())?;
     while tick < ticks || (tick == ticks && pending.is_some()) {
         let stimuli = external(tick);
         let hour = ((12 + tick / 216_000) % 24) as u8;
@@ -116,15 +129,33 @@ fn run(
         let start = Instant::now();
         let a = legacy
             .tick(&stimuli, &[], hour, quiet, false)
-            .map_err(|e| format!("legacy {name} tick {tick}: {e}"))?;
+            .map_err(|e| {
+                let history = trace.iter().cloned().collect::<Vec<String>>().join("\n");
+                let path = out.join(format!("{name}-last120.log"));
+                let evidence = fs::write(path, history);
+                format!("legacy {name} tick {tick}: {e}; history={evidence:?}")
+            })?;
         base_time.push(start.elapsed().as_secs_f64() * 1000.0);
         let start = Instant::now();
         let b = active
             .tick(&stimuli, &[], hour, quiet, false)
-            .map_err(|e| format!("spatial {name} tick {tick}: {e}"))?;
+            .map_err(|e| {
+                let history = trace.iter().cloned().collect::<Vec<String>>().join("\n");
+                let path = out.join(format!("{name}-last120.log"));
+                let evidence = fs::write(path, history);
+                format!("spatial {name} tick {tick}: {e}; history={evidence:?}")
+            })?;
         spatial_time.push(start.elapsed().as_secs_f64() * 1000.0);
         let guard = active.host().spatial().ok_or("missing active guard")?;
-        let paired = a.brain.decision == b.brain.decision
+        let margin = active.host().margin_stats().ok_or("missing planar guard")?;
+        if trace.len() == 120 {
+            trace.pop_front();
+        }
+        trace.push_back(format!("tick={} body={:?} action={:?} phase={:?} goal={:?} control={:?} gap={:.12} margin={margin:?}",
+            tick + 1, b.brain.runtime.frame.body, b.brain.decision.action, b.brain.decision.phase,
+            b.brain.decision.goal, b.brain.runtime.control, b.brain.min_clearance));
+        let paired = legacy.host().margin_stats() == Some(margin)
+            && a.brain.decision == b.brain.decision
             && a.brain.runtime.frame == b.brain.runtime.frame
             && a.brain.runtime.control == b.brain.runtime.control
             && a.brain.runtime.support_transferred == b.brain.runtime.support_transferred
@@ -158,7 +189,19 @@ fn run(
         }
         pending = b.confirmed;
         captures += u64::from(pending.is_some());
+        hunt += u64::from(b.brain.decision.action == Action::Hunt);
+        strike += u64::from(b.brain.decision.phase == Phase::Strike);
+        requests += u64::from(b.brain.decision.capture.is_some());
+        spawned += b.events.iter().filter(|e| matches!(e, EcoEvent::Spawned(..))).count() as u64;
+        landed_ticks += u64::from(active.ecology().prey().iter().any(|p| p.landed()));
+        min_planar = min_planar.min(b.brain.min_clearance);
         tick += 1;
+        if tick.is_multiple_of(3600) || tick >= ticks {
+            writeln!(coverage, "{tick},{hunt},{strike},{requests},{spawned},{landed_ticks},{captures},{min_planar:.9},{},{},{},{}",
+                margin.interventions, margin.stop_interventions, margin.preview_ticks, margin.max_stop_streak)
+                .map_err(|e| e.to_string())?;
+            coverage.flush().map_err(|e| e.to_string())?;
+        }
     }
     if pending.is_some() || legacy.host().brain().save()? != active.host().brain().save()? {
         return Err(format!("{name}: pending capture or final brain mismatch"));
@@ -210,7 +253,7 @@ fn main() -> Result<(), String> {
     let mut passed = 0;
     let mut captures = 0;
     for &name in names {
-        match run(&root, name, seconds * 60, 17, &mut csv) {
+        match run(&root, out, name, seconds * 60, 17, &mut csv) {
             Ok(n) => {
                 passed += 1;
                 captures += n;
