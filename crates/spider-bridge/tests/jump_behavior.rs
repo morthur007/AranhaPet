@@ -170,3 +170,38 @@ fn no_jump_when_low_energy_or_no_valid_forward_goal() {
     assert!(matches!(out, BehaviorTick::Ground(_)));
     assert_eq!(host.stats().attempts,0);
 }
+
+#[test]
+fn no_jump_keeps_original_b6_frames_and_brain_decisions() {
+    let (mut base, _) = fixture(1100.0);
+    let (mut opt, _) = fixture(1100.0);
+    base.brain_mut().drives.energy = 0.1;
+    opt.brain_mut().drives.energy = 0.1;
+    let prey = fly(&base, 45.0);
+    let mut opt = JumpBrainHost::new(opt).expect("opt-in host");
+    for _ in 0..60 {
+        let a=base.tick_canonical(std::slice::from_ref(&prey),&[],12,false,false,None).expect("B6");
+        let b=opt.tick_canonical(std::slice::from_ref(&prey),&[],12,false,false,None).expect("opt-in");
+        let BehaviorTick::Ground(b)=b else {panic!("unexpected jump at low energy");};
+        assert_eq!(a.decision,b.decision);
+        assert_eq!(a.runtime.frame,b.runtime.frame);
+        assert_eq!(a.feedback,b.feedback);
+    }
+    assert_eq!(base.brain().save().expect("save"),opt.brain().save().expect("save"));
+    assert_eq!(opt.stats().attempts,0);
+}
+
+#[test]
+fn rejected_preload_near_vertex_falls_back_to_ground_without_jump() {
+    let (ground, _) = fixture(900.1);
+    let prey = fly(&ground, 45.0);
+    let mut host = JumpBrainHost::new(ground).expect("host");
+    let out = host.tick_canonical(&[prey], &[], 12, false, false, None).expect("fallback");
+    let BehaviorTick::Ground(g) = out else { panic!("preload crossed the initial rail vertex"); };
+    assert_eq!(g.decision.action, Action::Hunt);
+    assert!(g.min_clearance >= 8.0);
+    assert_eq!(host.stats().attempts, 1);
+    assert_eq!(host.stats().rejected, 1);
+    assert!(host.last_rejection().is_some());
+    assert_eq!(host.clock(), 1);
+}
