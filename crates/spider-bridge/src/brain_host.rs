@@ -733,7 +733,8 @@ impl BrainHost {
             urgent,
             quiet,
         };
-        self.brain.tick_with_capture_permission(&percept, allow_capture)
+        self.brain
+            .tick_with_capture_permission(&percept, allow_capture)
     }
 
     fn finish_ground(

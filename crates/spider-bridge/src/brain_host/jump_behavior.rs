@@ -5,8 +5,13 @@ use crate::{
     canonical_reach,
     jump_runtime::{GroundParts, JumpRuntime, JumpTick, Tick},
 };
-use spider_brain::{Action, Brain, Decision, Feedback, Goal, Kind, Pace, Percept, Phase, Point, Pose, Stimulus};
-use spider_core::{biomechanics::{jump::dynamics::SpringEvidence, Frame3D}, Vec2};
+use spider_brain::{
+    Action, Brain, Decision, Feedback, Goal, Kind, Pace, Percept, Phase, Point, Pose, Stimulus,
+};
+use spider_core::{
+    biomechanics::{jump::dynamics::SpringEvidence, Frame3D},
+    Vec2,
+};
 use spider_runtime::WorldInput;
 use spider_world::{invariants::check_no_support_flapping, NavCommand, World};
 
@@ -93,7 +98,9 @@ impl JumpBrainHost {
     }
 
     pub fn clock(&self) -> u64 {
-        self.active.as_ref().map_or(self.ground.sim.tick, JumpRuntime::clock)
+        self.active
+            .as_ref()
+            .map_or(self.ground.sim.tick, JumpRuntime::clock)
     }
     pub fn jumping(&self) -> bool {
         self.active.is_some()
@@ -102,7 +109,9 @@ impl JumpBrainHost {
         &self.ground.brain
     }
     pub fn world(&self) -> &World {
-        self.active.as_ref().map_or(&self.ground.world, JumpRuntime::world)
+        self.active
+            .as_ref()
+            .map_or(&self.ground.world, JumpRuntime::world)
     }
     pub fn stats(&self) -> BehaviorJumpStats {
         self.stats
@@ -111,7 +120,9 @@ impl JumpBrainHost {
         self.last_rejection.as_deref()
     }
     pub fn pending_inputs(&self) -> &[WorldInput] {
-        self.active.as_ref().map_or(self.pending.as_slice(), JumpRuntime::pending_inputs)
+        self.active
+            .as_ref()
+            .map_or(self.pending.as_slice(), JumpRuntime::pending_inputs)
     }
     pub fn ground_host(&self) -> Option<&BrainHost> {
         (!self.jumping()).then_some(&self.ground)
@@ -131,7 +142,8 @@ impl JumpBrainHost {
         };
         let body = sample.pose.body;
         let anchors = &self.ground.species.envelope().anchors;
-        let transform = |p: (f64, f64)| Point::from(body.origin.xy() + Vec2::new(p.0, p.1).rotate(body.yaw));
+        let transform =
+            |p: (f64, f64)| Point::from(body.origin.xy() + Vec2::new(p.0, p.1).rotate(body.yaw));
         Pose {
             center: body.origin.xy().into(),
             heading: body.yaw,
@@ -143,7 +155,11 @@ impl JumpBrainHost {
 
     /// Only refine a real brain-selected forward goal. No new target or rail
     /// is invented, no movement is forced when the brain chooses Freeze/Hold.
-    fn proposal(&self, decision: &Decision, stimuli: &[Stimulus]) -> Option<(JumpCause, String, f64)> {
+    fn proposal(
+        &self,
+        decision: &Decision,
+        stimuli: &[Stimulus],
+    ) -> Option<(JumpCause, String, f64)> {
         if decision.capture.is_some()
             || self.ground.brain.drives.energy < MIN_ENERGY
             || self.clock() < self.retry_at
@@ -165,17 +181,47 @@ impl JumpBrainHost {
         match decision.action {
             Action::Hunt if decision.phase == Phase::Strike && !decision.reflex => {
                 let id = self.brain().target_id()?;
-                let prey = stimuli.iter().find(|p| p.id == id && p.kind == Kind::Fly && p.landed)?;
+                let prey = stimuli
+                    .iter()
+                    .find(|p| p.id == id && p.kind == Kind::Fly && p.landed)?;
                 // J2c only certifies a forward same-plane, same-rail landing.
                 // Do not chase moving ants with an open-loop ballistic plan.
                 if prey.vel.vec().len() > 1e-7 || !(20.0..=100.0).contains(&ahead) {
                     return None;
                 }
                 let radius = self.brain().temperament().capture_radius * canonical_reach();
-                if (pose.mouth.vec() + forward * ahead).dist(prey.pos.vec()) + RANGE_TOL > radius {
+
+                // Keep the prey ahead of the eyes even at maximum range error.
+                let eye_distance = (prey.pos.vec() - pose.eyes.vec()).dot(forward);
+                let desired = ahead.min(eye_distance) - RANGE_TOL - 2.0;
+
+                if !(20.0..=100.0).contains(&desired) {
                     return None;
                 }
-                Some((JumpCause::Hunt(id), rail.clone(), ahead))
+
+                // The complete landing tolerance must remain within capture reach.
+                if (pose.mouth.vec() + forward * desired).dist(prey.pos.vec()) + RANGE_TOL > radius
+                {
+                    return None;
+                }
+
+                // Check the worst-case forward landing against the visual field.
+                let eye_offset =
+                    prey.pos.vec() - (pose.eyes.vec() + forward * (desired + RANGE_TOL));
+
+                let fov = self
+                    .brain()
+                    .temperament()
+                    .senses
+                    .half_fov_deg
+                    .to_radians()
+                    .cos();
+
+                if eye_offset.normalized_or_zero().dot(forward) < fov {
+                    return None;
+                }
+
+                Some((JumpCause::Hunt(id), rail.clone(), desired))
             }
             Action::Flee if decision.reflex && *pace == Pace::Run => {
                 Some((JumpCause::Flee, rail.clone(), ahead.min(100.0)))
@@ -184,7 +230,12 @@ impl JumpBrainHost {
         }
     }
 
-    fn try_launch(&mut self, cause: JumpCause, rail: &str, desired: f64) -> Result<JumpLaunch, String> {
+    fn try_launch(
+        &mut self,
+        cause: JumpCause,
+        rail: &str,
+        desired: f64,
+    ) -> Result<JumpLaunch, String> {
         let h = &self.ground;
         let spatial = h.spatial.as_ref().ok_or("missing spatial host")?.clone();
         let mut motor = JumpRuntime::from_ground(
@@ -204,11 +255,23 @@ impl JumpBrainHost {
         motor.issue(NavCommand::Stop)?;
         let (_, evidence) = motor.begin_jump(rail, desired, RANGE_TOL)?;
         self.active = Some(motor);
-        Ok(JumpLaunch { cause, desired, evidence })
+        Ok(JumpLaunch {
+            cause,
+            desired,
+            evidence,
+        })
     }
 
-    fn jump_tick(&mut self, decision: Decision, changes: &[WorldInput], launch: Option<JumpLaunch>) -> Result<BehaviorTick, String> {
-        let active = self.active.as_mut().ok_or("missing active behaviour jump")?;
+    fn jump_tick(
+        &mut self,
+        decision: Decision,
+        changes: &[WorldInput],
+        launch: Option<JumpLaunch>,
+    ) -> Result<BehaviorTick, String> {
+        let active = self
+            .active
+            .as_mut()
+            .ok_or("missing active behaviour jump")?;
         let Tick::Jump(motion) = active.tick(changes)? else {
             return Err("unexpected ground frame in active behaviour jump".into());
         };
@@ -243,7 +306,11 @@ impl JumpBrainHost {
             support_released: motion.released_support,
             ..Feedback::default()
         };
-        Ok(BehaviorTick::Jump(Box::new(BehaviorJumpTick { decision, motion, launch })))
+        Ok(BehaviorTick::Jump(Box::new(BehaviorJumpTick {
+            decision,
+            motion,
+            launch,
+        })))
     }
 
     pub fn tick_canonical(
@@ -265,7 +332,15 @@ impl JumpBrainHost {
         result
     }
 
-    fn tick_inner(&mut self, stimuli: &[Stimulus], changes: &[WorldInput], hour: u8, quiet: bool, urgent: bool, captured: Option<u64>) -> Result<BehaviorTick, String> {
+    fn tick_inner(
+        &mut self,
+        stimuli: &[Stimulus],
+        changes: &[WorldInput],
+        hour: u8,
+        quiet: bool,
+        urgent: bool,
+        captured: Option<u64>,
+    ) -> Result<BehaviorTick, String> {
         if self.jumping() {
             if captured.is_some() {
                 return Err("capture acknowledgement during jump".into());
@@ -282,14 +357,29 @@ impl JumpBrainHost {
             };
             // Decisions and drives keep their clock. No ground route or
             // pending capture is executed until the complete landing.
-            let decision = self.ground.brain.tick_with_capture_permission(&percept, false)?;
+            let decision = self
+                .ground
+                .brain
+                .tick_with_capture_permission(&percept, false)?;
             return self.jump_tick(decision, changes, None);
         }
         let mut batch = self.pending.clone();
         batch.extend_from_slice(changes);
-        let held = self.ground.spatial.as_ref().is_some_and(|g| g.policy().latched());
+        let held = self
+            .ground
+            .spatial
+            .as_ref()
+            .is_some_and(|g| g.policy().latched());
         let allow_capture = batch.is_empty() && !held;
-        let decision = self.ground.decide_ground(stimuli, &batch, hour, quiet, urgent || self.refresh, captured, allow_capture)?;
+        let decision = self.ground.decide_ground(
+            stimuli,
+            &batch,
+            hour,
+            quiet,
+            urgent || self.refresh,
+            captured,
+            allow_capture,
+        )?;
         self.refresh = false;
         if allow_capture && !quiet {
             if let Some((cause, rail, desired)) = self.proposal(&decision, stimuli) {
