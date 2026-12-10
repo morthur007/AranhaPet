@@ -10,7 +10,7 @@ use spider_core::{
     vec3::Vec3,
     FrameReport, Simulation, Vec2,
 };
-use spider_world::{Rect, World};
+use spider_world::{continuous::ContinuousWorld, Rect, World};
 
 const TOL: f64 = 1e-7;
 // Circumscribes both B6 body ellipsoids, including the displaced abdomen.
@@ -54,12 +54,53 @@ pub fn check_world(plan: &JumpPlan, world: &World, rail_id: &str) -> Result<(), 
     {
         return Err("jump requires a single visible straight rail span".into());
     }
+    check_physical(plan, world.screen, world.safe_zone, world.r_max)
+}
+
+/// H1.5 offline geometry gate for the continuous ground. Every existing
+/// sampled body/capsule and settled endpoint constraint is retained; only
+/// the legacy topological rail requirement is absent. No motor or clock is
+/// advanced here. Core IK/dynamics must already have produced the plan.
+pub fn check_continuous_world(plan: &JumpPlan, world: ContinuousWorld) -> Result<(), String> {
+    check_physical(
+        plan,
+        world.screen(),
+        world.safe_zone(),
+        world.envelope().foot_reach(),
+    )?;
+    if plan
+        .samples
+        .iter()
+        .any(|s| !world.contains_center(xy(s.pose.body.origin)))
+    {
+        return Err("jump center outside continuous domain".into());
+    }
+    for f in [
+        &plan.samples[0].pose,
+        &plan.samples[plan.samples.len() - 1].pose,
+    ] {
+        if f.legs
+            .iter()
+            .any(|leg| !world.contains_foot(xy(f.body.origin), xy(leg.target)))
+        {
+            return Err("jump endpoint foot outside continuous domain".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_physical(
+    plan: &JumpPlan,
+    screen: Rect,
+    safe_zone: Rect,
+    r_max: f64,
+) -> Result<(), String> {
+    let first = &plan.samples.first().ok_or("empty jump")?.pose;
+    let last = &plan.samples.last().ok_or("empty jump")?.pose;
     for sample in &plan.samples {
         let f = &sample.pose;
         let center = xy(f.body.origin);
-        if !world.safe_zone.contains(center)
-            || !inside_with_radius(world.screen, center, BODY_RADIUS)
-        {
+        if !safe_zone.contains(center) || !inside_with_radius(screen, center, BODY_RADIUS) {
             return Err(format!(
                 "jump body outside screen/safe zone substep {}",
                 f.tick
@@ -73,7 +114,7 @@ pub fn check_world(plan: &JumpPlan, world: &World, rail_id: &str) -> Result<(), 
             for (i, segment) in g.joints.windows(2).enumerate() {
                 if segment
                     .iter()
-                    .any(|p| !inside_with_radius(world.screen, xy(*p), leg.anatomy.radii[i]))
+                    .any(|p| !inside_with_radius(screen, xy(*p), leg.anatomy.radii[i]))
                 {
                     return Err(format!(
                         "jump capsule outside screen {}:{i} substep {}",
@@ -88,7 +129,7 @@ pub fn check_world(plan: &JumpPlan, world: &World, rail_id: &str) -> Result<(), 
             || f.legs.iter().any(|leg| {
                 !leg.stance
                     || leg.target.z.abs() > TOL
-                    || xy(leg.target).dist(xy(f.body.origin)) > world.r_max
+                    || xy(leg.target).dist(xy(f.body.origin)) > r_max
             })
         {
             return Err("jump endpoint outside settled planar envelope".into());
