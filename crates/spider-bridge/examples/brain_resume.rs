@@ -19,7 +19,13 @@ use std::{
     time::Instant,
 };
 
-fn fixture(root: &Path, name: &str, seed: u64, cost: f64) -> Result<JumpEcoSession, String> {
+fn fixture(
+    root: &Path,
+    name: &str,
+    seed: u64,
+    cost: f64,
+    deliberate: bool,
+) -> Result<JumpEcoSession, String> {
     let species = CanonicalSpecies::load(&root.join("species/generic.ron"))?;
     let scale = Scale::new(
         0.4,
@@ -63,11 +69,13 @@ fn fixture(root: &Path, name: &str, seed: u64, cost: f64) -> Result<JumpEcoSessi
         )?,
         seed,
     )?;
-    JumpEcoSession::new(
-        JumpBrainHost::new(host)?.with_jump_energy_cost(cost)?,
-        eco,
-        scale,
-    )
+    let host = JumpBrainHost::new(host)?.with_jump_energy_cost(cost)?;
+    let host = if deliberate {
+        host.with_deliberate_hunt()?
+    } else {
+        host
+    };
+    JumpEcoSession::new(host, eco, scale)
 }
 
 fn external(tick: u64) -> Vec<ScreenStimulus> {
@@ -119,9 +127,10 @@ fn run(
     seed: u64,
     cost: f64,
     ticks: u64,
+    deliberate: bool,
 ) -> Result<(), String> {
-    let mut a = fixture(root, name, seed, cost)?;
-    let mut b = fixture(root, name, seed, cost)?;
+    let mut a = fixture(root, name, seed, cost, deliberate)?;
+    let mut b = fixture(root, name, seed, cost, deliberate)?;
     let mut trace = BufWriter::new(
         fs::File::create(out.join(format!("{name}-{seed}.csv"))).map_err(|e| e.to_string())?,
     );
@@ -161,6 +170,8 @@ fn run(
             && a.host().brain().tracks == b.host().brain().tracks
             && a.host().brain().visits == b.host().brain().visits
             && a.host().last_gate() == b.host().last_gate()
+            && a.host().preparing_hunt() == b.host().preparing_hunt()
+            && a.host().preparation_stats() == b.host().preparation_stats()
             && a.host().jump_energy_spent().to_bits() == b.host().jump_energy_spent().to_bits();
         let d = x.brain.decision();
         let drives = &a.host().brain().drives;
@@ -310,8 +321,18 @@ fn run(
     if a.host().brain().save()? != b.host().brain().save()? {
         return Err("final brain mismatch".into());
     }
+    let prep = a.host().preparation_stats();
+    if prep.started
+        != prep.launched
+            + prep.cancelled
+            + prep.timed_out
+            + prep.rejected
+            + u64::from(a.host().preparing_hunt().is_some())
+    {
+        return Err("hunt preparation accounting".into());
+    }
     println!(
-        "PASS {name}/{seed}: ticks={tick}, stats={:?}, spent={}",
+        "PASS {name}/{seed}: ticks={tick}, stats={:?}, spent={}, preparation={prep:?}",
         a.host().stats(),
         a.host().jump_energy_spent()
     );
@@ -337,15 +358,27 @@ fn main() -> Result<(), String> {
         .ok_or("cost")?
         .parse()
         .map_err(|_| "invalid cost")?;
-    if !(1..=3600).contains(&seconds) || args.next().is_some() {
-        return Err("invalid arguments".into());
+    let strategy = args.next().unwrap_or_else(|| "legacy".into());
+    if !(1..=3600).contains(&seconds)
+        || !matches!(strategy.as_str(), "legacy" | "deliberate")
+        || args.next().is_some()
+    {
+        return Err("invalid arguments (strategy: legacy|deliberate)".into());
     }
     let out = Path::new(&output);
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut failures = 0;
     for name in ["generic", "bold", "shy"] {
-        if let Err(e) = run(&root, out, name, seed, cost, seconds * 60) {
+        if let Err(e) = run(
+            &root,
+            out,
+            name,
+            seed,
+            cost,
+            seconds * 60,
+            strategy == "deliberate",
+        ) {
             eprintln!("FAIL {name}/{seed}: {e}");
             fs::write(out.join(format!("{name}-{seed}-error.txt")), e)
                 .map_err(|e| e.to_string())?;

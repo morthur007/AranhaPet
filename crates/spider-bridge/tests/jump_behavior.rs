@@ -364,6 +364,140 @@ fn jump_metabolic_cost_is_charged_once_on_admitted_launch() {
     }
 }
 
+fn approach_until_preparation() -> (JumpBrainHost, Stimulus) {
+    let (ground, _) = fixture(1100.0);
+    let prey = fly(&ground, 80.0);
+    let mut host = JumpBrainHost::new(ground)
+        .expect("host")
+        .with_jump_energy_cost(1.0)
+        .expect("cost")
+        .with_deliberate_hunt()
+        .expect("deliberate hunt");
+    let mut moved = false;
+    for _ in 0..240 {
+        let out = host
+            .tick_canonical(std::slice::from_ref(&prey), &[], 12, false, false, None)
+            .expect("approach");
+        let BehaviorTick::Ground(g) = out else {
+            panic!("jump before deliberate preparation");
+        };
+        moved |= g.runtime.frame.body.vel.abs() > 1.0;
+        if host.last_gate() == spider_bridge::brain_host::jump_behavior::JumpGate::PreparingHunt {
+            assert!(moved, "preparation must interrupt real movement");
+            assert_eq!(g.decision.action, Action::Hunt);
+            assert_eq!(g.decision.goal, spider_brain::Goal::Hold);
+            assert!(g.decision.capture.is_none());
+            assert_eq!(host.preparation_stats().started, 1);
+            assert_eq!(host.stats().attempts, 0);
+            assert_eq!(host.jump_energy_spent(), 0.0);
+            return (host, prey);
+        }
+    }
+    panic!("no preparation: {:?}", host.last_gate());
+}
+
+#[test]
+fn moving_hunter_prepares_then_launches_and_captures() {
+    let (mut host, prey) = approach_until_preparation();
+    let mut landed = false;
+    let mut ack = None;
+    for _ in 0..240 {
+        let stimuli = if ack.is_some() {
+            &[][..]
+        } else {
+            std::slice::from_ref(&prey)
+        };
+        let before_hunger = host.brain().drives.hunger;
+        let out = host
+            .tick_canonical(stimuli, &[], 12, false, false, ack)
+            .expect("hunt");
+        if ack.is_some() {
+            assert!(landed);
+            assert!(host.brain().drives.hunger < before_hunger);
+            assert_eq!(host.preparation_stats().launched, 1);
+            assert_eq!(host.stats().hunts, 1);
+            assert!(host.jump_energy_spent() > 0.0);
+            return;
+        }
+        match out {
+            BehaviorTick::Jump(j) => {
+                assert!(j.decision.capture.is_none());
+                landed |= j.motion.landed;
+            }
+            BehaviorTick::Ground(g) => {
+                if g.decision.capture.is_some() {
+                    assert!(landed, "capture before prepared jump landed");
+                    ack = g.decision.capture;
+                    assert_eq!(ack, Some(prey.id));
+                }
+            }
+        }
+    }
+    panic!(
+        "no capture: {:?}, {:?}",
+        host.preparation_stats(),
+        host.last_rejection()
+    );
+}
+
+#[test]
+fn preparation_aborts_if_fly_takes_off() {
+    let (mut host, mut prey) = approach_until_preparation();
+    prey.landed = false;
+    let out = host
+        .tick_canonical(&[prey], &[], 12, false, false, None)
+        .expect("takeoff");
+    assert!(matches!(out, BehaviorTick::Ground(_)));
+    assert!(out.decision().capture.is_none());
+    assert!(host.preparing_hunt().is_none());
+    assert_eq!(host.preparation_stats().cancelled, 1);
+    assert_eq!(host.stats().attempts, 0);
+    assert_eq!(host.jump_energy_spent(), 0.0);
+}
+
+#[test]
+fn preparation_yields_to_quiet_without_charging_energy() {
+    let (mut host, prey) = approach_until_preparation();
+    let out = host
+        .tick_canonical(&[prey], &[], 12, true, true, None)
+        .expect("quiet");
+    assert!(matches!(out, BehaviorTick::Ground(_)));
+    assert_eq!(out.decision().action, Action::Rest);
+    assert!(host.preparing_hunt().is_none());
+    assert_eq!(host.preparation_stats().cancelled, 1);
+    assert_eq!(host.stats().attempts, 0);
+    assert_eq!(host.jump_energy_spent(), 0.0);
+}
+
+#[test]
+fn preparation_yields_to_reflex() {
+    let (mut host, prey) = approach_until_preparation();
+    let p = host.pose();
+    let threat = Stimulus {
+        id: 7,
+        kind: Kind::Vibration,
+        pos: Point::from(p.center.vec() - Vec2::from_angle(p.heading) * 50.0),
+        vel: Point::default(),
+        intensity: 1.0,
+        novelty: 1.0,
+        age: 0.0,
+        size: 0.0,
+        landed: false,
+    };
+    let out = host
+        .tick_canonical(&[prey, threat], &[], 12, false, true, None)
+        .expect("reflex");
+    assert!(out.decision().reflex);
+    assert!(matches!(
+        out.decision().action,
+        Action::Flee | Action::Freeze
+    ));
+    assert!(out.decision().capture.is_none());
+    assert!(host.preparing_hunt().is_none());
+    assert_eq!(host.preparation_stats().cancelled, 1);
+    assert_eq!(host.stats().hunts, 0);
+}
+
 #[test]
 fn rejected_preflight_does_not_charge_energy() {
     let (ground, _) = fixture(900.1);

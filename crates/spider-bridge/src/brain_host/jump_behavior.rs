@@ -18,6 +18,9 @@ use spider_world::{invariants::check_no_support_flapping, NavCommand, World};
 const MIN_ENERGY: f64 = 0.25;
 const RETRY_TICKS: u64 = 120;
 const RANGE_TOL: f64 = 5.0;
+// Behavioural deadline, not a motor safety tolerance. Use the existing
+// two-second retry interval to bound time spent waiting for settled feet.
+const HUNT_PREPARATION_TICKS: u64 = RETRY_TICKS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JumpCause {
@@ -82,6 +85,19 @@ pub struct JumpBrainHost {
     jump_energy_seconds: f64,
     jump_energy_spent: f64,
     last_gate: JumpGate,
+    deliberate_hunt: bool,
+    hunt_preparation: Option<(u64, u64)>,
+    hunt_retry_at: u64,
+    preparation_stats: HuntPreparationStats,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HuntPreparationStats {
+    pub started: u64,
+    pub launched: u64,
+    pub cancelled: u64,
+    pub timed_out: u64,
+    pub rejected: u64,
 }
 
 /// First veto in the actual proposal path; not a speculative second planner.
@@ -104,6 +120,7 @@ pub enum JumpGate {
     CaptureGeometry,
     FieldOfView,
     PreflightRejected,
+    PreparingHunt,
     Launched,
 }
 
@@ -123,6 +140,10 @@ impl JumpBrainHost {
             jump_energy_seconds: 0.0,
             jump_energy_spent: 0.0,
             last_gate: JumpGate::NotEvaluated,
+            deliberate_hunt: false,
+            hunt_preparation: None,
+            hunt_retry_at: 0,
+            preparation_stats: HuntPreparationStats::default(),
         })
     }
 
@@ -134,6 +155,24 @@ impl JumpBrainHost {
         }
         self.jump_energy_seconds = seconds;
         Ok(self)
+    }
+
+    /// Opt-in strategy; the legacy J2d path is unchanged by default.
+    pub fn with_deliberate_hunt(mut self) -> Result<Self, String> {
+        if self.clock() != 0 {
+            return Err("deliberate hunt requires a fresh host".into());
+        }
+        self.deliberate_hunt = true;
+        Ok(self)
+    }
+
+    pub fn preparation_stats(&self) -> HuntPreparationStats {
+        self.preparation_stats
+    }
+
+    /// Target identity and the tick at which intentional braking began.
+    pub fn preparing_hunt(&self) -> Option<(u64, u64)> {
+        self.hunt_preparation
     }
 
     pub fn jump_energy_spent(&self) -> f64 {
@@ -217,6 +256,7 @@ impl JumpBrainHost {
         &self,
         decision: &Decision,
         stimuli: &[Stimulus],
+        require_stopped: bool,
     ) -> Result<(JumpCause, String, f64), JumpGate> {
         if decision.capture.is_some() {
             return Err(JumpGate::CapturePending);
@@ -227,7 +267,7 @@ impl JumpBrainHost {
         if self.clock() < self.retry_at {
             return Err(JumpGate::Cooldown);
         }
-        if !self.ground.runtime.body_status(&self.ground.sim).stopped {
+        if require_stopped && !self.ground.runtime.body_status(&self.ground.sim).stopped {
             return Err(JumpGate::NotStopped);
         }
         let Goal::GoTo { rail, s, pace, .. } = &decision.goal else {
@@ -247,6 +287,9 @@ impl JumpBrainHost {
         }
         match decision.action {
             Action::Hunt if decision.phase == Phase::Strike && !decision.reflex => {
+                if self.clock() < self.hunt_retry_at {
+                    return Err(JumpGate::Cooldown);
+                }
                 let id = self.brain().target_id().ok_or(JumpGate::NoLandedFly)?;
                 let prey = stimuli
                     .iter()
@@ -296,6 +339,53 @@ impl JumpBrainHost {
             }
             _ => Err(JumpGate::NotAction),
         }
+    }
+
+    /// Decide whether to request Hold instead of executing the current Hunt
+    /// goal. Only the stopped predicate is omitted in the proposal preview;
+    /// all geometry, energy, identity and cooldown checks still apply.
+    /// The expensive real preflight is never called while moving.
+    fn prepare_hunt(&mut self, decision: &Decision, stimuli: &[Stimulus], available: bool) -> bool {
+        if !self.deliberate_hunt {
+            return false;
+        }
+        let tick = self.clock();
+        let stopped = self.ground.runtime.body_status(&self.ground.sim).stopped;
+        let eligible = if available
+            && decision.action == Action::Hunt
+            && decision.phase == Phase::Strike
+            && !decision.reflex
+            && (!stopped || self.hunt_preparation.is_some())
+        {
+            match self.proposal(decision, stimuli, false) {
+                Ok((JumpCause::Hunt(id), _, _)) => Some(id),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((id, since)) = self.hunt_preparation {
+            let expired = tick - since >= HUNT_PREPARATION_TICKS;
+            if expired || eligible != Some(id) {
+                self.hunt_preparation = None;
+                self.hunt_retry_at = tick.saturating_add(RETRY_TICKS);
+                if expired {
+                    self.preparation_stats.timed_out += 1;
+                } else {
+                    self.preparation_stats.cancelled += 1;
+                }
+                return false;
+            }
+            // Keep the target latched until the stopped predicate is observed.
+            // At that point the ordinary proposal/preflight path runs below.
+            return !stopped;
+        }
+        if let Some(id) = eligible {
+            self.hunt_preparation = Some((id, tick));
+            self.preparation_stats.started += 1;
+            return true;
+        }
+        false
     }
 
     fn try_launch(
@@ -458,13 +548,27 @@ impl JumpBrainHost {
         )?;
         self.refresh = false;
         self.last_gate = JumpGate::QuietOrWorld;
+        if self.prepare_hunt(&decision, stimuli, allow_capture && !quiet) {
+            // The brain keeps its target and phase. This output is the actual
+            // motor goal, not an invented arrival or a second decision tick.
+            let mut braking = decision;
+            braking.goal = Goal::Hold;
+            self.last_gate = JumpGate::PreparingHunt;
+            let ground = self.ground.finish_ground(braking, &batch)?;
+            self.pending.clear();
+            return Ok(BehaviorTick::Ground(Box::new(ground)));
+        }
         if allow_capture && !quiet {
-            match self.proposal(&decision, stimuli) {
+            match self.proposal(&decision, stimuli, true) {
                 Ok((cause, rail, desired)) => {
                     self.stats.attempts += 1;
                     self.retry_at = self.clock().saturating_add(RETRY_TICKS);
+                    let prepared = self.hunt_preparation.take().is_some();
                     match self.try_launch(cause, &rail, desired) {
                         Ok(launch) => {
+                            if prepared {
+                                self.preparation_stats.launched += 1;
+                            }
                             match cause {
                                 JumpCause::Hunt(_) => self.stats.hunts += 1,
                                 JumpCause::Flee => self.stats.escapes += 1,
@@ -479,6 +583,9 @@ impl JumpBrainHost {
                             return Ok(output);
                         }
                         Err(e) => {
+                            if prepared {
+                                self.preparation_stats.rejected += 1;
+                            }
                             self.stats.rejected += 1;
                             self.last_rejection = Some(e);
                             self.last_gate = JumpGate::PreflightRejected;

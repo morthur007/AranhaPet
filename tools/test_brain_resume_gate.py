@@ -58,4 +58,23 @@ class GateTests(unittest.TestCase):
             self.assertIn(f'A-B-A {edge}',result['errors'])
             self.assertEqual(result['scheduled_quiet_interruptions'],[])
 
+    def test_deliberate_preparation_requires_hold_and_target(self):
+        r=self.row() | dict(action='Hunt', phase='Strike', goal='Hold', target='4294967296', jump_gate='PreparingHunt')
+        self.assertEqual(check([r],1)['errors'],[])
+        for field,value in [('action','Explore'),('phase','Stalk'),('goal','GoTo'),('target','')]:
+            with self.assertRaisesRegex(ValueError,'invalid deliberate preparation'):
+                check([r | {field:value}],1)
+
+    def test_deliberate_preparation_is_bounded_and_identity_is_stable(self):
+        def trace(n, change=False):
+            energy=.85; hunger=.45
+            for i in range(n):
+                energy-=.0001/60; hunger+=.0002/60
+                yield self.row() | dict(tick=str(i), action='Hunt', phase='Strike', goal='Hold', target='4294967297' if change and i else '4294967296', jump_gate='PreparingHunt', energy=str(energy), hunger=str(hunger))
+        self.assertEqual(check(trace(120),120)['errors'],[])
+        with self.assertRaisesRegex(ValueError,'preparation deadline'):
+            check(trace(121),121)
+        with self.assertRaisesRegex(ValueError,'target identity'):
+            check(trace(2,True),2)
+
 if __name__=='__main__':unittest.main()

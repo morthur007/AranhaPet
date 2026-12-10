@@ -9,7 +9,7 @@ from pathlib import Path
 
 ACTIONS = ('Rest','Explore','Observe','Hunt','Flee','Freeze','Investigate','Groom')
 DRIVES = ('hunger','energy','fear','curiosity','boredom','alertness','shelter_need','silk')
-GATES = ('Active','QuietOrWorld','CapturePending','LowEnergy','Cooldown','NotStopped','NotGoal','MissingRail','NotForward','NotAction','NoLandedFly','MovingOrRange','LandingRange','CaptureGeometry','FieldOfView','PreflightRejected','Launched')
+GATES = ('Active','QuietOrWorld','CapturePending','LowEnergy','Cooldown','NotStopped','NotGoal','MissingRail','NotForward','NotAction','NoLandedFly','MovingOrRange','LandingRange','CaptureGeometry','FieldOfView','PreflightRejected','PreparingHunt','Launched')
 
 def scheduled_quiet_interrupt(tick, row):
     # brain_resume.rs: quiet = tick % 7200 >= 6000. Only exempt the
@@ -30,7 +30,7 @@ def check(rows, ticks, full=False, cost=1.0):
     quiet_interruptions=[]
     # Association is observational: a capture after a hunt landing of same ID
     # within 2 seconds; not a claim that the jump caused the capture.
-    recent_hunt=None; postjump=0
+    recent_hunt=None; postjump=0; preparation_ticks=0
     for i,r in enumerate(rows):
         n=i+1
         if int(r['tick'])!=i or None in r or any(v is None for v in r.values()): raise ValueError(f'bad row {i}')
@@ -40,6 +40,14 @@ def check(rows, ticks, full=False, cost=1.0):
         if r['paired']!='true' or r['blocked']!='false' or r['request']!=r['confirmed']: raise ValueError(f'paired/route/capture {i}')
         if any(r[k] not in ('true','false') for k in ('stopped','reflex','landed')): raise ValueError(f'boolean {i}')
         if r['reflex']=='true' and r['action'] not in ('Flee','Freeze'): raise ValueError(f'reflex {i}')
+        if r['jump_gate']=='PreparingHunt':
+            if r['mode']!='ground' or r['action']!='Hunt' or r['phase']!='Strike' or r['goal']!='Hold' or r['reflex']!='false' or r['request'] or not r['target']:
+                raise ValueError(f'invalid deliberate preparation {i}')
+            preparation_ticks+=1
+            if preparation_ticks>120 or (preparation_ticks>1 and previous['target']!=r['target']):
+                raise ValueError(f'preparation deadline or target identity {i}')
+        else:
+            preparation_ticks=0
         if r['mode']=='ground':
             if active is not None or r['launch'] or r['landed']=='true' or abs(v['speed'])>200+1e-9 or not math.isfinite(float(r['clearance'])) or float(r['clearance'])<8: raise ValueError(f'ground contract {i}')
             ground_min=min(ground_min,float(r['clearance']))
