@@ -1,4 +1,6 @@
 //! The sole physical-to-canonical adapter for autonomous prey.
+
+pub mod jumping;
 use crate::{
     brain_host::{BrainHost, BrainTick, ScreenStimulus},
     canonical_reach, CanonVec2, Scale, ScreenVec2, ScreenWorldInput,

@@ -1,0 +1,172 @@
+use spider_brain::{Action, Kind, Point, Stimulus, Temperament};
+use spider_bridge::{
+    brain_host::{jump_behavior::{BehaviorTick, JumpBrainHost, JumpCause}, BrainHost},
+    eco_host::{habitat_from_world, jumping::JumpEcoSession},
+    spatial_audit::AuditLimits, CanonVec2, CanonicalSpecies, Scale, ScreenRect, ScreenVec2,
+};
+use spider_core::{biomechanics::jump::JumpPhase, Vec2};
+use spider_eco::{Eco, EcoConfig, EcoEvent, PreyKind};
+use spider_runtime::WorldInput;
+use spider_world::{Rect, Window, WorldConfig};
+use std::path::Path;
+
+fn fixture(x: f64) -> (BrainHost, Scale) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let species = CanonicalSpecies::load(&root.join("species/generic.ron")).expect("species");
+    let scale = Scale::new(0.4, ScreenVec2::new(0.0, 0.0), 1.0, ScreenRect {
+        min: ScreenVec2::new(0.0, 0.0), max: ScreenVec2::new(960.0, 720.0),
+    }, 10.0, species.envelope().extent()).expect("scale");
+    let mut host = BrainHost::new(species, WorldConfig {
+        screen: Rect::new(Vec2::ZERO, Vec2::new(2400.0, 1800.0)).expect("screen"),
+        windows: vec![Window { id: "main".into(), rect: Rect::new(Vec2::new(900.0, 700.0), Vec2::new(1900.0, 1100.0)).expect("window"), z: 1 }],
+        rail_offset: 0.0, margin_extra: 10.0,
+    }, CanonVec2::new(x, 700.0), 0.0,
+        Temperament::load(include_str!("../../../species/temperament/generic.ron")).expect("temperament"), 17).expect("host")
+        .with_spatial(&root.join("species/anatomy/generic.ron"), AuditLimits::load(&root.join("species/biomechanics/generic.ron")).expect("limits")).expect("spatial");
+    host.brain_mut().drives.hunger = 1.0;
+    (host, scale)
+}
+
+fn fly(host: &BrainHost, distance: f64) -> Stimulus {
+    Stimulus { id: 1, kind: Kind::Fly, pos: Point::new(host.pose().mouth.x + distance, host.pose().mouth.y), vel: Point::default(), intensity: 1.0, novelty: 1.0, age: 0.0, size: 20.0, landed: true }
+}
+
+#[test]
+fn stationary_target_bote_is_real_and_capture_waits_for_ground_tick() {
+    let (ground, _) = fixture(1100.0);
+    let prey = fly(&ground, 45.0);
+    let mut host = JumpBrainHost::new(ground).expect("jump host");
+    let mut launched = false;
+    let mut flew = false;
+    let mut landed = false;
+    let mut ack = None;
+    for tick in 0..180 {
+        let old_hunger = host.brain().drives.hunger;
+        let stimuli = if ack.is_some() { &[][..] } else { std::slice::from_ref(&prey) };
+        let out = host.tick_canonical(stimuli, &[], 12, false, false, ack).expect("behaviour tick");
+        assert_eq!(out.tick(), tick + 1);
+        assert_eq!(out.decision().tick, tick);
+        assert_eq!(host.clock(), tick + 1);
+        if ack.is_some() {
+            assert!(host.brain().drives.hunger < old_hunger);
+            assert!(launched && flew && landed);
+            assert_eq!(host.stats().hunts, 1);
+            return;
+        }
+        match &out {
+            BehaviorTick::Jump(j) => {
+                if let Some(launch) = j.launch {
+                    assert_eq!(launch.cause, JumpCause::Hunt(prey.id));
+                    assert_eq!(j.decision.action, Action::Hunt);
+                    launched = true;
+                }
+                assert!(j.decision.capture.is_none());
+                assert_eq!(j.motion.samples.len(), 16);
+                flew |= j.motion.samples.iter().any(|s| s.phase == JumpPhase::Flight);
+                landed |= j.motion.landed;
+            }
+            BehaviorTick::Ground(g) => {
+                assert!(g.min_clearance >= 8.0);
+                if g.decision.capture.is_some() {
+                    assert!(landed && launched);
+                    ack = g.decision.capture;
+                    assert_eq!(ack, Some(prey.id));
+                }
+            }
+        }
+    }
+    panic!("no postlanding capture: {:?}, {:?}", host.stats(), host.last_rejection());
+}
+
+fn eco_fixture(distance: f64) -> (JumpEcoSession, u64) {
+    let (host, scale) = fixture(1100.0);
+    let habitat = habitat_from_world(host.world(), scale).expect("habitat");
+    let x = (host.pose().mouth.x + distance) * 0.4;
+    let span = habitat.spans().iter().find(|s| {
+        let (ax, ay) = s.a.xy(); let (bx, by) = s.b.xy();
+        s.id.starts_with("window:main:") && (ay-280.0).abs()<1e-8 && (by-280.0).abs()<1e-8 && ax.min(bx)<=x && ax.max(bx)>=x
+    }).expect("top span");
+    let (ax, _) = span.a.xy(); let (bx, _) = span.b.xy();
+    let mut cfg = EcoConfig::load(include_str!("../../../species/ecology/generic.ron")).expect("eco config");
+    cfg.ant_spawn_per_s = 0.0; cfg.fly_spawn_per_s = 0.0;
+    let mut eco = Eco::new(cfg, 17).expect("eco");
+    let id = eco.introduce_on_span(&habitat, PreyKind::Fly, &span.id, (x-ax)/(bx-ax), 1).expect("fly");
+    (JumpEcoSession::new(JumpBrainHost::new(host).expect("host"), eco, scale).expect("session"), id)
+}
+
+#[test]
+fn real_fly_can_escape_and_clocks_do_not_pause() {
+    let (mut session, id) = eco_fixture(45.0);
+    let mut took_off = false;
+    let mut launched = false;
+    for tick in 0..120 {
+        let out = session.tick(&[], &[], 12, false, false).expect("eco tick");
+        assert_eq!(out.brain.tick(), tick+1);
+        assert_eq!(session.ecology().tick(), tick+1);
+        assert_eq!(session.host().clock(), tick+1);
+        if let BehaviorTick::Jump(j) = &out.brain {
+            launched |= j.launch.is_some();
+            assert!(out.confirmed.is_none() && out.acknowledged.is_none() && out.brain.decision().capture.is_none());
+            took_off |= out.events.contains(&EcoEvent::TookOff(id));
+            if j.motion.landed {
+                assert!(launched && took_off, "fly takeoff must remain active during the jump");
+                assert_eq!(session.host().stats().landings, 1);
+                assert!(session.host().ground_host().is_some());
+                return;
+            }
+        }
+    }
+    panic!("real ecological launch absent: {:?}, {:?}", session.host().stats(), session.host().last_rejection());
+}
+
+#[test]
+fn grounded_ecological_capture_has_same_physical_ack_contract() {
+    let (mut session, id) = eco_fixture(5.0);
+    let capture = session.tick(&[], &[], 12, false, false).expect("capture");
+    assert_eq!(capture.confirmed, Some(id));
+    let proof = capture.evidence.expect("pre-tick capture proof");
+    assert!(proof.landed && proof.distance_px <= proof.radius_px);
+    let hunger = session.host().brain().drives.hunger;
+    let ack = session.tick(&[], &[], 12, false, false).expect("ack");
+    assert_eq!(ack.acknowledged, Some(id));
+    assert!(session.host().brain().drives.hunger < hunger);
+    assert_eq!(session.host().stats().hunts, 0);
+}
+
+#[test]
+fn rear_vibration_selects_forward_escape_and_deferred_world_is_applied_after_landing() {
+    let (ground, _) = fixture(1100.0);
+    let vibration = Stimulus { id: 7, kind: Kind::Vibration, pos: Point::new(1000.0,700.0), vel: Point::default(), intensity: 1.0, novelty: 1.0, age: 0.0, size: 0.0, landed: false };
+    let mut host = JumpBrainHost::new(ground).expect("host");
+    let first = host.tick_canonical(&[vibration], &[], 12, false, true, None).expect("escape");
+    let BehaviorTick::Jump(first) = first else { panic!("expected brain-selected forward escape: {:?}", host.last_rejection()); };
+    assert_eq!(first.launch.expect("launch").cause, JumpCause::Flee);
+    assert_eq!(first.decision.action, Action::Flee);
+    let old_world = host.world().clone();
+    let change = WorldInput::Move { id: "main".into(), delta: Vec2::new(1.0,0.0) };
+    let mut pending = Some(change);
+    while host.jumping() {
+        let batch = pending.take().into_iter().collect::<Vec<_>>();
+        let out = host.tick_canonical(&[], &batch, 12, false, false, None).expect("jump");
+        assert!(matches!(out, BehaviorTick::Jump(_)));
+        assert_eq!(host.world(), &old_world);
+    }
+    assert_eq!(host.pending_inputs().len(),1);
+    let out = host.tick_canonical(&[], &[],12,false,false,None).expect("reconcile");
+    let BehaviorTick::Ground(g) = out else { panic!("pending world must be reconciled before new jump"); };
+    assert!(g.runtime.world_update.changed);
+    assert!(!g.runtime.world_update.carried);
+    assert!(host.pending_inputs().is_empty());
+    assert_ne!(host.world(), &old_world);
+}
+
+#[test]
+fn no_jump_when_low_energy_or_no_valid_forward_goal() {
+    let (mut ground, _) = fixture(1100.0);
+    ground.brain_mut().drives.energy = 0.2;
+    let prey = fly(&ground, 45.0);
+    let mut host = JumpBrainHost::new(ground).expect("host");
+    let out = host.tick_canonical(&[prey], &[], 12, false, false, None).expect("normal ground");
+    assert!(matches!(out, BehaviorTick::Ground(_)));
+    assert_eq!(host.stats().attempts,0);
+}
