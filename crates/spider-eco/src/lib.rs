@@ -1,5 +1,7 @@
 //! Deterministic prey ecology in physical desktop units. No dependency on the brain or motor.
 #![forbid(unsafe_code)]
+mod continuous;
+
 use serde::Deserialize;
 use spider_core::{rng::Pcg32, Vec2};
 use std::collections::BTreeSet;
@@ -51,6 +53,7 @@ pub struct Habitat {
     min: ScreenPoint,
     max: ScreenPoint,
     spans: Vec<Span>,
+    continuous: bool,
 }
 impl Habitat {
     pub fn new(min: ScreenPoint, max: ScreenPoint, mut spans: Vec<Span>) -> Result<Self, String> {
@@ -65,7 +68,12 @@ impl Habitat {
             return Err("invalid physical desktop bounds".into());
         }
         spans.sort_by(|a, b| a.id.cmp(&b.id));
-        let habitat = Self { min, max, spans };
+        let habitat = Self {
+            min,
+            max,
+            spans,
+            continuous: false,
+        };
         let mut ids = BTreeSet::new();
         for s in &habitat.spans {
             if s.id.is_empty()
@@ -80,10 +88,19 @@ impl Habitat {
         }
         Ok(habitat)
     }
+    /// The entire physical rectangle is ground, even with no visible spans.
+    pub fn continuous(min: ScreenPoint, max: ScreenPoint) -> Result<Self, String> {
+        let mut habitat = Self::new(min, max, Vec::new())?;
+        habitat.continuous = true;
+        Ok(habitat)
+    }
+    pub fn is_continuous(&self) -> bool {
+        self.continuous
+    }
     pub fn spans(&self) -> &[Span] {
         &self.spans
     }
-    fn contains(&self, p: ScreenPoint) -> bool {
+    pub fn contains(&self, p: ScreenPoint) -> bool {
         p.0.is_finite()
             && p.0.x >= self.min.0.x
             && p.0.x <= self.max.0.x
@@ -169,6 +186,23 @@ enum Mode {
         span: String,
         until: u64,
     },
+    GroundAnt {
+        direction: Vec2,
+    },
+    GroundFlying {
+        target: ScreenPoint,
+    },
+    GroundPerched {
+        until: u64,
+    },
+}
+impl Mode {
+    fn is_continuous(&self) -> bool {
+        matches!(
+            self,
+            Self::GroundAnt { .. } | Self::GroundFlying { .. } | Self::GroundPerched { .. }
+        )
+    }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prey {
@@ -182,7 +216,7 @@ pub struct Prey {
 }
 impl Prey {
     pub fn landed(&self) -> bool {
-        !matches!(self.mode, Mode::Flying { .. })
+        !matches!(self.mode, Mode::Flying { .. } | Mode::GroundFlying { .. })
     }
     pub fn age_s(&self, tick: u64) -> f64 {
         tick.saturating_sub(self.born) as f64 * DT
@@ -274,6 +308,7 @@ impl Eco {
         fraction: f64,
         direction: i8,
     ) -> Result<u64, String> {
+        self.check_habitat(habitat)?;
         if !(0.0..=1.0).contains(&fraction)
             || !matches!(direction, -1 | 1)
             || self.count(kind) >= self.capacity(kind)
@@ -313,6 +348,11 @@ impl Eco {
         )
     }
     fn choose_flight(&mut self, habitat: &Habitat) -> Mode {
+        if habitat.continuous {
+            return Mode::GroundFlying {
+                target: self.random_point(habitat),
+            };
+        }
         if habitat.spans.is_empty() {
             return Mode::Flying {
                 target: self.random_point(habitat),
@@ -327,6 +367,7 @@ impl Eco {
         }
     }
     pub fn introduce_fly(&mut self, habitat: &Habitat, point: ScreenPoint) -> Result<u64, String> {
+        self.check_habitat(habitat)?;
         if !habitat.contains(point) || self.count(PreyKind::Fly) >= self.capacity(PreyKind::Fly) {
             return Err("invalid fly introduction or population cap".into());
         }
@@ -431,6 +472,11 @@ impl Eco {
                     }
                 }
             }
+            mode @ (Mode::GroundAnt { .. }
+            | Mode::GroundFlying { .. }
+            | Mode::GroundPerched { .. }) => {
+                self.advance_ground(prey, habitat, spider, events, mode);
+            }
         }
         prey.velocity = ScreenPoint((prey.pos.0 - previous.0) * (1.0 / DT));
         true
@@ -444,6 +490,7 @@ impl Eco {
         {
             return Err("invalid ecological tick input".into());
         }
+        self.check_habitat(habitat)?;
         let mut events = Vec::new();
         let old = std::mem::take(&mut self.prey);
         for mut prey in old {
@@ -454,6 +501,16 @@ impl Eco {
         // A credit is capped at one while the population is full; no burst on capture.
         self.ants_credit = (self.ants_credit + self.config.ant_spawn_per_s * DT).min(1.0);
         self.flies_credit = (self.flies_credit + self.config.fly_spawn_per_s * DT).min(1.0);
+        if habitat.continuous
+            && self.ants_credit >= 1.0
+            && self.count(PreyKind::Ant) < self.capacity(PreyKind::Ant)
+        {
+            let point = self.random_point(habitat);
+            let heading = self.rng.range(0.0, std::f64::consts::TAU);
+            let id = self.introduce_on_ground(habitat, PreyKind::Ant, point, heading)?;
+            self.ants_credit = 0.0;
+            events.push(EcoEvent::Spawned(id, PreyKind::Ant));
+        }
         if self.ants_credit >= 1.0
             && self.count(PreyKind::Ant) < self.capacity(PreyKind::Ant)
             && !habitat.spans.is_empty()

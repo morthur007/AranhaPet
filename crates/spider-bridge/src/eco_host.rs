@@ -59,6 +59,33 @@ pub fn habitat_from_world(world: &World, scale: Scale) -> Result<Habitat, String
     )
 }
 
+/// Whole physical screen, not the inset for the spider center. The ecology
+/// retains pixel sizes/speeds regardless of the canonical spider scale.
+pub fn habitat_from_continuous(
+    world: spider_world::continuous::ContinuousWorld,
+    scale: Scale,
+) -> Result<Habitat, String> {
+    let screen = world.screen();
+    Habitat::continuous(point(scale, screen.min)?, point(scale, screen.max)?)
+}
+
+/// Read-only pre-motor observation for the future continuous brain host.
+pub fn spider_from_free(
+    runtime: &crate::free_runtime::FreeRuntime,
+    scale: Scale,
+) -> Result<Spider, String> {
+    let body = runtime.simulation().body;
+    let velocity = scale
+        .vector_to_screen(CanonVec2::from_core(body.vel_world()))
+        .map(eco_point)
+        .map_err(|e| e.to_string())?;
+    Ok(Spider {
+        center: point(scale, body.pos)?,
+        mouth: point(scale, runtime.mouth_position())?,
+        velocity,
+    })
+}
+
 pub fn prey_stimulus(eco: &Eco, prey: &Prey) -> ScreenStimulus {
     ScreenStimulus {
         id: prey.id,

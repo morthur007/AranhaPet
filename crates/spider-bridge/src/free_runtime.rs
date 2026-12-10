@@ -123,6 +123,12 @@ impl FreeRuntime {
     pub fn simulation(&self) -> &Simulation {
         &self.sim
     }
+    /// Canonical ground projection of the actual species mouth anchor.
+    pub fn mouth_position(&self) -> Vec2 {
+        let body = self.sim.body;
+        let (x, y) = self.envelope.anchors.mouth;
+        body.pos + Vec2::new(x, y).rotate(body.heading)
+    }
     pub fn world(&self) -> ContinuousWorld {
         self.world
     }
