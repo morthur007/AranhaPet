@@ -290,7 +290,9 @@ pub fn plan_jump_timed(
                     != 1
             })
     {
-        return Err("jump requires settled nominal compact rig and distance 20..820 u, flight 12..30 ticks".into());
+        return Err(
+            "jump requires settled nominal compact rig and distance 20..820 u, flight 12..30 ticks".into(),
+        );
     }
     let (flight_end, land_end, jump_end) = boundaries(flight_ticks);
     let (sin, cos) = start.body.yaw.sin_cos();
