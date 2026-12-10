@@ -62,3 +62,50 @@ política de snapshot diferido.
     bash tools/run_brain_resume_checks.sh 3600 17 1
 
 Resultados completos, inclusive falhas, ficam em artifacts/stage4-resume-*.
+
+## B4a-R — reavaliação do soak de 3600 s (seed 17)
+
+TAR `stage4-b4a-r-fedora43.tar.gz`, HEAD da execução
+`ca3795574361f2bc49cb59001753896871726ef1`. Seis traces completos, 216000
+linhas cada, pareados internamente. O único motivo de reprovação do gate
+independente foi A-B-A em transições Rest→Explore→Rest no início da quietude
+programada (tick % 7200 == 6000). Generic: 56400; Bold: 20400, 99600, 164400;
+Shy: 78000. Os dois braços têm os mesmos eventos. Não alterar a política
+para satisfazer um falso positivo do verificador. A exceção só é aceita
+na borda programada, em Ground/Rest/Hold/Goal::Hold, com QuietOrWorld e
+sem reflexo. O relatório registra todos os ticks dessa exceção. Alternâncias
+fora dessa condição continuam falhando. Reavaliação independente dos seis
+CSVs aprovou os dois braços, sem executar novamente a mecânica. Dez testes
+Python aprovados, incluindo regressões positivas e negativas.
+
+Capturas por braço: Generic 6 (2 formigas, 4 moscas), Bold 1 (formiga), Shy
+1 (mosca). Menor folga 8.127883347 u. Nenhum lançamento em nenhum braço;
+uma tentativa rejeitada (Generic, tick 131975), sem débito. Portanto o soak
+não exercitou o custo metabólico de salto; não inferir equivalência causal
+entre custo zero e custo positivo. O próximo passo é investigação dirigida
+à oportunidade de Strike/assentamento, em vez de aumentar pesos às cegas.
+
+## Perfis de validação
+
+    bash tools/run_brain_resume_checks.sh 120 17 1 quick
+    bash tools/run_brain_resume_checks.sh 300 17 1 ablation
+    bash tools/run_brain_resume_checks.sh 3600 17 1 full
+
+`quick` é o padrão abaixo de 3600 s: só candidato, ainda com duas instâncias
+por temperamento; testes Rust dirigidos, fmt, Clippy e gate Python. Em
+120 s: 43.200 ticks reais (1/60 do ensaio original). `ablation` mantém os
+mesmos testes dirigidos e ambos os braços. `full` exige 3600 s e suíte Rust
+completa com 10.000 casos por propriedade, os dois braços e todos os gates.
+O comando antigo de 3600 s continua equivalente a `full`. Nenhum perfil
+curto emite o status de certificação completa. O runner constrói a sonda
+uma vez, para em falhas iniciais, avalia o candidato antes de executar a
+referência e não repete o teste J2d já incluído no workspace. O custo de
+simulação por tick e as invariantes não foram alterados.
+
+Para revalidar traces antigos sem simular novamente:
+
+    python3 tools/check_brain_resume.py artifacts/stage4-resume-gpGcDp/zero 3600 17 0
+    python3 tools/check_brain_resume.py artifacts/stage4-resume-gpGcDp/cost 3600 17 1
+
+Os relatórios `review.json` serão recalculados; o status original do runner
+continua histórico. Não reescrever metadata ou status do TAR certificado.

@@ -1,24 +1,53 @@
 #!/usr/bin/env bash
-# B4a resumed on spatial+jump. No legacy planar MotorModel promotion.
+# B4a resumed on spatial+jump. Short feedback loops, explicit full certification.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 seconds=${1:-120}; seed=${2:-17}; cost=${3:-1.0}
+# Preserve original 3600-second invocation as the complete certification.
+if [[ "$seconds" == 3600 ]]; then default_profile=full; else default_profile=quick; fi
+profile=${4:-$default_profile}
+if [[ ! "$seconds" =~ ^[1-9][0-9]{0,3}$ ]] || ((seconds>3600)) || [[ ! "$profile" =~ ^(quick|ablation|full)$ ]] || [[ "$profile" == full && "$seconds" != 3600 ]]; then
+    echo 'usage: run_brain_resume_checks.sh [seconds=120] [seed=17] [cost=1] [quick|ablation|full]; full requires 3600 seconds' >&2; exit 2
+fi
 if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then echo 'commit tracked changes first' >&2; exit 2; fi
 mkdir -p artifacts
 out=$(mktemp -d "$PWD/artifacts/stage4-resume-XXXXXX")
-mkdir -p "$out/zero" "$out/cost"
-{ git rev-parse HEAD; git status --short; rustc -V; cargo -V; printf 'seconds=%s seed=%s cost=%s\n' "$seconds" "$seed" "$cost"; } > "$out/metadata.txt"
+mkdir -p "$out/cost"
+{ git rev-parse HEAD; git status --short; rustc -V; cargo -V; printf 'seconds=%s seed=%s cost=%s profile=%s\n' "$seconds" "$seed" "$cost" "$profile"; } > "$out/metadata.txt"
 failed=0
 run(){ local name=$1; shift; if "$@" > "$out/$name.log" 2>&1; then echo "$name=PASS" | tee -a "$out/status.txt"; else echo "$name=FAIL" | tee -a "$out/status.txt"; tail -60 "$out/$name.log"; failed=1; fi; }
+finish(){ printf 'status=%s\nARTIFACTS=%s\n' "$1" "$out" | tee -a "$out/status.txt"; exit "$failed"; }
 run fmt cargo fmt --all -- --check
-run clippy cargo clippy --workspace --all-targets --locked -- -D warnings
-run tests env PROPTEST_CASES=10000 cargo test --workspace --locked
-run j2d cargo test --locked -p spider-bridge --test jump_behavior
 run gate_tests env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools -p test_brain_resume_gate.py
-run baseline cargo run --release --locked -p spider-bridge --example brain_resume -- "$out/zero" "$seconds" "$seed" 0
-run candidate cargo run --release --locked -p spider-bridge --example brain_resume -- "$out/cost" "$seconds" "$seed" "$cost"
-run baseline_gate python3 tools/check_brain_resume.py "$out/zero" "$seconds" "$seed" 0
+if [[ "$profile" == full ]]; then
+    run clippy cargo clippy --workspace --all-targets --locked -- -D warnings
+    # The workspace test suite already includes jump_behavior.
+    run tests env PROPTEST_CASES=10000 cargo test --workspace --locked
+    echo 'j2d=INCLUDED_IN_WORKSPACE_TESTS' | tee -a "$out/status.txt"
+else
+    run clippy cargo clippy -p spider-brain -p spider-bridge --all-targets --locked -- -D warnings
+    run brain_tests cargo test --locked -p spider-brain
+    run j2d cargo test --locked -p spider-bridge --test jump_behavior
+fi
+# Do not spend minutes/hours simulating if compile or unit gates failed.
+if ((failed)); then finish FAIL_FAST_CHECKS; fi
+# Build once, reuse binary for both arms. Each execution still has its own
+# pair of independent hosts and all original physical assertions.
+run build cargo build --release --locked -p spider-bridge --example brain_resume
+if ((failed)); then finish FAIL_BUILD; fi
+# Respect CARGO_TARGET_DIR or .cargo/config.toml, not a hard-coded target path.
+if ! binary=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; from pathlib import Path; print(Path(json.load(sys.stdin)["target_directory"])/"release/examples/brain_resume")'); then
+    failed=1; finish FAIL_BUILD_PATH
+fi
+run candidate "$binary" "$out/cost" "$seconds" "$seed" "$cost"
 run candidate_gate python3 tools/check_brain_resume.py "$out/cost" "$seconds" "$seed" "$cost"
-if ((failed)); then status=FAIL; elif [[ "$seconds" == 3600 ]]; then status=PASS_RESUME_REAL_SOAK_SAMPLED_PENDING_REVIEW; else status=PASS_RESUME_DIAGNOSTIC_NOT_FULL_SOAK; fi
-printf 'status=%s\nARTIFACTS=%s\n' "$status" "$out" | tee -a "$out/status.txt"
-exit "$failed"
+if [[ "$profile" != quick ]]; then
+    # Candidate first so a failed gate cannot waste time on a reference arm.
+    if ((failed)); then finish FAIL_CANDIDATE_BASELINE_SKIPPED; fi
+    mkdir -p "$out/zero"
+    run baseline "$binary" "$out/zero" "$seconds" "$seed" 0
+    run baseline_gate python3 tools/check_brain_resume.py "$out/zero" "$seconds" "$seed" 0
+else
+    echo 'baseline=SKIPPED_QUICK_PROFILE' | tee -a "$out/status.txt"
+fi
+if ((failed)); then finish FAIL; elif [[ "$profile" == full ]]; then finish PASS_RESUME_REAL_SOAK_SAMPLED_PENDING_REVIEW; elif [[ "$profile" == ablation ]]; then finish PASS_RESUME_DIAGNOSTIC_NOT_FULL_SOAK; else finish PASS_RESUME_QUICK_NOT_FULL_SOAK; fi

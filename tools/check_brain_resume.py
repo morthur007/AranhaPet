@@ -11,12 +11,23 @@ ACTIONS = ('Rest','Explore','Observe','Hunt','Flee','Freeze','Investigate','Groo
 DRIVES = ('hunger','energy','fear','curiosity','boredom','alertness','shelter_need','silk')
 GATES = ('Active','QuietOrWorld','CapturePending','LowEnergy','Cooldown','NotStopped','NotGoal','MissingRail','NotForward','NotAction','NoLandedFly','MovingOrRange','LandingRange','CaptureGeometry','FieldOfView','PreflightRejected','Launched')
 
+def scheduled_quiet_interrupt(tick, row):
+    # brain_resume.rs: quiet = tick % 7200 >= 6000. Only exempt the
+    # externally mandated Rest/Hold transition at the rising edge, never
+    # arbitrary A-B-A inside quiet time or a reflex-free utility oscillation.
+    return (tick % 7200 == 6000 and row['action'] == 'Rest'
+            and row['phase'] == 'Hold' and row['goal'] == 'Hold'
+            and row['jump_gate'] == 'QuietOrWorld'
+            and row['mode'] == 'ground' and row['reflex'] == 'false')
+
+
 def check(rows, ticks, full=False, cost=1.0):
     actions, gates, hunt_gates, events = Counter(), Counter(), Counter(), Counter()
     errors=[]; previous=None; n=0; captured=set(); jumps=0; active=None
     eligible_ticks=hunt_eligible=near_ticks=routed_ticks=0
     ground_min=math.inf; high=0; latency=[]; spent=0.0; last_food=-1; max_gap=0
     transitions=deque(maxlen=3); window=deque(); moving=0; distance=0.0
+    quiet_interruptions=[]
     # Association is observational: a capture after a hunt landing of same ID
     # within 2 seconds; not a claim that the jump caused the capture.
     recent_hunt=None; postjump=0
@@ -86,7 +97,11 @@ def check(rows, ticks, full=False, cost=1.0):
             transitions.append((i,r['action'],r['reflex']=='true'))
             if len(transitions)==3:
                 a,b,c=transitions
-                if a[1]==c[1] and c[0]-b[0]<120 and not any(x[2] for x in transitions) and len(errors)<20: errors.append(f'A-B-A {i}')
+                if a[1]==c[1] and c[0]-b[0]<120 and not any(x[2] for x in transitions):
+                    if scheduled_quiet_interrupt(i, r):
+                        quiet_interruptions.append(i)
+                    elif len(errors)<20:
+                        errors.append(f'A-B-A {i}')
         wants=int(r['goal'] in ('GoTo','Follow') or r['mode']=='jump')
         window.append((wants,dist));moving+=wants;distance+=dist
         if len(window)>7200:
@@ -103,7 +118,7 @@ def check(rows, ticks, full=False, cost=1.0):
         if max(actions.values())/n>.9: errors.append('action dominance')
         if any(events[k]==0 for k in ('spawn_ant','spawn_fly','fly_landings')): errors.append('incomplete ecology')
     latency.sort()
-    return dict(ticks=n, captures=len(captured), postjump_associations=postjump, max_food_gap_s=max_gap/60, ground_min=ground_min if math.isfinite(ground_min) else None, hunger_high_fraction=high/n, spent=spent, eligible_ticks=eligible_ticks, hunt_eligible_ticks=hunt_eligible, near_mouth_ticks=near_ticks, actions=dict(actions), gates=dict(gates), hunt_strike_gates=dict(hunt_gates), events=dict(events), p99_ms=latency[math.ceil(.99*n)-1], peak_ms=latency[-1], errors=errors)
+    return dict(ticks=n, captures=len(captured), postjump_associations=postjump, max_food_gap_s=max_gap/60, ground_min=ground_min if math.isfinite(ground_min) else None, hunger_high_fraction=high/n, spent=spent, eligible_ticks=eligible_ticks, routed_ticks=routed_ticks, scheduled_quiet_interruptions=quiet_interruptions, hunt_eligible_ticks=hunt_eligible, near_mouth_ticks=near_ticks, actions=dict(actions), gates=dict(gates), hunt_strike_gates=dict(hunt_gates), events=dict(events), p99_ms=latency[math.ceil(.99*n)-1], peak_ms=latency[-1], errors=errors)
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('root',type=Path);p.add_argument('seconds',type=int);p.add_argument('seed',type=int);p.add_argument('cost',type=float);a=p.parse_args()

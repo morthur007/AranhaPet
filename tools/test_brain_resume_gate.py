@@ -1,5 +1,5 @@
 import unittest
-from check_brain_resume import check, DRIVES
+from check_brain_resume import check, DRIVES, scheduled_quiet_interrupt
 
 class GateTests(unittest.TestCase):
     def row(self):
@@ -24,5 +24,38 @@ class GateTests(unittest.TestCase):
     def test_unearned_food(self):
         r=self.row();r['hunger']='0.3'
         with self.assertRaisesRegex(ValueError,'food ledger'):check([r],1)
+
+    def test_quiet_boundary_is_external_interrupt(self):
+        r=self.row(); r.update(jump_gate='QuietOrWorld')
+        self.assertTrue(scheduled_quiet_interrupt(6000,r))
+        self.assertTrue(scheduled_quiet_interrupt(56400,r))
+        self.assertFalse(scheduled_quiet_interrupt(5999,r))
+        self.assertFalse(scheduled_quiet_interrupt(6001,r))
+        for field,value in [('action','Explore'),('phase','Approach'),('goal','GoTo'),('jump_gate','NotGoal'),('mode','jump'),('reflex','true')]:
+            self.assertFalse(scheduled_quiet_interrupt(6000,r | {field:value}))
+
+    def test_real_aba_still_fails_but_quiet_interrupt_passes(self):
+        # Build complete, stationary, physically valid traces. The external
+        # interruption is distinguishable from an identical action sequence
+        # driven solely by the policy.
+        def trace(edge, gate):
+            energy=.85; hunger=.45
+            previous=None
+            for tick in range(edge+1):
+                resting=previous is not None and previous['action']=='Rest'
+                energy=min(1.0,max(0.0,energy+(.007 if resting else -.0001)/60))
+                hunger=min(1.0,hunger+.0002/60)
+                r=self.row() | {'tick':str(tick),'energy':str(energy),'hunger':str(hunger)}
+                if tick==edge-1: r['action']='Explore'
+                if tick==edge: r['jump_gate']=gate
+                previous=r
+                yield r
+        result=check(trace(6000,'QuietOrWorld'),6001)
+        self.assertEqual(result['errors'],[])
+        self.assertEqual(result['scheduled_quiet_interruptions'],[6000])
+        for edge,gate in [(6000,'NotGoal'),(6001,'QuietOrWorld'),(119,'QuietOrWorld')]:
+            result=check(trace(edge,gate),edge+1)
+            self.assertIn(f'A-B-A {edge}',result['errors'])
+            self.assertEqual(result['scheduled_quiet_interruptions'],[])
 
 if __name__=='__main__':unittest.main()
