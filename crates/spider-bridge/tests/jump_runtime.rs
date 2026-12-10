@@ -74,7 +74,7 @@ fn exact_physical_samples_clock_contacts_and_ground_reentry() {
     .expect("reference plan");
     assert_eq!(
         host.begin_jump("window:main", 50.0, 10.0).expect("begin"),
-        (cfg, evidence)
+        (cfg, evidence.evidence)
     );
     assert_eq!(host.clock(), start.tick);
     assert!(host.ground_state().is_none());
@@ -108,7 +108,7 @@ fn exact_physical_samples_clock_contacts_and_ground_reentry() {
     assert_eq!(cursor + 1, reference.plan.samples.len());
     let landed = host.ground_state().expect("landed");
     assert!(landed.turn_entry().settled);
-    assert!((landed.body.pos.x - start.body.pos.x - evidence.range).abs() < 1e-7);
+    assert!((landed.body.pos.x - start.body.pos.x - evidence.evidence.range).abs() < 1e-7);
     assert_ne!(landed.trajectory_hash(), start.trajectory_hash());
     for (a, b) in landed.legs.iter().zip(&start.legs) {
         assert_eq!(a.transition_count, b.transition_count + 2);
