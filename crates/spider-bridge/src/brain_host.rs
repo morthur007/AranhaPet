@@ -104,6 +104,8 @@ impl BrainHost {
         }
         check_envelope_frame(species.envelope(), &sim.initial_frame()?)?;
         let mut runtime = Runtime::new(&config, &sim)?;
+        // Both legacy and spatial hosts must enforce the same planar reserve.
+        runtime.enable_planar_margin_guard(&sim)?;
         // Explicitly require the certified profile before accepting a brain
         // that can request Run. Leave the initial pace at Walk.
         runtime.set_pace(MotorPace::Run)?;
@@ -192,6 +194,9 @@ impl BrainHost {
     }
     pub fn clamped_events(&self) -> u64 {
         self.runtime.clamped_events()
+    }
+    pub fn margin_stats(&self) -> Option<spider_runtime::MarginStats> {
+        self.runtime.margin_stats()
     }
     pub fn pose(&self) -> Pose {
         let b = self.sim.body;

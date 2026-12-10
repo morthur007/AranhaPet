@@ -3,8 +3,10 @@
 
 pub mod scenario;
 pub mod transaction;
+mod margin;
 mod world_input;
 
+pub use margin::MarginStats;
 pub use world_input::{SupportTransition, WorldInput, WorldUpdate};
 
 use spider_core::gait::TurnEntry;
@@ -99,6 +101,7 @@ pub struct Runtime {
     pace: Option<Pace>,
     run_config: Option<NavConfig>,
     clamped_events: u64,
+    margin_guard: Option<margin::MarginGuard>,
     braking_for_reentry: bool,
     source: Source,
     requested_source: Source,
@@ -120,6 +123,7 @@ impl Runtime {
             pace: None,
             run_config: running_config(config, simulation),
             clamped_events: 0,
+            margin_guard: None,
             braking_for_reentry: false,
             source: Source::Navigation,
             requested_source: Source::Navigation,
@@ -131,6 +135,20 @@ impl Runtime {
 
     pub fn clamped_events(&self) -> u64 {
         self.clamped_events
+    }
+
+    /// Enable the existing host's 8 u reserve before the first tick.
+    /// The standalone Runtime/scenario runners remain unchanged by default.
+    pub fn enable_planar_margin_guard(&mut self, sim: &Simulation) -> Result<(), String> {
+        if self.motor.is_none() || self.margin_guard.is_some() || sim.tick != 0 {
+            return Err("planar margin guard requires a fresh persistent motor".into());
+        }
+        self.margin_guard = Some(margin::MarginGuard::default());
+        Ok(())
+    }
+
+    pub fn margin_stats(&self) -> Option<MarginStats> {
+        self.margin_guard.as_ref().map(|guard| guard.stats)
     }
 
     // A2.1: lower directional limit across all entries and accelerations.
@@ -366,9 +384,20 @@ impl Runtime {
         if let MotorIntent::Walk { omega, .. } = intent {
             control.omega_des = omega;
         }
-        let result = match self.motor.as_mut() {
-            Some(motor) => motor.step(sim, intent),
-            None => sim.step(control.v_des, control.omega_des),
+        let result = match (&mut self.motor, &mut self.margin_guard) {
+            (Some(motor), Some(guard)) => guard.step(sim, motor, intent, world).map(|(frame, applied)| {
+                if applied != intent {
+                    // Keep the route/state; expose the actual accepted motor command.
+                    (control.v_des, control.omega_des) = match applied {
+                        MotorIntent::Walk { v, omega } => (v, omega),
+                        MotorIntent::Turn { omega } => (0.0, omega),
+                        MotorIntent::Stop => (0.0, 0.0),
+                    };
+                }
+                frame
+            }),
+            (Some(motor), None) => motor.step(sim, intent),
+            (None, _) => sim.step(control.v_des, control.omega_des),
         };
         let frame =
             result.map_err(|error| format!("motor/navigation tick {next_tick}: {error}"))?;
