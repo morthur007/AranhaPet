@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod continuous;
+pub mod free_navigation;
 pub mod geometry;
 pub mod graph;
 pub mod invariants;

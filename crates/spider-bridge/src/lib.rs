@@ -9,6 +9,7 @@ pub mod dynamic_jump;
 pub mod eco_host;
 pub mod envelope;
 pub mod fixture;
+pub mod free_runtime;
 pub mod invariants;
 pub mod jump_runtime;
 pub mod jump_world;

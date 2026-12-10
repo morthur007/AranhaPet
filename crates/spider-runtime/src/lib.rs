@@ -6,7 +6,7 @@ pub mod scenario;
 pub mod transaction;
 mod world_input;
 
-pub use margin::MarginStats;
+pub use margin::{MarginGuard, MarginStats};
 pub use world_input::{SupportTransition, WorldInput, WorldUpdate};
 
 use spider_core::gait::TurnEntry;

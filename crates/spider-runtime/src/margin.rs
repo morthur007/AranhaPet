@@ -3,6 +3,7 @@
 //! preserve the host's existing 8 u margin. This is not a continuous proof.
 use spider_core::{geometry::segment_distance, FrameReport, Simulation};
 use spider_world::{
+    continuous::ContinuousWorld,
     invariants::{body_is_in_safe_zone, foot_is_on_screen, foot_is_within_r_max},
     motor::{MotorController, MotorIntent, MotorPhase},
     World,
@@ -21,19 +22,44 @@ pub struct MarginStats {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct MarginGuard {
+pub struct MarginGuard {
     pub(crate) stats: MarginStats,
     stop_streak: u64,
 }
 
-fn checked_frame(sim: &Simulation, frame: &FrameReport, world: &World) -> Result<(), String> {
-    if !frame.violations.is_empty()
-        || !body_is_in_safe_zone(world, frame.body.pos)
-        || frame.legs.iter().any(|leg| {
-            !foot_is_on_screen(world, leg.foot_world)
-                || !foot_is_within_r_max(frame.body.pos, leg.foot_world, world.r_max)
-        })
-    {
+// The legacy and continuous worlds share exactly the same motor reserve.
+trait MotorBounds {
+    fn accepts(&self, frame: &FrameReport) -> bool;
+}
+
+impl MotorBounds for World {
+    fn accepts(&self, frame: &FrameReport) -> bool {
+        body_is_in_safe_zone(self, frame.body.pos)
+            && frame.legs.iter().all(|leg| {
+                foot_is_on_screen(self, leg.foot_world)
+                    && foot_is_within_r_max(frame.body.pos, leg.foot_world, self.r_max)
+            })
+    }
+}
+
+impl MotorBounds for ContinuousWorld {
+    fn accepts(&self, frame: &FrameReport) -> bool {
+        self.contains_center(frame.body.pos)
+            && frame.legs.iter().all(|leg| {
+                self.contains_foot(frame.body.pos, leg.foot_world)
+                    && self.contains_ground(leg.hip_world)
+                    && self.contains_ground(leg.joint_world)
+                    && self.contains_ground(leg.ik_foot_world)
+            })
+    }
+}
+
+fn checked_frame(
+    sim: &Simulation,
+    frame: &FrameReport,
+    world: &impl MotorBounds,
+) -> Result<(), String> {
+    if !frame.violations.is_empty() || !world.accepts(frame) {
         return Err(format!(
             "margin preflight physical/world tick {}: {:?}",
             frame.tick, frame.violations
@@ -76,7 +102,7 @@ fn checked_frame(sim: &Simulation, frame: &FrameReport, world: &World) -> Result
 fn stop_tail(
     sim: &Simulation,
     motor: &MotorController,
-    world: &World,
+    world: &impl MotorBounds,
     work: &mut u64,
 ) -> Result<(), String> {
     if motor.phase() == MotorPhase::Walking && sim.turn_entry().settled {
@@ -150,6 +176,40 @@ impl MarginGuard {
         motor: &mut MotorController,
         intent: MotorIntent,
         world: &World,
+    ) -> Result<(FrameReport, MotorIntent), String> {
+        self.step_with_bounds(sim, motor, intent, world)
+    }
+
+    pub fn stats(&self) -> MarginStats {
+        self.stats
+    }
+
+    /// Same 8 u reserve and full sampled Stop tail as the legacy host.
+    /// This checks planar geometry; the caller still owns spatial validation.
+    pub fn step_continuous(
+        &mut self,
+        sim: &mut Simulation,
+        motor: &mut MotorController,
+        intent: MotorIntent,
+        world: &ContinuousWorld,
+    ) -> Result<(FrameReport, MotorIntent), String> {
+        self.step_with_bounds(sim, motor, intent, world)
+    }
+
+    pub fn validate_continuous(
+        sim: &Simulation,
+        frame: &FrameReport,
+        world: &ContinuousWorld,
+    ) -> Result<(), String> {
+        checked_frame(sim, frame, world)
+    }
+
+    fn step_with_bounds(
+        &mut self,
+        sim: &mut Simulation,
+        motor: &mut MotorController,
+        intent: MotorIntent,
+        world: &impl MotorBounds,
     ) -> Result<(FrameReport, MotorIntent), String> {
         let mut errors = Vec::new();
         let mut work = 0;
