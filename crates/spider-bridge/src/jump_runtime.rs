@@ -3,12 +3,8 @@
 //! through the ordinary world transaction after touchdown. This is a static
 //! snapshot contract, not moving-platform or arbitrary airborne collision physics.
 use crate::{
-    dynamic_jump::SpringContext,
-    envelope::Envelope,
-    invariants::check_envelope_frame,
-    spatial_audit::AuditLimits,
-    spatial_runtime::SpatialRuntime,
-    CanonicalSpecies,
+    dynamic_jump::SpringContext, envelope::Envelope, invariants::check_envelope_frame,
+    spatial_audit::AuditLimits, spatial_runtime::SpatialRuntime, CanonicalSpecies,
 };
 use spider_core::{
     biomechanics::{
@@ -132,10 +128,16 @@ impl JumpRuntime {
         })
     }
 
-    pub fn stats(&self) -> JumpStats { self.stats }
-    pub fn jumping(&self) -> bool { self.active.is_some() }
+    pub fn stats(&self) -> JumpStats {
+        self.stats
+    }
+    pub fn jumping(&self) -> bool {
+        self.active.is_some()
+    }
     pub fn clock(&self) -> u64 {
-        self.active.as_ref().map_or(self.sim.tick, |a| a.start_tick + (a.cursor / STRIDE) as u64)
+        self.active
+            .as_ref()
+            .map_or(self.sim.tick, |a| a.start_tick + (a.cursor / STRIDE) as u64)
     }
     pub fn ground_state(&self) -> Option<&Simulation> {
         self.active.is_none().then_some(&self.sim)
@@ -148,21 +150,37 @@ impl JumpRuntime {
         }
     }
     /// Frozen snapshot while jumping; pending desktop changes are not hidden.
-    pub fn world(&self) -> &World { &self.world }
-    pub fn pending_inputs(&self) -> &[WorldInput] { &self.pending }
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+    pub fn pending_inputs(&self) -> &[WorldInput] {
+        &self.pending
+    }
     /// Explicitly return a rejected deferred batch to the application. Never
     /// discard it implicitly. The application owns reconciliation/retry.
     pub fn take_deferred_inputs(&mut self) -> Result<Vec<WorldInput>, String> {
-        if self.jumping() { return Err("cannot remove inputs during jump".into()); }
+        if self.jumping() {
+            return Err("cannot remove inputs during jump".into());
+        }
         Ok(std::mem::take(&mut self.pending))
     }
-    pub fn ground_audit(&self) -> &crate::spatial_audit::Audit { self.spatial.audit() }
-    pub fn transport_ticks(&self) -> u64 { self.spatial.transport_ticks() }
+    pub fn ground_audit(&self) -> &crate::spatial_audit::Audit {
+        self.spatial.audit()
+    }
+    pub fn transport_ticks(&self) -> u64 {
+        self.spatial.transport_ticks()
+    }
 
     fn idle_command(&self) -> Result<(), String> {
-        if self.active.is_some() { return Err("jump in progress; command not applied".into()); }
-        if !self.pending.is_empty() { return Err("apply deferred world inputs before new commands".into()); }
-        if self.spatial.policy().latched() { return Err("spatial guard latched; resume first".into()); }
+        if self.active.is_some() {
+            return Err("jump in progress; command not applied".into());
+        }
+        if !self.pending.is_empty() {
+            return Err("apply deferred world inputs before new commands".into());
+        }
+        if self.spatial.policy().latched() {
+            return Err("spatial guard latched; resume first".into());
+        }
         Ok(())
     }
 
@@ -173,32 +191,58 @@ impl JumpRuntime {
     pub fn issue(&mut self, command: NavCommand) -> Result<(), String> {
         self.idle_command()?;
         let stop = command == NavCommand::Stop;
-        self.runtime.issue(&mut self.nav, &self.world, &self.graph, &self.sim, command, &self.config)?;
-        if stop { self.runtime.request_source(Source::Hold)?; }
+        self.runtime.issue(
+            &mut self.nav,
+            &self.world,
+            &self.graph,
+            &self.sim,
+            command,
+            &self.config,
+        )?;
+        if stop {
+            self.runtime.request_source(Source::Hold)?;
+        }
         Ok(())
     }
     pub fn resume_ground(&mut self) -> Result<(), String> {
-        if self.jumping() || !self.pending.is_empty() { return Err("resume requires idle and no deferred inputs".into()); }
-        self.spatial.resume(&mut self.runtime, TickContext {
-            sim: &mut self.sim, nav: &mut self.nav, world: &mut self.world,
-            graph: &mut self.graph, config: &self.config, changes: &[],
-        })
+        if self.jumping() || !self.pending.is_empty() {
+            return Err("resume requires idle and no deferred inputs".into());
+        }
+        self.spatial.resume(
+            &mut self.runtime,
+            TickContext {
+                sim: &mut self.sim,
+                nav: &mut self.nav,
+                world: &mut self.world,
+                graph: &mut self.graph,
+                config: &self.config,
+                changes: &[],
+            },
+        )
     }
 
     /// Entire operation is speculative. Search and validate every substep,
     /// future planar landing, observer continuity and next clock before publish.
     /// Entry is explicitly stopped on a visible straight rail. A command does
     /// not start a jump while walking or alter the current heading to align it.
-    pub fn begin_jump(&mut self, rail_id: &str, distance: f64, tolerance: f64)
-        -> Result<(SpringJumpConfig, SpringEvidence), String>
-    {
+    pub fn begin_jump(
+        &mut self,
+        rail_id: &str,
+        distance: f64,
+        tolerance: f64,
+    ) -> Result<(SpringJumpConfig, SpringEvidence), String> {
         self.idle_command()?;
-        if !(20.0..=100.0).contains(&distance) || !tolerance.is_finite()
-            || tolerance <= 0.0 || tolerance > 10.0
+        if !(20.0..=100.0).contains(&distance)
+            || !tolerance.is_finite()
+            || tolerance <= 0.0
+            || tolerance > 10.0
             || self.nav.command != NavCommand::Stop
             || !self.runtime.body_status(&self.sim).stopped
         {
-            return Err("active jump requires Hold, settled motor, 20..100 u target and <=10 u tolerance".into());
+            return Err(
+                "active jump requires Hold, settled motor, 20..100 u target and <=10 u tolerance"
+                    .into(),
+            );
         }
         let rail = self.world.rail(rail_id).ok_or("jump rail absent")?;
         if let SupportFrame::Surface(id) = &self.nav.support {
@@ -207,8 +251,14 @@ impl JumpRuntime {
             }
         }
         let start = self.spatial.jump_start_pose(&self.sim)?;
-        let ctx = SpringContext { sim: &self.sim, pose: &start, world: &self.world,
-            rail_id, envelope: &self.envelope, limits: self.limits };
+        let ctx = SpringContext {
+            sim: &self.sim,
+            pose: &start,
+            world: &self.world,
+            rail_id,
+            envelope: &self.envelope,
+            limits: self.limits,
+        };
         let (cfg, jump) = ctx.search(distance, tolerance)?;
         let mut sim = self.sim.clone();
         let frame = sim.commit_preflighted_jump(&jump.plan)?;
@@ -217,11 +267,27 @@ impl JumpRuntime {
         let spatial = self.spatial.landing_observer(&frame, endpoint, sim.dt)?;
         let mut runtime = self.runtime.clone();
         let mut nav = self.nav.clone();
-        runtime.issue(&mut nav, &self.world, &self.graph, &sim, NavCommand::Stop, &self.config)?;
+        runtime.issue(
+            &mut nav,
+            &self.world,
+            &self.graph,
+            &sim,
+            NavCommand::Stop,
+            &self.config,
+        )?;
         runtime.request_source(Source::Hold)?;
         let evidence = jump.evidence;
-        self.active = Some(Active { start_tick: self.sim.tick, cursor: 0, jump,
-            landing: Landing { sim, spatial, runtime, nav } });
+        self.active = Some(Active {
+            start_tick: self.sim.tick,
+            cursor: 0,
+            jump,
+            landing: Landing {
+                sim,
+                spatial,
+                runtime,
+                nav,
+            },
+        });
         Ok((cfg, evidence))
     }
 
@@ -235,7 +301,10 @@ impl JumpRuntime {
             if changes.len() > MAX_PENDING.saturating_sub(self.pending.len()) {
                 // No sample consumed. Caller retains the overflowing batch;
                 // it can advance with [] and deliver inputs after landing.
-                return Err("jump deferred input queue full; retain batch and advance without inputs".into());
+                return Err(
+                    "jump deferred input queue full; retain batch and advance without inputs"
+                        .into(),
+                );
             }
             let mut active = self.active.take().ok_or("missing active jump")?;
             self.pending.extend_from_slice(changes);
@@ -261,7 +330,13 @@ impl JumpRuntime {
             } else {
                 self.active = Some(active);
             }
-            return Ok(Tick::Jump(JumpTick { tick, samples, landed, deferred: self.pending.len(), released_support }));
+            return Ok(Tick::Jump(JumpTick {
+                tick,
+                samples,
+                landed,
+                deferred: self.pending.len(),
+                released_support,
+            }));
         }
         let mut batch = self.pending.clone();
         batch.extend_from_slice(changes);
@@ -273,10 +348,17 @@ impl JumpRuntime {
         let mut graph = self.graph.clone();
         let mut runtime = self.runtime.clone();
         let mut spatial = self.spatial.clone();
-        let (frame, disposition) = spatial.tick(&mut runtime, TickContext {
-            sim: &mut sim, nav: &mut nav, world: &mut world,
-            graph: &mut graph, config: &self.config, changes: &batch,
-        })?;
+        let (frame, disposition) = spatial.tick(
+            &mut runtime,
+            TickContext {
+                sim: &mut sim,
+                nav: &mut nav,
+                world: &mut world,
+                graph: &mut graph,
+                config: &self.config,
+                changes: &batch,
+            },
+        )?;
         check_envelope_frame(&self.envelope, &frame.frame)?;
         self.sim = sim;
         self.nav = nav;
@@ -287,6 +369,9 @@ impl JumpRuntime {
         // Only a successful ground transaction consumes pending inputs.
         self.pending.clear();
         self.stats.ground_ticks += 1;
-        Ok(Tick::Ground { frame: Box::new(frame), disposition })
+        Ok(Tick::Ground {
+            frame: Box::new(frame),
+            disposition,
+        })
     }
 }

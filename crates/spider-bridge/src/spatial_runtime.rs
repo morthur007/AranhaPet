@@ -90,7 +90,10 @@ impl SpatialRuntime {
             return Ok(pose.clone());
         }
         let frame = sim.clone().initial_frame()?;
-        self.state.shadow.clone().observe(&frame, sim.dt, Vec2::ZERO)
+        self.state
+            .shadow
+            .clone()
+            .observe(&frame, sim.dt, Vec2::ZERO)
     }
 
     /// Preflight a neutral observer at the future landing. Preserve all
@@ -116,10 +119,13 @@ impl SpatialRuntime {
                 !endpoint.legs.iter().any(|other| {
                     leg.name == other.name
                         && leg.anatomy == other.anatomy
-                        && leg.stance && other.stance
+                        && leg.stance
+                        && other.stance
                         && leg.target.dist(other.target) <= TOL
                         && match (leg.geometry, other.geometry) {
-                            (Ok(a), Ok(b)) => a.joints.iter().zip(b.joints).all(|(x, y)| x.dist(y) <= TOL),
+                            (Ok(a), Ok(b)) => {
+                                a.joints.iter().zip(b.joints).all(|(x, y)| x.dist(y) <= TOL)
+                            }
                             _ => false,
                         }
                 })
@@ -138,7 +144,11 @@ impl SpatialRuntime {
             min_floor_gap: previous.min_floor_gap.min(gap.min_floor_gap),
         }));
         state.last = Some(pose);
-        Ok(Self { policy: self.policy.clone(), limits: self.limits, state })
+        Ok(Self {
+            policy: self.policy.clone(),
+            limits: self.limits,
+            state,
+        })
     }
 
     /// One tick or no commit. Initial observer state is also transactional.

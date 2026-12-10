@@ -221,7 +221,10 @@ impl Shadow3D {
         let mut next = self.clone();
         next.previous = None;
         next.previous_v = 0.0;
-        next.height = Spring { x: self.config.height, v: 0.0 };
+        next.height = Spring {
+            x: self.config.height,
+            v: 0.0,
+        };
         next.pitch = Spring::default();
         next.roll = Spring::default();
         next.abd_pitch = Spring::default();

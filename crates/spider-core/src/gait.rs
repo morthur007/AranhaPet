@@ -400,14 +400,15 @@ impl Simulation {
         const TOL: f64 = 1e-7;
         let first = plan.samples.first().ok_or("empty jump")?;
         let last = plan.samples.last().ok_or("empty jump")?;
-        let substeps = u64::try_from(plan.samples.len() - 1)
-            .map_err(|_| "jump duration overflow")?;
+        let substeps =
+            u64::try_from(plan.samples.len() - 1).map_err(|_| "jump duration overflow")?;
         let stride = u64::from(SUBSTEPS_PER_TICK);
         if self.dt.to_bits() != (1.0_f64 / 60.0).to_bits()
             || !self.turn_entry().settled
-            || self.legs.iter().any(|l| l.last_transition_tick.is_some_and(|t| {
-                self.tick.saturating_sub(t) < self.gait.cooldown_ticks
-            }))
+            || self.legs.iter().any(|l| {
+                l.last_transition_tick
+                    .is_some_and(|t| self.tick.saturating_sub(t) < self.gait.cooldown_ticks)
+            })
             || substeps == 0
             || !substeps.is_multiple_of(stride)
             || first.velocity.len() > TOL
@@ -419,7 +420,10 @@ impl Simulation {
                     || !s.pose.body.yaw.is_finite()
                     || !s.pose.issues.is_empty()
                     || s.pose.legs.len() != self.legs.len()
-                    || s.pose.legs.iter().any(|l| !l.target.is_finite() || l.geometry.is_err())
+                    || s.pose
+                        .legs
+                        .iter()
+                        .any(|l| !l.target.is_finite() || l.geometry.is_err())
             })
         {
             return Err("invalid jump clock, samples or entry".into());
@@ -444,7 +448,10 @@ impl Simulation {
         // Reuse the coordinate/cache translation primitive, but record the
         // displacement as a jump with its own clock and hash domain below.
         candidate.apply_frame_delta(last.pose.body.origin.xy() - self.body.pos)?;
-        candidate.tick = self.tick.checked_add(substeps / stride).ok_or("jump tick overflow")?;
+        candidate.tick = self
+            .tick
+            .checked_add(substeps / stride)
+            .ok_or("jump tick overflow")?;
         if !matches(&candidate, &last.pose) || !candidate.turn_entry().settled {
             return Err("jump endpoint does not match settled gait".into());
         }
@@ -455,7 +462,11 @@ impl Simulation {
             let mut transitions = 0_u64;
             let mut contact = None;
             for sample in &plan.samples {
-                let mut matching = sample.pose.legs.iter().filter(|p| p.name == leg.config.name);
+                let mut matching = sample
+                    .pose
+                    .legs
+                    .iter()
+                    .filter(|p| p.name == leg.config.name);
                 let p = matching.next().ok_or("missing jump leg")?;
                 if matching.next().is_some() {
                     return Err("duplicate jump leg".into());
@@ -471,7 +482,9 @@ impl Simulation {
             if transitions != 2 || !previous || contact.is_none() {
                 return Err("jump leg must release and land exactly once".into());
             }
-            leg.transition_count = leg.transition_count.checked_add(transitions)
+            leg.transition_count = leg
+                .transition_count
+                .checked_add(transitions)
                 .ok_or("jump transition counter overflow")?;
             leg.last_transition_tick = contact;
         }
