@@ -4,6 +4,7 @@
 pub mod biomechanics;
 pub mod brain_host;
 pub mod compact;
+pub mod continuous;
 pub mod dynamic_jump;
 pub mod eco_host;
 pub mod envelope;

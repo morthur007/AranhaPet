@@ -1,6 +1,7 @@
 //! Estágio 3: mundo, superfícies, grafo, navegação e integração com o núcleo.
 #![forbid(unsafe_code)]
 
+pub mod continuous;
 pub mod geometry;
 pub mod graph;
 pub mod invariants;
