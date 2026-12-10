@@ -34,16 +34,36 @@ fn checked_frame(sim: &Simulation, frame: &FrameReport, world: &World) -> Result
                 || !foot_is_within_r_max(frame.body.pos, leg.foot_world, world.r_max)
         })
     {
-        return Err(format!("margin preflight physical/world tick {}: {:?}", frame.tick, frame.violations));
+        return Err(format!(
+            "margin preflight physical/world tick {}: {:?}",
+            frame.tick, frame.violations
+        ));
     }
     for (a, b) in &sim.neighbor_pairs {
-        let x = frame.legs.iter().find(|l| &l.name == a).ok_or("missing neighbor")?;
-        let y = frame.legs.iter().find(|l| &l.name == b).ok_or("missing neighbor")?;
-        for (p, q) in [(x.hip_world, x.joint_world), (x.joint_world, x.ik_foot_world)] {
-            for (r, s) in [(y.hip_world, y.joint_world), (y.joint_world, y.ik_foot_world)] {
+        let x = frame
+            .legs
+            .iter()
+            .find(|l| &l.name == a)
+            .ok_or("missing neighbor")?;
+        let y = frame
+            .legs
+            .iter()
+            .find(|l| &l.name == b)
+            .ok_or("missing neighbor")?;
+        for (p, q) in [
+            (x.hip_world, x.joint_world),
+            (x.joint_world, x.ik_foot_world),
+        ] {
+            for (r, s) in [
+                (y.hip_world, y.joint_world),
+                (y.joint_world, y.ik_foot_world),
+            ] {
                 let gap = segment_distance(p, q, r, s);
                 if !gap.is_finite() || gap < MIN_GAP {
-                    return Err(format!("margin preflight tick {} {a}/{b}: {gap:.12} < {MIN_GAP}", frame.tick));
+                    return Err(format!(
+                        "margin preflight tick {} {a}/{b}: {gap:.12} < {MIN_GAP}",
+                        frame.tick
+                    ));
                 }
             }
         }
@@ -85,17 +105,31 @@ fn alternatives(intent: MotorIntent) -> Vec<MotorIntent> {
             // Reduce yaw first, then translation too. The real motor still
             // enforces acceleration and all gait/turn transitions.
             out.extend([
-                MotorIntent::Walk { v, omega: omega * 0.5 },
+                MotorIntent::Walk {
+                    v,
+                    omega: omega * 0.5,
+                },
                 MotorIntent::Walk { v, omega: 0.0 },
-                MotorIntent::Walk { v: v * 0.75, omega: omega * 0.5 },
-                MotorIntent::Walk { v: v * 0.5, omega: 0.0 },
-                MotorIntent::Walk { v: v.min(45.0), omega: 0.0 },
+                MotorIntent::Walk {
+                    v: v * 0.75,
+                    omega: omega * 0.5,
+                },
+                MotorIntent::Walk {
+                    v: v * 0.5,
+                    omega: 0.0,
+                },
+                MotorIntent::Walk {
+                    v: v.min(45.0),
+                    omega: 0.0,
+                },
                 MotorIntent::Stop,
             ]);
         }
         MotorIntent::Turn { omega } => out.extend([
             MotorIntent::Turn { omega: omega * 0.5 },
-            MotorIntent::Turn { omega: omega * 0.25 },
+            MotorIntent::Turn {
+                omega: omega * 0.25,
+            },
             MotorIntent::Stop,
         ]),
         MotorIntent::Stop => {}
@@ -138,7 +172,10 @@ impl MarginGuard {
             let stopped = intervened && candidate == MotorIntent::Stop;
             let streak = if stopped { self.stop_streak + 1 } else { 0 };
             if streak > MAX_FALLBACK_STOPS {
-                return Err(format!("margin preflight stalled at tick {}: {errors:?}", sim.tick + 1));
+                return Err(format!(
+                    "margin preflight stalled at tick {}: {errors:?}",
+                    sim.tick + 1
+                ));
             }
             self.stats.interventions += u64::from(intervened);
             self.stats.stop_interventions += u64::from(stopped);
@@ -149,7 +186,12 @@ impl MarginGuard {
             *motor = next_motor;
             return Ok((frame, candidate));
         }
-        Err(format!("margin preflight rejected tick {} body={:?} phase={:?} intent={intent:?}: {errors:?}", sim.tick + 1, sim.body, motor.phase()))
+        Err(format!(
+            "margin preflight rejected tick {} body={:?} phase={:?} intent={intent:?}: {errors:?}",
+            sim.tick + 1,
+            sim.body,
+            motor.phase()
+        ))
     }
 }
 
@@ -163,19 +205,28 @@ mod tests {
     fn fixture() -> (World, Simulation, MotorController) {
         let species = crate::scenario::load_species(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../species/generic.ron"),
-        ).unwrap();
-        let world = World::build(WorldConfig {
-            screen: Rect::new(Vec2::ZERO, Vec2::new(2400.0, 1800.0)).unwrap(),
-            windows: vec![],
-            rail_offset: 0.0,
-            margin_extra: 10.0,
-        }, spider_world::calculate_r_max(&species.gait.legs)).unwrap();
+        )
+        .unwrap();
+        let world = World::build(
+            WorldConfig {
+                screen: Rect::new(Vec2::ZERO, Vec2::new(2400.0, 1800.0)).unwrap(),
+                windows: vec![],
+                rail_offset: 0.0,
+                margin_extra: 10.0,
+            },
+            spider_world::calculate_r_max(&species.gait.legs),
+        )
+        .unwrap();
         let sim = Simulation::new(
             Body::new(Vec2::new(world.safe_zone.max.x - 0.01, 900.0), 0.0),
-            BodyLimits { max_accel: species.nav.max_accel, max_omega: species.nav.max_omega },
+            BodyLimits {
+                max_accel: species.nav.max_accel,
+                max_omega: species.nav.max_omega,
+            },
             species.gait,
             1.0 / 60.0,
-        ).unwrap();
+        )
+        .unwrap();
         let motor = MotorController::new(species.nav.motor.unwrap(), &sim).unwrap();
         (world, sim, motor)
     }
@@ -185,8 +236,17 @@ mod tests {
         let (world, mut sim, mut motor) = fixture();
         let pos = sim.body.pos;
         let mut guard = MarginGuard::default();
-        let (frame, intent) = guard.step(&mut sim, &mut motor,
-            MotorIntent::Walk { v: 45.0, omega: 0.0 }, &world).unwrap();
+        let (frame, intent) = guard
+            .step(
+                &mut sim,
+                &mut motor,
+                MotorIntent::Walk {
+                    v: 45.0,
+                    omega: 0.0,
+                },
+                &world,
+            )
+            .unwrap();
         assert_eq!(intent, MotorIntent::Stop);
         assert_eq!(frame.tick, 1);
         assert_eq!(sim.body.pos, pos);
@@ -201,7 +261,9 @@ mod tests {
         let before = sim.trajectory_hash();
         let old_motor = motor.clone();
         let mut guard = MarginGuard::default();
-        assert!(guard.step(&mut sim, &mut motor, MotorIntent::Stop, &world).is_err());
+        assert!(guard
+            .step(&mut sim, &mut motor, MotorIntent::Stop, &world)
+            .is_err());
         assert_eq!(sim.tick, 0);
         assert_eq!(sim.trajectory_hash(), before);
         assert_eq!(motor, old_motor);

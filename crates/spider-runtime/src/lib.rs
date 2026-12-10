@@ -1,9 +1,9 @@
 //! Pipeline canônico compartilhado pela aplicação e pelos ensaios.
 #![forbid(unsafe_code)]
 
+mod margin;
 pub mod scenario;
 pub mod transaction;
-mod margin;
 mod world_input;
 
 pub use margin::MarginStats;
@@ -385,17 +385,21 @@ impl Runtime {
             control.omega_des = omega;
         }
         let result = match (&mut self.motor, &mut self.margin_guard) {
-            (Some(motor), Some(guard)) => guard.step(sim, motor, intent, world).map(|(frame, applied)| {
-                if applied != intent {
-                    // Keep the route/state; expose the actual accepted motor command.
-                    (control.v_des, control.omega_des) = match applied {
-                        MotorIntent::Walk { v, omega } => (v, omega),
-                        MotorIntent::Turn { omega } => (0.0, omega),
-                        MotorIntent::Stop => (0.0, 0.0),
-                    };
-                }
-                frame
-            }),
+            (Some(motor), Some(guard)) => {
+                guard
+                    .step(sim, motor, intent, world)
+                    .map(|(frame, applied)| {
+                        if applied != intent {
+                            // Keep the route/state; expose the actual accepted motor command.
+                            (control.v_des, control.omega_des) = match applied {
+                                MotorIntent::Walk { v, omega } => (v, omega),
+                                MotorIntent::Turn { omega } => (0.0, omega),
+                                MotorIntent::Stop => (0.0, 0.0),
+                            };
+                        }
+                        frame
+                    })
+            }
             (Some(motor), None) => motor.step(sim, intent),
             (None, _) => sim.step(control.v_des, control.omega_des),
         };

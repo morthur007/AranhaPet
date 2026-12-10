@@ -192,7 +192,11 @@ fn run(
         hunt += u64::from(b.brain.decision.action == Action::Hunt);
         strike += u64::from(b.brain.decision.phase == Phase::Strike);
         requests += u64::from(b.brain.decision.capture.is_some());
-        spawned += b.events.iter().filter(|e| matches!(e, EcoEvent::Spawned(..))).count() as u64;
+        spawned += b
+            .events
+            .iter()
+            .filter(|e| matches!(e, EcoEvent::Spawned(..)))
+            .count() as u64;
         landed_ticks += u64::from(active.ecology().prey().iter().any(|p| p.landed()));
         min_planar = min_planar.min(b.brain.min_clearance);
         tick += 1;

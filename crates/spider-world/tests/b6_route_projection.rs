@@ -16,14 +16,12 @@ fn near_rail_start_keeps_exact_projection_and_real_connector() {
             windows: vec![
                 Window {
                     id: "main".into(),
-                    rect: Rect::new(Vec2::new(900.0, 700.0), Vec2::new(1600.0, 1100.0))
-                        .unwrap(),
+                    rect: Rect::new(Vec2::new(900.0, 700.0), Vec2::new(1600.0, 1100.0)).unwrap(),
                     z: 1,
                 },
                 Window {
                     id: "side".into(),
-                    rect: Rect::new(Vec2::new(1600.0, 950.0), Vec2::new(2000.0, 1350.0))
-                        .unwrap(),
+                    rect: Rect::new(Vec2::new(1600.0, 950.0), Vec2::new(2000.0, 1350.0)).unwrap(),
                     z: 2,
                 },
             ],
