@@ -62,7 +62,7 @@ fn strike_survives_threshold_crossing_during_motor_settle() {
         assert!(matches!(
             d.goal,
             Goal::GoTo {
-                pace: Pace::Run,
+                pace: Pace::Walk,
                 ..
             }
         ));

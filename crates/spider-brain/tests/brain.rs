@@ -61,7 +61,7 @@ fn hunger_selects_reachable_prey_and_never_airborne() {
     assert!(matches!(
         d.goal,
         Goal::GoTo {
-            pace: Pace::Run,
+            pace: Pace::Walk,
             ..
         }
     ));

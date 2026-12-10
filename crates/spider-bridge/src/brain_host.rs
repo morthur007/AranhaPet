@@ -254,7 +254,9 @@ impl BrainHost {
                 &self.config,
             )
             .ok()?;
-        if preview.state == NavState::Blocked {
+        if preview.state == NavState::Blocked
+            && !(stimulus.is_some() && point.dist(self.sim.body.pos) <= 1e-8)
+        {
             return None;
         }
         let direction = preview
@@ -278,6 +280,43 @@ impl BrainHost {
             refuge,
         })
     }
+    /// A perched fly is approached at the body's mouth standoff, not at
+    /// the fly's own center. Intersect the reach circle with visible straight
+    /// spans. The real graph planner supplies the cost of every candidate.
+    fn fly_attack_candidates(&self, rail: &spider_world::Rail, prey: &Stimulus) -> Vec<Candidate> {
+        if !prey.landed {
+            return Vec::new();
+        }
+        let mouth = self.pose().mouth.distance(self.pose().center);
+        let mut result = Vec::new();
+        if mouth <= 1e-8 {
+            return result;
+        }
+        for segment in rail.cumulative.windows(2) {
+            let a = rail.point_at(segment[0]);
+            let b = rail.point_at(segment[1]);
+            let tangent = (b - a).normalized_or_zero();
+            let offset = prey.pos.vec() - a;
+            let along = offset.dot(tangent);
+            let perpendicular = (offset - tangent * along).len();
+            if perpendicular > mouth || tangent.len() <= 1e-8 {
+                continue;
+            }
+            let delta = (mouth * mouth - perpendicular * perpendicular).max(0.0).sqrt();
+            for local in [along - delta, along + delta] {
+                let s = segment[0] + local;
+                if !(segment[0]..=segment[1]).contains(&s) || !rail.is_visible(s)
+                    || result.iter().any(|c: &Candidate| (c.s - s).abs() <= 1e-8)
+                {
+                    continue;
+                }
+                if let Some(candidate) = self.route_candidate(&rail.id, s, Some(prey.id), false) {
+                    result.push(candidate);
+                }
+            }
+        }
+        result
+    }
     /// All costs come from the same immutable route planner used by the runtime.
     /// Corners and interval midpoints are exploration/refuge candidates.
     pub fn candidates(&self, stimuli: &[Stimulus]) -> Vec<Candidate> {
@@ -294,6 +333,10 @@ impl BrainHost {
                 continue;
             }
             for s in &stimulus {
+                if s.kind == Kind::Fly {
+                    result.extend(self.fly_attack_candidates(rail, s));
+                    continue;
+                }
                 if let Some(projection) = self.world.project_visible(&rail.id, s.pos.vec()) {
                     let mouth_offset = self.pose().mouth.distance(self.pose().center);
                     if s.kind.prey()

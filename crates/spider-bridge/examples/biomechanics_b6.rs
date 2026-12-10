@@ -122,7 +122,11 @@ fn run(
     );
     writeln!(coverage, "tick,hunt_ticks,strike_ticks,capture_requests,spawned,landed_prey_ticks,captures,min_planar_gap,margin_interventions,margin_stops,margin_preview_ticks,max_stop_streak")
         .map_err(|e| e.to_string())?;
+    let mut hunting = std::io::BufWriter::new(
+        fs::File::create(out.join(format!("{name}-hunt.log"))).map_err(|e| e.to_string())?,
+    );
     while tick < ticks || (tick == ticks && pending.is_some()) {
+        let pre_pose = active.host().pose();
         let stimuli = external(tick);
         let hour = ((12 + tick / 216_000) % 24) as u8;
         let quiet = tick % 18_000 >= 14_400;
@@ -146,6 +150,21 @@ fn run(
                 format!("spatial {name} tick {tick}: {e}; history={evidence:?}")
             })?;
         spatial_time.push(start.elapsed().as_secs_f64() * 1000.0);
+        // Excluded from timing. The fixture uses 0.4 physical px / canonical u.
+        // Record the exact pre-motor mouth, post-ecology prey, and takeoff events.
+        if (b.brain.decision.action == Action::Hunt && tick.is_multiple_of(30))
+            || b.events.iter().any(|e| matches!(e, EcoEvent::TookOff(_) | EcoEvent::Captured(..)))
+        {
+            let nearest = active.ecology().prey().iter().filter(|p| p.landed()).map(|p| {
+                let (x, y) = p.pos.xy();
+                Vec2::new(x / 0.4, y / 0.4).dist(pre_pose.mouth.vec())
+            }).min_by(f64::total_cmp);
+            writeln!(hunting, "tick={tick} pre_pose={pre_pose:?} nearest_landed_u={nearest:?} decision={:?} feedback={:?} prey={:?} events={:?} evidence={:?}",
+                b.brain.decision, b.brain.feedback, active.ecology().prey(), b.events, b.evidence).map_err(|e| e.to_string())?;
+            if tick.is_multiple_of(3600) || b.confirmed.is_some() {
+                hunting.flush().map_err(|e| e.to_string())?;
+            }
+        }
         let guard = active.host().spatial().ok_or("missing active guard")?;
         let margin = active.host().margin_stats().ok_or("missing planar guard")?;
         if trace.len() == 120 {

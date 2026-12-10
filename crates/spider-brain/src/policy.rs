@@ -318,7 +318,8 @@ impl Brain {
                     return None;
                 }
                 let size = 1.0 - smoothstep(s.size / (self.radius * self.config.max_prey_ratio));
-                let cost = self.cost(p, c, Pace::Run);
+                let pace = if s.kind == Kind::Fly { Pace::Walk } else { Pace::Run };
+                let cost = self.cost(p, c, pace);
                 let value = linear(size * t.confidence / (1.0 + cost / 10.0));
                 Some((s.clone(), c.clone(), value))
             })
@@ -774,11 +775,23 @@ impl Brain {
                     });
                     return Some(s.id);
                 }
-                // A pace transition includes a physical stop and recovery in the
-                // host. Do not cancel a launched strike merely because the prey
-                // crosses the entry threshold while we settle. The outer stalk
-                // radius is the exit threshold; loss/size and reflex guards above
-                // remain immediate. Approach and Strike share the Run profile.
+                // A landed fly reacts to fast closing motion. Keep one Walk
+                // profile throughout its ground approach, rather than switching
+                // to Run exactly when we enter the fly's alert radius. At a
+                // reachable standoff, turn the mouth toward the target instead
+                // of issuing a new translation. Capture still uses the actual
+                // pre-tick mouth and unchanged radius above.
+                if s.kind == Kind::Fly && (p.feedback.stopped || matches!(&self.current, Goal::Face { .. })) {
+                    let mouth_offset = p.body.mouth.distance(p.body.center);
+                    let center_distance = p.body.center.distance(s.pos);
+                    if (center_distance - mouth_offset).abs() <= self.config.capture_radius * self.radius {
+                        self.phase = Phase::Strike;
+                        self.current = Goal::Face { target: s.pos };
+                        return None;
+                    }
+                }
+                // Preserve strike hysteresis across its entry threshold.
+                // Loss/size and urgent reflex guards above remain immediate.
                 // A moving ant can outrun Creep. Once pursuing a terrestrial
                 // prey, keep the running approach across its endpoint turns.
                 let pursue_ant = s.kind == Kind::Ant
@@ -794,7 +807,9 @@ impl Brain {
                 } else {
                     Phase::Approach
                 };
-                let pace = if phase == Phase::Stalk {
+                let pace = if s.kind == Kind::Fly {
+                    Pace::Walk
+                } else if phase == Phase::Stalk {
                     Pace::Creep
                 } else {
                     Pace::Run

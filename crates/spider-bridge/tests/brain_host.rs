@@ -58,9 +58,12 @@ fn host_filters_tiny_rails_and_uses_actual_route_cost() {
     assert!(candidates.iter().all(|c| c.rail != "window:tiny"));
     let target = candidates
         .iter()
-        .find(|c| c.stimulus == Some(1) && c.rail == "window:main")
+        .filter(|c| c.stimulus == Some(1) && c.rail == "window:main")
+        .min_by(|a, b| a.route_cost.total_cmp(&b.route_cost))
         .unwrap();
-    assert!((target.route_cost - 420.0).abs() < 1e-8);
+    let mouth = host.pose().mouth.distance(host.pose().center);
+    assert!((target.route_cost - (420.0 - mouth)).abs() < 1e-8);
+    assert!((target.point.distance(Point::new(1420.0, 700.0)) - mouth).abs() < 1e-8);
     assert!(target.heading_error.abs() < 1e-8);
 }
 #[test]
@@ -69,15 +72,15 @@ fn host_hunts_with_certified_motor_and_acknowledges_capture() {
     host.brain_mut().drives.hunger = 1.0;
     let prey = fly(Point::new(1450.0, 700.0));
     let mut caught = false;
-    let mut saw_run = false;
+    let mut saw_walk = false;
     for _ in 0..1800 {
         let output = host
             .tick_canonical(std::slice::from_ref(&prey), &[], 12, false, false, None)
             .unwrap();
-        saw_run |= matches!(
+        saw_walk |= matches!(
             output.decision.goal,
             Goal::GoTo {
-                pace: spider_brain::Pace::Run,
+                pace: spider_brain::Pace::Walk,
                 ..
             }
         );
@@ -87,7 +90,7 @@ fn host_hunts_with_certified_motor_and_acknowledges_capture() {
             break;
         }
     }
-    assert!(saw_run && caught, "no real capture request");
+    assert!(saw_walk && caught, "no real capture request");
     let before = host.brain().drives.hunger;
     host.tick_canonical(&[], &[], 12, false, false, Some(1))
         .unwrap();
