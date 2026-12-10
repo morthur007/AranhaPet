@@ -7,6 +7,8 @@ use super::{
 };
 use crate::vec3::Vec3;
 
+pub mod dynamics;
+
 pub const SUBSTEPS_PER_TICK: u32 = 16;
 pub const JUMP_DT: f64 = 1.0 / 960.0;
 pub const PREP_END: u32 = 96;
