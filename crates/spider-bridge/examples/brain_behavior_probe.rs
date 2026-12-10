@@ -168,6 +168,7 @@ fn goal_fields(goal: &Goal) -> (&str, &str, f64, &str) {
         } => ("GoTo", rail, *s, pace(*p)),
         Goal::Follow { rail, pace: p, .. } => ("Follow", rail, 0.0, pace(*p)),
         Goal::Face { .. } => ("Face", "", 0.0, ""),
+        Goal::GoToPoint { pace: p, .. } => ("GoToPoint", "", 0.0, pace(*p)),
         Goal::Hold => ("Hold", "", 0.0, ""),
     }
 }

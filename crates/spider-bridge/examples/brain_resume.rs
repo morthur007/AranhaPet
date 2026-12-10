@@ -283,6 +283,7 @@ fn run(
         let goal = match &d.goal {
             Goal::GoTo { .. } => "GoTo",
             Goal::Follow { .. } => "Follow",
+            Goal::GoToPoint { .. } => "GoToPoint",
             Goal::Face { .. } => "Face",
             Goal::Hold => "Hold",
         };

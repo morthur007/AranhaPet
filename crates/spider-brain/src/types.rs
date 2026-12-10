@@ -49,6 +49,11 @@ pub enum Goal {
         target: Point,
     },
     Hold,
+    GoToPoint {
+        target: Point,
+        tol: f64,
+        pace: Pace,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -139,6 +144,119 @@ impl Candidate {
         }
     }
 }
+
+/// Stable spatial memory cell, not a locomotion constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Region {
+    pub col: u8,
+    pub row: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpatialCandidate {
+    pub stimulus: Option<u64>,
+    pub region: Region,
+    pub point: Point,
+    pub route_cost: f64,
+    pub heading_error: f64,
+    /// A rest/exploration waypoint. No physical shelter is implied.
+    pub rest_site: bool,
+}
+
+/// Shared policy vocabulary. The legacy candidate retains its exact rail/s
+/// semantics; a spatial candidate compares actual XY distances.
+#[doc(hidden)]
+pub trait CandidateTarget: Clone {
+    fn valid(&self) -> bool;
+    fn goal(&self, pace: Pace, tol: f64) -> Goal;
+    fn stimulus(&self) -> Option<u64>;
+    fn point(&self) -> Point;
+    fn route_cost(&self) -> f64;
+    fn heading_error(&self) -> f64;
+    fn refuge(&self) -> bool;
+    fn memory_key(&self) -> String;
+    fn cmp_location(&self, other: &Self) -> std::cmp::Ordering;
+    fn same_destination(&self, other: &Self, tol: f64) -> bool;
+}
+
+impl CandidateTarget for Candidate {
+    fn valid(&self) -> bool {
+        Candidate::valid(self)
+    }
+    fn goal(&self, pace: Pace, tol: f64) -> Goal {
+        Candidate::goal(self, pace, tol)
+    }
+    fn stimulus(&self) -> Option<u64> {
+        self.stimulus
+    }
+    fn point(&self) -> Point {
+        self.point
+    }
+    fn route_cost(&self) -> f64 {
+        self.route_cost
+    }
+    fn heading_error(&self) -> f64 {
+        self.heading_error
+    }
+    fn refuge(&self) -> bool {
+        self.refuge
+    }
+    fn memory_key(&self) -> String {
+        self.rail.clone()
+    }
+    fn cmp_location(&self, other: &Self) -> std::cmp::Ordering {
+        self.rail
+            .cmp(&other.rail)
+            .then_with(|| self.s.total_cmp(&other.s))
+    }
+    fn same_destination(&self, other: &Self, tol: f64) -> bool {
+        self.rail == other.rail && (self.s - other.s).abs() <= tol
+    }
+}
+
+impl CandidateTarget for SpatialCandidate {
+    fn valid(&self) -> bool {
+        self.point.finite()
+            && self.route_cost.is_finite()
+            && self.route_cost >= 0.0
+            && self.heading_error.is_finite()
+            && self.heading_error.abs() <= std::f64::consts::PI + 1e-12
+    }
+    fn goal(&self, pace: Pace, tol: f64) -> Goal {
+        Goal::GoToPoint {
+            target: self.point,
+            tol,
+            pace,
+        }
+    }
+    fn stimulus(&self) -> Option<u64> {
+        self.stimulus
+    }
+    fn point(&self) -> Point {
+        self.point
+    }
+    fn route_cost(&self) -> f64 {
+        self.route_cost
+    }
+    fn heading_error(&self) -> f64 {
+        self.heading_error
+    }
+    fn refuge(&self) -> bool {
+        self.rest_site
+    }
+    fn memory_key(&self) -> String {
+        format!("ground:{}:{}", self.region.col, self.region.row)
+    }
+    fn cmp_location(&self, other: &Self) -> std::cmp::Ordering {
+        self.region
+            .cmp(&other.region)
+            .then_with(|| self.point.x.total_cmp(&other.point.x))
+            .then_with(|| self.point.y.total_cmp(&other.point.y))
+    }
+    fn same_destination(&self, other: &Self, tol: f64) -> bool {
+        self.point.distance(other.point) <= tol
+    }
+}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Feedback {
     pub stopped: bool,
@@ -148,12 +266,12 @@ pub struct Feedback {
     pub captured: Option<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Percept {
+pub struct Percept<C = Candidate> {
     pub tick: u64,
     pub hour: u8,
     pub body: Pose,
     pub stimuli: Vec<Stimulus>,
-    pub candidates: Vec<Candidate>,
+    pub candidates: Vec<C>,
     pub feedback: Feedback,
     pub urgent: bool,
     pub quiet: bool,

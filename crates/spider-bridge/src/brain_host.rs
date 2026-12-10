@@ -465,6 +465,7 @@ impl BrainHost {
             })?;
         }
         match goal {
+            Goal::GoToPoint { .. } => Err("spatial goal requires the continuous host".into()),
             Goal::Hold => self.stop(),
             Goal::Face { target } => {
                 self.stop()?;

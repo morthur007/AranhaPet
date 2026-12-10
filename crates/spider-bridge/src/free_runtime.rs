@@ -129,6 +129,14 @@ impl FreeRuntime {
         let (x, y) = self.envelope.anchors.mouth;
         body.pos + Vec2::new(x, y).rotate(body.heading)
     }
+    pub fn eyes_position(&self) -> Vec2 {
+        let body = self.sim.body;
+        let (x, y) = self.envelope.anchors.eyes;
+        body.pos + Vec2::new(x, y).rotate(body.heading)
+    }
+    pub fn goal_tolerance(&self) -> f64 {
+        self.config.goal_tolerance
+    }
     pub fn world(&self) -> ContinuousWorld {
         self.world
     }

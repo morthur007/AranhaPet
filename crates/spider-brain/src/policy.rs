@@ -1,5 +1,5 @@
 use crate::*;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use spider_core::{rng::Pcg32, Vec2};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -51,8 +51,8 @@ struct PendingCapture {
     tick: u64,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Brain {
+#[serde(deny_unknown_fields, rename = "Brain")]
+pub struct BrainPolicy<C> {
     config: Temperament,
     radius: f64,
     seed: u64,
@@ -66,7 +66,7 @@ pub struct Brain {
     since: u64,
     previous: Option<(Action, u64)>,
     target: Option<u64>,
-    destination: Option<Candidate>,
+    destination: Option<C>,
     current: Goal,
     pending: Option<PendingCapture>,
     reflex: bool,
@@ -76,7 +76,10 @@ pub struct Brain {
     scores: Vec<Score>,
     trace: VecDeque<Decision>,
 }
-impl Brain {
+pub type Brain = BrainPolicy<Candidate>;
+pub type SpatialBrain = BrainPolicy<SpatialCandidate>;
+
+impl<C: CandidateTarget + Serialize + DeserializeOwned> BrainPolicy<C> {
     pub fn new(config: Temperament, seed: u64, radius: f64) -> Result<Self, String> {
         config.validate()?;
         if !radius.is_finite() || radius <= 0.0 {
@@ -143,7 +146,7 @@ impl Brain {
         }
         Ok(b)
     }
-    fn validate_input(&self, p: &Percept) -> Result<(), String> {
+    fn validate_input(&self, p: &Percept<C>) -> Result<(), String> {
         let mut ids = BTreeSet::new();
         if p.tick != self.next_tick
             || p.tick == u64::MAX
@@ -162,7 +165,7 @@ impl Brain {
         Ok(())
     }
     /// Pure canonical FOV; vibration is omnidirectional with linear attenuation.
-    pub fn perceive(&self, p: &Percept) -> Vec<Stimulus> {
+    pub fn perceive(&self, p: &Percept<C>) -> Vec<Stimulus> {
         let mut visible = Vec::new();
         let eyes = p.body.eyes.vec();
         let forward = Vec2::from_angle(p.body.heading);
@@ -221,7 +224,7 @@ impl Brain {
     // The reflex latches only an actually perceived dangerous entity. A
     // stationary lingering cursor remains dangerous; an unseen one is a
     // decaying memory, not omniscient access to the stimulus list.
-    fn threat(&self, p: &Percept, visible: &[Stimulus]) -> Option<(Stimulus, f64, f64)> {
+    fn threat(&self, p: &Percept<C>, visible: &[Stimulus]) -> Option<(Stimulus, f64, f64)> {
         let mut candidates: Vec<(Stimulus, f64)> = visible
             .iter()
             .filter(|s| matches!(s.kind, Kind::Cursor | Kind::Vibration))
@@ -260,7 +263,7 @@ impl Brain {
         }
         best
     }
-    fn integrate(&mut self, p: &Percept, threat: f64, salience: f64) {
+    fn integrate(&mut self, p: &Percept<C>, threat: f64, salience: f64) {
         let r = &self.config.rates;
         let d = &mut self.drives;
         let moving = linear(p.body.speed.abs() / self.config.motion.run);
@@ -302,20 +305,16 @@ impl Brain {
         d.shelter_need =
             linear(d.shelter_need + DT * r.shelter * (if resting { -1.0 } else { 1.0 }));
     }
-    fn cost(&self, p: &Percept, c: &Candidate, pace: Pace) -> f64 {
+    fn cost(&self, p: &Percept<C>, c: &C, pace: Pace) -> f64 {
         self.config
             .motion
-            .travel_time(c.route_cost, c.heading_error, p.body.speed.abs(), pace)
+            .travel_time(c.route_cost(), c.heading_error(), p.body.speed.abs(), pace)
     }
-    fn prey_candidate(
-        &self,
-        p: &Percept,
-        visible: &[Stimulus],
-    ) -> Option<(Stimulus, Candidate, f64)> {
+    fn prey_candidate(&self, p: &Percept<C>, visible: &[Stimulus]) -> Option<(Stimulus, C, f64)> {
         p.candidates
             .iter()
             .filter_map(|c| {
-                let id = c.stimulus?;
+                let id = c.stimulus()?;
                 let t = self.tracks.iter().find(|t| t.stimulus.id == id)?;
                 let s = visible.iter().find(|s| s.id == id)?;
                 if !s.edible() || s.size / self.radius >= self.config.max_prey_ratio {
@@ -334,16 +333,15 @@ impl Brain {
             .max_by(|a, b| {
                 a.2.total_cmp(&b.2)
                     .then_with(|| b.0.id.cmp(&a.0.id))
-                    .then_with(|| b.1.rail.cmp(&a.1.rail))
-                    .then_with(|| b.1.s.total_cmp(&a.1.s))
+                    .then_with(|| b.1.cmp_location(&a.1))
             })
     }
     // Conservative ETA to a *complete* escape waypoint, not the whole
     // distant refuge. The A2.3 measured ramp time is included on straight
     // departures too. This is a planning estimate, not a certified ETA.
-    fn escape_eta(&self, p: &Percept, c: &Candidate) -> f64 {
+    fn escape_eta(&self, p: &Percept<C>, c: &C) -> f64 {
         let motion = &self.config.motion;
-        let turning = motion.turn_cost(c.heading_error, Pace::Run) > 0.0;
+        let turning = motion.turn_cost(c.heading_error(), Pace::Run) > 0.0;
         let launch = if turning {
             0.0
         } else {
@@ -351,39 +349,38 @@ impl Brain {
         };
         self.cost(p, c, Pace::Run) + launch + motion.run_accel_time
     }
-    fn away(&self, p: &Percept, c: &Candidate, threat: &Stimulus) -> bool {
-        let direction = Vec2::from_angle(p.body.heading + c.heading_error);
+    fn away(&self, p: &Percept<C>, c: &C, threat: &Stimulus) -> bool {
+        let direction = Vec2::from_angle(p.body.heading + c.heading_error());
         let from_threat = p.body.center.vec() - threat.pos.vec();
         direction.dot(from_threat) > 0.0
-            && c.point.distance(threat.pos) > from_threat.len() + self.config.goal_tolerance
+            && c.point().distance(threat.pos) > from_threat.len() + self.config.goal_tolerance
     }
-    fn refuge(&self, p: &Percept, threat: &Stimulus, arrival: f64) -> Option<Candidate> {
+    fn refuge(&self, p: &Percept<C>, threat: &Stimulus, arrival: f64) -> Option<C> {
         p.candidates
             .iter()
             .filter(|c| {
-                c.stimulus.is_none()
-                    && c.route_cost > self.config.goal_tolerance
+                c.stimulus().is_none()
+                    && c.route_cost() > self.config.goal_tolerance
                     && self.away(p, c, threat)
                     && self.escape_eta(p, c) < arrival
             })
             .min_by(|a, b| {
                 self.escape_eta(p, a)
                     .total_cmp(&self.escape_eta(p, b))
-                    .then_with(|| a.rail.cmp(&b.rail))
-                    .then_with(|| a.s.total_cmp(&b.s))
+                    .then_with(|| a.cmp_location(b))
             })
             .cloned()
     }
     // Rest is not a long-distance locomotion goal. Five seconds is a
     // behavioural travel budget, not a mechanical limit. Quiet requests
     // hold locally; a non-quiet tired spider can choose a nearby refuge.
-    fn rest_destination(&self, p: &Percept) -> Option<Candidate> {
+    fn rest_destination(&self, p: &Percept<C>) -> Option<C> {
         const MAX_REST_TRAVEL_SECONDS: f64 = 5.0;
         if p.quiet
             || p.candidates.iter().any(|c| {
-                c.refuge
-                    && c.stimulus.is_none()
-                    && c.point.distance(p.body.center) <= self.config.goal_tolerance
+                c.refuge()
+                    && c.stimulus().is_none()
+                    && c.point().distance(p.body.center) <= self.config.goal_tolerance
             })
         {
             return None;
@@ -391,37 +388,35 @@ impl Brain {
         p.candidates
             .iter()
             .filter(|c| {
-                c.refuge
-                    && c.stimulus.is_none()
-                    && c.route_cost > self.config.goal_tolerance
+                c.refuge()
+                    && c.stimulus().is_none()
+                    && c.route_cost() > self.config.goal_tolerance
                     && self.cost(p, c, Pace::Walk) <= MAX_REST_TRAVEL_SECONDS
             })
             .min_by(|a, b| {
                 self.cost(p, a, Pace::Walk)
                     .total_cmp(&self.cost(p, b, Pace::Walk))
-                    .then_with(|| a.rail.cmp(&b.rail))
-                    .then_with(|| a.s.total_cmp(&b.s))
+                    .then_with(|| a.cmp_location(b))
             })
             .cloned()
     }
-    fn exploration(&self, p: &Percept) -> Option<Candidate> {
+    fn exploration(&self, p: &Percept<C>) -> Option<C> {
         p.candidates
             .iter()
             .filter(|c| {
-                c.refuge && c.stimulus.is_none() && c.route_cost > self.config.goal_tolerance
+                c.refuge() && c.stimulus().is_none() && c.route_cost() > self.config.goal_tolerance
             })
             .min_by(|a, b| {
                 self.visits
-                    .get(&a.rail)
+                    .get(&a.memory_key())
                     .copied()
                     .unwrap_or(0)
-                    .cmp(&self.visits.get(&b.rail).copied().unwrap_or(0))
+                    .cmp(&self.visits.get(&b.memory_key()).copied().unwrap_or(0))
                     .then_with(|| {
                         self.cost(p, a, Pace::Walk)
                             .total_cmp(&self.cost(p, b, Pace::Walk))
                     })
-                    .then_with(|| a.rail.cmp(&b.rail))
-                    .then_with(|| a.s.total_cmp(&b.s))
+                    .then_with(|| a.cmp_location(b))
             })
             .cloned()
     }
@@ -438,7 +433,7 @@ impl Brain {
     }
     fn compute_scores(
         &self,
-        p: &Percept,
+        p: &Percept<C>,
         prey: f64,
         interest: f64,
         explore: bool,
@@ -513,13 +508,7 @@ impl Brain {
         });
         scores
     }
-    fn start(
-        &mut self,
-        action: Action,
-        tick: u64,
-        target: Option<u64>,
-        destination: Option<Candidate>,
-    ) {
+    fn start(&mut self, action: Action, tick: u64, target: Option<u64>, destination: Option<C>) {
         if self.action != action {
             self.previous = Some((self.action, tick));
         }
@@ -532,7 +521,7 @@ impl Brain {
     }
     fn decide(
         &mut self,
-        p: &Percept,
+        p: &Percept<C>,
         visible: &[Stimulus],
         threat: Option<&(Stimulus, f64, f64)>,
         force: bool,
@@ -543,7 +532,7 @@ impl Brain {
         let investigate = interest.as_ref().and_then(|s| {
             p.candidates
                 .iter()
-                .filter(|c| c.stimulus == Some(s.id))
+                .filter(|c| c.stimulus() == Some(s.id))
                 .min_by(|a, b| {
                     self.cost(p, a, Pace::Creep)
                         .total_cmp(&self.cost(p, b, Pace::Creep))
@@ -573,11 +562,9 @@ impl Brain {
             && !p.feedback.arrived
             && p.tick - self.since < self.config.max_action_ticks
             && self.destination.as_ref().is_some_and(|old| {
-                let near = old.point.distance(p.body.center) <= self.config.goal_tolerance;
+                let near = old.point().distance(p.body.center) <= self.config.goal_tolerance;
                 let current = p.candidates.iter().find(|c| {
-                    c.rail == old.rail
-                        && (c.s - old.s).abs() <= self.config.goal_tolerance
-                        && c.stimulus.is_none()
+                    c.same_destination(old, self.config.goal_tolerance) && c.stimulus().is_none()
                 });
                 if near {
                     return true;
@@ -698,7 +685,7 @@ impl Brain {
     }
     fn advance(
         &mut self,
-        p: &Percept,
+        p: &Percept<C>,
         visible: &[Stimulus],
         arrived: bool,
         allow_capture: bool,
@@ -844,13 +831,15 @@ impl Brain {
                     let best = p
                         .candidates
                         .iter()
-                        .filter(|c| c.stimulus == Some(s.id))
+                        .filter(|c| c.stimulus() == Some(s.id))
                         .min_by(|a, b| self.cost(p, a, pace).total_cmp(&self.cost(p, b, pace)))
                         .cloned();
                     if let Some(c) = best {
-                        if self.destination.as_ref().is_none_or(|old| {
-                            old.rail != c.rail || (old.s - c.s).abs() > tol || arrived
-                        }) {
+                        if self
+                            .destination
+                            .as_ref()
+                            .is_none_or(|old| !old.same_destination(&c, tol) || arrived)
+                        {
                             self.destination = Some(c);
                         }
                     } else {
@@ -866,7 +855,7 @@ impl Brain {
         }
         None
     }
-    pub fn tick(&mut self, p: &Percept) -> Result<Decision, String> {
+    pub fn tick(&mut self, p: &Percept<C>) -> Result<Decision, String> {
         self.tick_with_capture_permission(p, true)
     }
 
@@ -874,7 +863,7 @@ impl Brain {
     /// nutrition while the motor has no certified grounded mouth contact.
     pub fn tick_with_capture_permission(
         &mut self,
-        p: &Percept,
+        p: &Percept<C>,
         allow_capture: bool,
     ) -> Result<Decision, String> {
         self.validate_input(p)?;
@@ -914,7 +903,7 @@ impl Brain {
         self.integrate(p, strength, salience);
         if arrived {
             if let Some(c) = &self.destination {
-                let count = self.visits.entry(c.rail.clone()).or_default();
+                let count = self.visits.entry(c.memory_key()).or_default();
                 *count = count.saturating_add(1);
             }
         }
