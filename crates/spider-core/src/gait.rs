@@ -387,6 +387,126 @@ impl Simulation {
         Ok(())
     }
 
+    /// Commit the settled endpoint of an independently preflighted jump.
+    /// During flight the owner must not expose this frozen planar state or
+    /// call the gait scheduler. This is locomotion, not surface transport.
+    /// The caller owns the 960 Hz physical/world proof; this boundary checks
+    /// clock, settled endpoint compatibility and the final planar invariants.
+    pub fn commit_preflighted_jump(
+        &mut self,
+        plan: &crate::biomechanics::jump::JumpPlan,
+    ) -> Result<FrameReport, String> {
+        use crate::biomechanics::jump::SUBSTEPS_PER_TICK;
+        const TOL: f64 = 1e-7;
+        let first = plan.samples.first().ok_or("empty jump")?;
+        let last = plan.samples.last().ok_or("empty jump")?;
+        let substeps = u64::try_from(plan.samples.len() - 1)
+            .map_err(|_| "jump duration overflow")?;
+        let stride = u64::from(SUBSTEPS_PER_TICK);
+        if self.dt.to_bits() != (1.0_f64 / 60.0).to_bits()
+            || !self.turn_entry().settled
+            || self.legs.iter().any(|l| l.last_transition_tick.is_some_and(|t| {
+                self.tick.saturating_sub(t) < self.gait.cooldown_ticks
+            }))
+            || substeps == 0
+            || !substeps.is_multiple_of(stride)
+            || first.velocity.len() > TOL
+            || last.velocity.len() > TOL
+            || plan.samples.iter().enumerate().any(|(i, s)| {
+                s.pose.tick != i as u64
+                    || !s.velocity.is_finite()
+                    || !s.pose.body.origin.is_finite()
+                    || !s.pose.body.yaw.is_finite()
+                    || !s.pose.issues.is_empty()
+                    || s.pose.legs.len() != self.legs.len()
+                    || s.pose.legs.iter().any(|l| !l.target.is_finite() || l.geometry.is_err())
+            })
+        {
+            return Err("invalid jump clock, samples or entry".into());
+        }
+        let matches = |sim: &Self, pose: &crate::biomechanics::Frame3D| {
+            sim.body.pos.dist(pose.body.origin.xy()) <= TOL
+                && (sim.body.heading - pose.body.yaw).abs() <= TOL
+                && sim.legs.iter().all(|leg| {
+                    pose.legs.iter().any(|p| {
+                        p.name == leg.config.name
+                            && p.stance
+                            && leg.mode.is_stance()
+                            && p.target.z.abs() <= TOL
+                            && p.target.xy().dist(leg.foot_world()) <= TOL
+                    })
+                })
+        };
+        if !matches(self, &first.pose) {
+            return Err("jump start anchors do not match simulation".into());
+        }
+        let mut candidate = self.clone();
+        // Reuse the coordinate/cache translation primitive, but record the
+        // displacement as a jump with its own clock and hash domain below.
+        candidate.apply_frame_delta(last.pose.body.origin.xy() - self.body.pos)?;
+        candidate.tick = self.tick.checked_add(substeps / stride).ok_or("jump tick overflow")?;
+        if !matches(&candidate, &last.pose) || !candidate.turn_entry().settled {
+            return Err("jump endpoint does not match settled gait".into());
+        }
+        // Preserve gait bookkeeping: every leg must release and land once.
+        // Round the local contact time up to its enclosing canonical tick.
+        for leg in &mut candidate.legs {
+            let mut previous = true;
+            let mut transitions = 0_u64;
+            let mut contact = None;
+            for sample in &plan.samples {
+                let mut matching = sample.pose.legs.iter().filter(|p| p.name == leg.config.name);
+                let p = matching.next().ok_or("missing jump leg")?;
+                if matching.next().is_some() {
+                    return Err("duplicate jump leg".into());
+                }
+                if p.stance != previous {
+                    transitions += 1;
+                    if p.stance {
+                        contact = self.tick.checked_add(sample.pose.tick.div_ceil(stride));
+                    }
+                    previous = p.stance;
+                }
+            }
+            if transitions != 2 || !previous || contact.is_none() {
+                return Err("jump leg must release and land exactly once".into());
+            }
+            leg.transition_count = leg.transition_count.checked_add(transitions)
+                .ok_or("jump transition counter overflow")?;
+            leg.last_transition_tick = contact;
+        }
+        let frame = candidate.initial_frame()?;
+        if !frame.violations.is_empty() {
+            return Err(format!("jump endpoint violations: {:?}", frame.violations));
+        }
+        // A distinct event domain: include actual sampled body/foot motion,
+        // not a fake sequence of stationary or transported planar frames.
+        hash_byte(&mut candidate.trajectory_hash, 0xfe);
+        hash_u64(&mut candidate.trajectory_hash, self.tick);
+        hash_u64(&mut candidate.trajectory_hash, substeps);
+        for s in &plan.samples {
+            hash_u64(&mut candidate.trajectory_hash, s.pose.tick);
+            for v in [s.pose.body.origin, s.velocity] {
+                for n in [v.x, v.y, v.z] {
+                    hash_f64(&mut candidate.trajectory_hash, n);
+                }
+            }
+            hash_f64(&mut candidate.trajectory_hash, s.pose.body.yaw);
+            for leg in &s.pose.legs {
+                for byte in leg.name.bytes() {
+                    hash_byte(&mut candidate.trajectory_hash, byte);
+                }
+                for n in [leg.target.x, leg.target.y, leg.target.z] {
+                    hash_f64(&mut candidate.trajectory_hash, n);
+                }
+                hash_byte(&mut candidate.trajectory_hash, u8::from(leg.stance));
+            }
+        }
+        candidate.hash_frame(&frame);
+        *self = candidate;
+        Ok(frame)
+    }
+
     /// Um tick de corpo + marcha + IK + invariantes.
     pub fn step(&mut self, desired_v: f64, desired_omega: f64) -> Result<FrameReport, String> {
         self.step_internal(desired_v, desired_omega, None, false)

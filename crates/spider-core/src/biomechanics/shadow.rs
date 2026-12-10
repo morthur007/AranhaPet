@@ -213,6 +213,22 @@ impl Shadow3D {
         Ok(self)
     }
 
+    /// Create a neutral observer with the same anatomical configuration.
+    /// Only for an externally validated, fully settled discontinuity such
+    /// as a completed jump. The caller must compare the regenerated pose
+    /// against the actual last physical sample before accepting handoff.
+    pub fn neutral_after_jump(&self) -> Self {
+        let mut next = self.clone();
+        next.previous = None;
+        next.previous_v = 0.0;
+        next.height = Spring { x: self.config.height, v: 0.0 };
+        next.pitch = Spring::default();
+        next.roll = Spring::default();
+        next.abd_pitch = Spring::default();
+        next.abd_yaw = Spring::default();
+        next
+    }
+
     /// Exactly one observation per consecutive frame, or start with any tick.
     /// `transport` is the external support translation since the previous
     /// frame (zero for pure locomotion); it is removed from foot velocity.
