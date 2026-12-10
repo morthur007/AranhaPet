@@ -329,3 +329,53 @@ fn rejected_preload_near_vertex_falls_back_to_ground_without_jump() {
     assert!(host.last_rejection().is_some());
     assert_eq!(host.clock(), 1);
 }
+
+#[test]
+fn jump_metabolic_cost_is_charged_once_on_admitted_launch() {
+    let (ground, _) = fixture(1100.0);
+    let (other, _) = fixture(1100.0);
+    let prey = fly(&ground, 45.0);
+    let mut base = JumpBrainHost::new(ground).expect("base");
+    let mut cost = JumpBrainHost::new(other)
+        .expect("host")
+        .with_jump_energy_cost(1.0)
+        .expect("cost");
+    let stimuli = std::slice::from_ref(&prey);
+    let a = base
+        .tick_canonical(stimuli, &[], 12, false, false, None)
+        .expect("base tick");
+    let b = cost
+        .tick_canonical(stimuli, &[], 12, false, false, None)
+        .expect("cost tick");
+    let (BehaviorTick::Jump(a), BehaviorTick::Jump(b)) = (a, b) else {
+        panic!("expected admitted hunt jump");
+    };
+    assert_eq!(a.launch, b.launch);
+    assert_eq!(a.motion.samples, b.motion.samples);
+    let launch = b.launch.expect("launch");
+    let expected = 0.004 * launch.evidence.preload_energy / 20_000.0;
+    assert!(expected > 0.0);
+    assert!((cost.jump_energy_spent() - expected).abs() < 1e-12);
+    assert!((base.brain().drives.energy - cost.brain().drives.energy - expected).abs() < 1e-12);
+    while cost.jumping() {
+        cost.tick_canonical(stimuli, &[], 12, false, false, None)
+            .expect("jump tick");
+        assert!((cost.jump_energy_spent() - expected).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn rejected_preflight_does_not_charge_energy() {
+    let (ground, _) = fixture(900.1);
+    let prey = fly(&ground, 45.0);
+    let mut host = JumpBrainHost::new(ground)
+        .expect("host")
+        .with_jump_energy_cost(1.0)
+        .expect("cost");
+    let out = host
+        .tick_canonical(&[prey], &[], 12, false, false, None)
+        .expect("fallback");
+    assert!(matches!(out, BehaviorTick::Ground(_)));
+    assert_eq!(host.stats().rejected, 1);
+    assert_eq!(host.jump_energy_spent(), 0.0);
+}

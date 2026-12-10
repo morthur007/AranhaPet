@@ -79,6 +79,32 @@ pub struct JumpBrainHost {
     refresh: bool,
     stats: BehaviorJumpStats,
     last_rejection: Option<String>,
+    jump_energy_seconds: f64,
+    jump_energy_spent: f64,
+    last_gate: JumpGate,
+}
+
+/// First veto in the actual proposal path; not a speculative second planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpGate {
+    NotEvaluated,
+    Active,
+    QuietOrWorld,
+    CapturePending,
+    LowEnergy,
+    Cooldown,
+    NotStopped,
+    NotGoal,
+    MissingRail,
+    NotForward,
+    NotAction,
+    NoLandedFly,
+    MovingOrRange,
+    LandingRange,
+    CaptureGeometry,
+    FieldOfView,
+    PreflightRejected,
+    Launched,
 }
 
 impl JumpBrainHost {
@@ -94,7 +120,39 @@ impl JumpBrainHost {
             refresh: false,
             stats: BehaviorJumpStats::default(),
             last_rejection: None,
+            jump_energy_seconds: 0.0,
+            jump_energy_spent: 0.0,
+            last_gate: JumpGate::NotEvaluated,
         })
+    }
+
+    /// Opt-in metabolic calibration: seconds at the run energy rate per
+    /// unit of run kinetic energy. Zero preserves J2d exactly.
+    pub fn with_jump_energy_cost(mut self, seconds: f64) -> Result<Self, String> {
+        if self.clock() != 0 || !seconds.is_finite() || !(0.0..=10.0).contains(&seconds) {
+            return Err("invalid jump energy calibration or nonfresh host".into());
+        }
+        self.jump_energy_seconds = seconds;
+        Ok(self)
+    }
+
+    pub fn jump_energy_spent(&self) -> f64 {
+        self.jump_energy_spent
+    }
+
+    pub fn last_gate(&self) -> JumpGate {
+        self.last_gate
+    }
+
+    /// Latest ground planner cache; caller must exclude in-flight ticks.
+    pub fn cached_prey_route(&self, id: u64) -> bool {
+        self.ground.cached.iter().any(|c| c.stimulus == Some(id))
+    }
+
+    fn launch_debit(&self, evidence: SpringEvidence) -> f64 {
+        let cfg = self.brain().temperament();
+        self.jump_energy_seconds * cfg.rates.energy_move * evidence.preload_energy
+            / (0.5 * cfg.motion.run * cfg.motion.run)
     }
 
     pub fn clock(&self) -> u64 {
@@ -159,35 +217,45 @@ impl JumpBrainHost {
         &self,
         decision: &Decision,
         stimuli: &[Stimulus],
-    ) -> Option<(JumpCause, String, f64)> {
-        if decision.capture.is_some()
-            || self.ground.brain.drives.energy < MIN_ENERGY
-            || self.clock() < self.retry_at
-            || !self.ground.runtime.body_status(&self.ground.sim).stopped
-        {
-            return None;
+    ) -> Result<(JumpCause, String, f64), JumpGate> {
+        if decision.capture.is_some() {
+            return Err(JumpGate::CapturePending);
+        }
+        if self.ground.brain.drives.energy < MIN_ENERGY {
+            return Err(JumpGate::LowEnergy);
+        }
+        if self.clock() < self.retry_at {
+            return Err(JumpGate::Cooldown);
+        }
+        if !self.ground.runtime.body_status(&self.ground.sim).stopped {
+            return Err(JumpGate::NotStopped);
         }
         let Goal::GoTo { rail, s, pace, .. } = &decision.goal else {
-            return None;
+            return Err(JumpGate::NotGoal);
         };
         let pose = self.pose();
         let forward = Vec2::from_angle(pose.heading);
-        let destination = self.world().rail(rail)?.point_at(*s);
+        let destination = self
+            .world()
+            .rail(rail)
+            .ok_or(JumpGate::MissingRail)?
+            .point_at(*s);
         let offset = destination - pose.center.vec();
         let ahead = offset.dot(forward);
         if ahead < 20.0 || (offset - forward * ahead).len() > 1e-7 {
-            return None;
+            return Err(JumpGate::NotForward);
         }
         match decision.action {
             Action::Hunt if decision.phase == Phase::Strike && !decision.reflex => {
-                let id = self.brain().target_id()?;
+                let id = self.brain().target_id().ok_or(JumpGate::NoLandedFly)?;
                 let prey = stimuli
                     .iter()
-                    .find(|p| p.id == id && p.kind == Kind::Fly && p.landed)?;
+                    .find(|p| p.id == id && p.kind == Kind::Fly && p.landed)
+                    .ok_or(JumpGate::NoLandedFly)?;
                 // J2c only certifies a forward same-plane, same-rail landing.
                 // Do not chase moving ants with an open-loop ballistic plan.
                 if prey.vel.vec().len() > 1e-7 || !(20.0..=100.0).contains(&ahead) {
-                    return None;
+                    return Err(JumpGate::MovingOrRange);
                 }
                 let radius = self.brain().temperament().capture_radius * canonical_reach();
 
@@ -196,13 +264,13 @@ impl JumpBrainHost {
                 let desired = ahead.min(eye_distance) - RANGE_TOL - 2.0;
 
                 if !(20.0..=100.0).contains(&desired) {
-                    return None;
+                    return Err(JumpGate::LandingRange);
                 }
 
                 // The complete landing tolerance must remain within capture reach.
                 if (pose.mouth.vec() + forward * desired).dist(prey.pos.vec()) + RANGE_TOL > radius
                 {
-                    return None;
+                    return Err(JumpGate::CaptureGeometry);
                 }
 
                 // Check the worst-case forward landing against the visual field.
@@ -218,15 +286,15 @@ impl JumpBrainHost {
                     .cos();
 
                 if eye_offset.normalized_or_zero().dot(forward) < fov {
-                    return None;
+                    return Err(JumpGate::FieldOfView);
                 }
 
-                Some((JumpCause::Hunt(id), rail.clone(), desired))
+                Ok((JumpCause::Hunt(id), rail.clone(), desired))
             }
             Action::Flee if decision.reflex && *pace == Pace::Run => {
-                Some((JumpCause::Flee, rail.clone(), ahead.min(100.0)))
+                Ok((JumpCause::Flee, rail.clone(), ahead.min(100.0)))
             }
-            _ => None,
+            _ => Err(JumpGate::NotAction),
         }
     }
 
@@ -254,6 +322,13 @@ impl JumpBrainHost {
         // and history intact, so the original ground goal is still usable.
         motor.issue(NavCommand::Stop)?;
         let (_, evidence) = motor.begin_jump(rail, desired, RANGE_TOL)?;
+        let debit = self.launch_debit(evidence);
+        if !debit.is_finite()
+            || debit < 0.0
+            || (debit > 0.0 && self.brain().drives.energy - debit < MIN_ENERGY)
+        {
+            return Err("jump metabolic reserve".into());
+        }
         self.active = Some(motor);
         Ok(JumpLaunch {
             cause,
@@ -342,6 +417,7 @@ impl JumpBrainHost {
         captured: Option<u64>,
     ) -> Result<BehaviorTick, String> {
         if self.jumping() {
+            self.last_gate = JumpGate::Active;
             if captured.is_some() {
                 return Err("capture acknowledgement during jump".into());
             }
@@ -381,24 +457,35 @@ impl JumpBrainHost {
             allow_capture,
         )?;
         self.refresh = false;
+        self.last_gate = JumpGate::QuietOrWorld;
         if allow_capture && !quiet {
-            if let Some((cause, rail, desired)) = self.proposal(&decision, stimuli) {
-                self.stats.attempts += 1;
-                self.retry_at = self.clock().saturating_add(RETRY_TICKS);
-                match self.try_launch(cause, &rail, desired) {
-                    Ok(launch) => {
-                        match cause {
-                            JumpCause::Hunt(_) => self.stats.hunts += 1,
-                            JumpCause::Flee => self.stats.escapes += 1,
+            match self.proposal(&decision, stimuli) {
+                Ok((cause, rail, desired)) => {
+                    self.stats.attempts += 1;
+                    self.retry_at = self.clock().saturating_add(RETRY_TICKS);
+                    match self.try_launch(cause, &rail, desired) {
+                        Ok(launch) => {
+                            match cause {
+                                JumpCause::Hunt(_) => self.stats.hunts += 1,
+                                JumpCause::Flee => self.stats.escapes += 1,
+                            }
+                            self.last_rejection = None;
+                            self.last_gate = JumpGate::Launched;
+                            let debit = self.launch_debit(launch.evidence);
+                            let output = self.jump_tick(decision, &[], Some(launch))?;
+                            // Charge once, only after the accepted first motor tick.
+                            self.ground.brain.drives.energy -= debit;
+                            self.jump_energy_spent += debit;
+                            return Ok(output);
                         }
-                        self.last_rejection = None;
-                        return self.jump_tick(decision, &[], Some(launch));
-                    }
-                    Err(e) => {
-                        self.stats.rejected += 1;
-                        self.last_rejection = Some(e);
+                        Err(e) => {
+                            self.stats.rejected += 1;
+                            self.last_rejection = Some(e);
+                            self.last_gate = JumpGate::PreflightRejected;
+                        }
                     }
                 }
+                Err(gate) => self.last_gate = gate,
             }
         }
         let ground = self.ground.finish_ground(decision, &batch)?;
