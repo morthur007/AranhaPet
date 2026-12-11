@@ -3,6 +3,7 @@
 
 pub mod biomechanics;
 pub mod brain_host;
+pub mod capability_units;
 pub mod compact;
 pub mod continuous;
 pub mod continuous_session;
