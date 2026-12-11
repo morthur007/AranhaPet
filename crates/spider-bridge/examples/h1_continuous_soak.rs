@@ -189,7 +189,7 @@ fn run(root: &Path, out: &Path, name: &str, ticks: u64, seed: u64) -> Result<u64
         if trace.len() == 120 {
             trace.pop_front();
         }
-        trace.push_back(format!("tick={tick} body={:?} goal={:?} action={:?} phase={:?} motor={:?} disposition={:?} prey={:?} events={:?} evidence={:?}", x.motor.frame.body, x.decision.goal, x.decision.action, x.decision.phase, x.motor.applied, x.motor.disposition, a.ecology().prey(), x.events, x.evidence));
+        trace.push_back(format!("tick={tick} body={:?} goal={:?} action={:?} phase={:?} requested={:?} motor={:?} disposition={:?} prey={:?} events={:?} evidence={:?}", x.motor.frame.body, x.decision.goal, x.decision.action, x.decision.phase, x.motor.requested, x.motor.applied, x.motor.disposition, a.ecology().prey(), x.events, x.evidence));
         let r = a.runtime();
         let stats = r.stats();
         let capture_ok = match (x.confirmed, x.evidence) {

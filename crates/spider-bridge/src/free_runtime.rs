@@ -16,7 +16,7 @@ use spider_runtime::{
 use spider_world::{
     calculate_r_max,
     continuous::ContinuousWorld,
-    free_navigation::{free_intent, FreeCommand},
+    free_navigation::{free_intent_in_world, FreeCommand},
     invariants::stance_anchor_is_valid,
     motor::{MotorController, MotorIntent, MotorPhase},
     NavConfig,
@@ -203,11 +203,14 @@ impl FreeRuntime {
         cfg
     }
 
-    fn preview(&self, intent: MotorIntent) -> Result<(Self, MotorIntent), String> {
+    fn preview(&self, intent: MotorIntent) -> Result<(Self, MotorIntent, Vec<String>), String> {
         let mut next = self.clone();
-        let (frame, applied) =
-            next.guard
-                .step_continuous(&mut next.sim, &mut next.motor, intent, &next.world)?;
+        let (frame, applied, rejections) = next.guard.step_continuous_detailed(
+            &mut next.sim,
+            &mut next.motor,
+            intent,
+            &next.world,
+        )?;
         if frame.tick != self.sim.tick + 1 || frame.legs.len() != self.last.legs.len() {
             return Err("free tick clock or leg count mismatch".into());
         }
@@ -235,7 +238,7 @@ impl FreeRuntime {
             .observe(&pose, next.limits, next.sim.dt, &mut std::io::sink())?;
         next.last = frame;
         next.pose = pose;
-        Ok((next, applied))
+        Ok((next, applied, rejections))
     }
 
     pub fn tick(&mut self) -> Result<FreeTick, String> {
@@ -243,7 +246,7 @@ impl FreeRuntime {
         let requested = if self.latched {
             MotorIntent::Stop
         } else {
-            free_intent(
+            free_intent_in_world(
                 self.command,
                 self.sim.body,
                 self.sim.dt,
@@ -252,26 +255,27 @@ impl FreeRuntime {
                     self.motor.phase(),
                     MotorPhase::PrepareTurn | MotorPhase::Turning
                 ),
+                self.world,
             )?
         };
         let candidate = self.preview(requested);
         let (mut next, applied, disposition) = match candidate {
-            Ok((next, applied)) if self.latched => (next, applied, TickDisposition::Held),
-            Ok((next, applied))
+            Ok((next, applied, _)) if self.latched => (next, applied, TickDisposition::Held),
+            Ok((next, applied, rejections))
                 if applied == MotorIntent::Stop && requested != MotorIntent::Stop =>
             {
                 (
                     next,
                     applied,
                     TickDisposition::Brake {
-                        rejected: "planar reserve selected Stop".into(),
+                        rejected: format!("planar reserve selected Stop: {rejections:?}"),
                     },
                 )
             }
-            Ok((next, applied)) => (next, applied, TickDisposition::Requested),
+            Ok((next, applied, _)) => (next, applied, TickDisposition::Requested),
             Err(rejected) if !self.latched && requested != MotorIntent::Stop => {
                 match self.preview(MotorIntent::Stop) {
-                    Ok((next, applied)) => (next, applied, TickDisposition::Brake { rejected }),
+                    Ok((next, applied, _)) => (next, applied, TickDisposition::Brake { rejected }),
                     Err(brake) => {
                         self.stats.rejected += 1;
                         return Err(format!("requested: {rejected}; brake: {brake}"));

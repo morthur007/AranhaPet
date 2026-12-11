@@ -2,6 +2,8 @@
 use crate::{continuous::ContinuousWorld, geometry::wrap_pi, motor::MotorIntent, NavConfig};
 use spider_core::{Body, Vec2};
 
+const GOTO_HEADING_BAND: f64 = 0.02;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FreeCommand {
     Hold,
@@ -115,9 +117,15 @@ pub fn free_intent(
                 MotorIntent::Stop
             } else {
                 let error = wrap_pi(delta.angle() - body.heading);
-                // Retain rotational intent until aligned, including preparation.
-                // Starting from rest never relies on a tiny moving-yaw cell.
-                if turning || error.abs() > 0.25 || (body.vel.abs() < 1e-8 && error.abs() > 0.02) {
+                // GoTo is a positional task, not a precision Face. Finish the
+                // real turn recovery within the same band used for launching
+                // from rest; do not keep requesting tiny terminal yaw ticks.
+                if turning && error.abs() <= GOTO_HEADING_BAND {
+                    MotorIntent::Stop
+                } else if turning
+                    || error.abs() > 0.25
+                    || (body.vel.abs() < 1e-8 && error.abs() > GOTO_HEADING_BAND)
+                {
                     turn(error)
                 } else {
                     // Reserve half the tolerance and one tick of travel. The
@@ -134,4 +142,206 @@ pub fn free_intent(
             }
         }
     })
+}
+
+// Conservative center-only preview of a walking tick followed by braking.
+// Body::update translates using the OLD heading, then updates yaw. A Stop
+// thereafter decelerates before translating, so v^2/(2a) bounds its discrete
+// tail from above. Cover the guard's lower-yaw alternatives as well, since
+// their stopping directions can differ from the requested direction.
+fn walk_has_stop_room(
+    world: ContinuousWorld,
+    body: Body,
+    dt: f64,
+    accel: f64,
+    speed: f64,
+    omega: f64,
+) -> bool {
+    let dv = accel * dt;
+    let v = body.vel + (speed - body.vel).clamp(-dv, dv);
+    let step = Vec2::from_angle(body.heading) * (v * dt);
+    let tail_distance = v * v.abs() / (2.0 * accel);
+    [0.0, omega * 0.5, omega].into_iter().all(|yaw| {
+        let tail = Vec2::from_angle(body.heading + yaw * dt) * tail_distance;
+        // Independent axis extrema also cover smaller nonnegative speed
+        // alternatives (including a one-tick change of direction of an axis).
+        let lo = Vec2::new(
+            step.x.min(0.0) + tail.x.min(0.0),
+            step.y.min(0.0) + tail.y.min(0.0),
+        );
+        let hi = Vec2::new(
+            step.x.max(0.0) + tail.x.max(0.0),
+            step.y.max(0.0) + tail.y.max(0.0),
+        );
+        world.contains_center(body.pos + lo) && world.contains_center(body.pos + hi)
+    })
+}
+
+/// Proactively brake a positional goal when its next walking tick would
+/// consume the room needed for a Stop. This is navigation policy only:
+/// MarginGuard still previews the actual motor and complete sampled Stop tail.
+/// Diagnostic Steer, exact Face and explicit Hold retain their contracts.
+pub fn free_intent_in_world(
+    command: FreeCommand,
+    body: Body,
+    dt: f64,
+    config: &NavConfig,
+    turning: bool,
+    world: ContinuousWorld,
+) -> Result<MotorIntent, String> {
+    let requested = free_intent(command, body, dt, config, turning)?;
+    let FreeCommand::GoTo { target, tolerance } = command else {
+        return Ok(requested);
+    };
+    let delta = target - body.pos;
+    if delta.len() <= tolerance {
+        return Ok(requested);
+    }
+    if !config.max_accel.is_finite() || config.max_accel <= 0.0 {
+        return Err("invalid free navigation acceleration".into());
+    }
+    // When a turn is about to finish, check the prospective launch too.
+    // If a small residual bearing points out of the domain, finish aligning
+    // before leaving the turning mode; avoid Stop/Turn oscillation at a wall.
+    let launch = if turning && requested == MotorIntent::Stop {
+        free_intent(command, body, dt, config, false)?
+    } else {
+        requested
+    };
+    let MotorIntent::Walk { v, omega } = launch else {
+        return Ok(requested);
+    };
+    if walk_has_stop_room(world, body, dt, config.max_accel, v, omega) {
+        return Ok(requested);
+    }
+    if body.vel.abs() >= 1e-8 {
+        return Ok(MotorIntent::Stop);
+    }
+    // The valid target is inside the convex safe rectangle. At rest, turn
+    // toward it instead of repeatedly issuing an outward walking request.
+    // Reuse Face's exact angular controller only for this boundary case.
+    free_intent(
+        FreeCommand::Face {
+            heading: delta.angle(),
+        },
+        body,
+        dt,
+        config,
+        turning,
+    )
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::{calculate_r_max, continuous::ScreenEnvelope, load_species, yaw::YawCell, Rect};
+    use std::path::Path;
+
+    fn fixture() -> (ContinuousWorld, NavConfig) {
+        let species =
+            load_species(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../species/generic.ron"))
+                .unwrap();
+        let world = ContinuousWorld::new(
+            Rect::new(Vec2::ZERO, Vec2::new(2400.0, 1800.0)).unwrap(),
+            ScreenEnvelope::new(calculate_r_max(&species.gait.legs), 110.0, 10.0).unwrap(),
+        )
+        .unwrap();
+        let mut cfg = species.nav;
+        cfg.v_cruise = 200.0;
+        cfg.motor.as_mut().unwrap().max_stationary_omega = 0.20;
+        for speed in [60.0, 80.0, 100.0, 130.0, 160.0, 200.0] {
+            cfg.yaw_table.as_mut().unwrap().moving.push(YawCell {
+                speed,
+                cw: 0.12,
+                ccw: 0.12,
+            });
+        }
+        cfg.validate().unwrap();
+        (world, cfg)
+    }
+
+    #[test]
+    fn h15_generic_brakes_before_consuming_boundary_reserve() {
+        let (world, cfg) = fixture();
+        // Last committed body before the rejected tick in the seed-17 soak.
+        let mut body = Body::new(
+            Vec2::new(713.4856029386146, 280.98897793619676),
+            -0.16633016799453626,
+        );
+        body.vel = 46.74927431629024;
+        let command = FreeCommand::GoTo {
+            target: Vec2::new(802.6711266757394, 288.11880923781433),
+            tolerance: 6.0,
+        };
+        assert!(matches!(
+            free_intent(command, body, 1.0 / 60.0, &cfg, false).unwrap(),
+            MotorIntent::Walk { .. }
+        ));
+        assert_eq!(
+            free_intent_in_world(command, body, 1.0 / 60.0, &cfg, false, world).unwrap(),
+            MotorIntent::Stop
+        );
+        // Interior analogue does not trigger the boundary policy.
+        body.pos.y += 400.0;
+        let command = FreeCommand::GoTo {
+            target: Vec2::new(802.6711266757394, 688.1188092378143),
+            tolerance: 6.0,
+        };
+        assert!(matches!(
+            free_intent_in_world(command, body, 1.0 / 60.0, &cfg, false, world).unwrap(),
+            MotorIntent::Walk { .. }
+        ));
+    }
+
+    #[test]
+    fn h15_shy_finishes_goto_turn_but_face_keeps_precision() {
+        let (world, cfg) = fixture();
+        let mut body = Body::new(
+            Vec2::new(1920.2288331163422, 1282.163538891215),
+            0.37883080317117573,
+        );
+        body.omega = -0.05;
+        let target = Vec2::new(2102.890151806227, 1352.0161622505225);
+        let command = FreeCommand::GoTo {
+            target,
+            tolerance: 6.0,
+        };
+        assert_eq!(
+            free_intent_in_world(command, body, 1.0 / 60.0, &cfg, true, world).unwrap(),
+            MotorIntent::Stop
+        );
+        let face = FreeCommand::Face {
+            heading: (target - body.pos).angle(),
+        };
+        assert!(matches!(
+            free_intent_in_world(face, body, 1.0 / 60.0, &cfg, true, world).unwrap(),
+            MotorIntent::Turn { .. }
+        ));
+        assert!(!command.arrived(body, true, &cfg));
+    }
+
+    #[test]
+    fn tangent_near_boundary_preserves_realignment_and_diagnostic_steer() {
+        let (world, cfg) = fixture();
+        let body = Body::new(Vec2::new(800.0, 280.0001), -0.01);
+        let target = Vec2::new(950.0, 280.0);
+        let command = FreeCommand::GoTo {
+            target,
+            tolerance: 6.0,
+        };
+        for turning in [false, true] {
+            assert!(matches!(
+                free_intent_in_world(command, body, 1.0 / 60.0, &cfg, turning, world).unwrap(),
+                MotorIntent::Turn { omega } if omega > 0.0
+            ));
+        }
+        let steer = FreeCommand::Steer {
+            speed: 45.0,
+            omega: 0.0,
+        };
+        assert_eq!(
+            free_intent_in_world(steer, body, 1.0 / 60.0, &cfg, false, world).unwrap(),
+            free_intent(steer, body, 1.0 / 60.0, &cfg, false).unwrap()
+        );
+    }
 }

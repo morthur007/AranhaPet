@@ -178,6 +178,7 @@ impl MarginGuard {
         world: &World,
     ) -> Result<(FrameReport, MotorIntent), String> {
         self.step_with_bounds(sim, motor, intent, world)
+            .map(|(frame, applied, _)| (frame, applied))
     }
 
     pub fn stats(&self) -> MarginStats {
@@ -193,6 +194,19 @@ impl MarginGuard {
         intent: MotorIntent,
         world: &ContinuousWorld,
     ) -> Result<(FrameReport, MotorIntent), String> {
+        self.step_continuous_detailed(sim, motor, intent, world)
+            .map(|(frame, applied, _)| (frame, applied))
+    }
+
+    /// Same candidate order, gates and accounting, with rejection evidence
+    /// retained even when a later alternative succeeds.
+    pub fn step_continuous_detailed(
+        &mut self,
+        sim: &mut Simulation,
+        motor: &mut MotorController,
+        intent: MotorIntent,
+        world: &ContinuousWorld,
+    ) -> Result<(FrameReport, MotorIntent, Vec<String>), String> {
         self.step_with_bounds(sim, motor, intent, world)
     }
 
@@ -210,7 +224,7 @@ impl MarginGuard {
         motor: &mut MotorController,
         intent: MotorIntent,
         world: &impl MotorBounds,
-    ) -> Result<(FrameReport, MotorIntent), String> {
+    ) -> Result<(FrameReport, MotorIntent, Vec<String>), String> {
         let mut errors = Vec::new();
         let mut work = 0;
         for candidate in alternatives(intent) {
@@ -244,7 +258,7 @@ impl MarginGuard {
             self.stop_streak = streak;
             *sim = next_sim;
             *motor = next_motor;
-            return Ok((frame, candidate));
+            return Ok((frame, candidate, errors));
         }
         Err(format!(
             "margin preflight rejected tick {} body={:?} phase={:?} intent={intent:?}: {errors:?}",

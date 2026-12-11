@@ -183,3 +183,26 @@ fn outward_motion_latches_and_requires_explicit_resume() {
     assert!(tick(&mut runtime).arrived);
     assert!(!runtime.latched());
 }
+
+#[test]
+fn boundary_retarget_during_run_recovers_without_latching() {
+    use spider_runtime::Pace;
+    let start = Vec2::new(600.0, 310.0);
+    let mut runtime = fixture(start, -0.16633016799453626);
+    runtime.set_pace(Pace::Run).unwrap();
+    runtime
+        .issue(FreeCommand::GoTo {
+            target: Vec2::new(770.0, 281.0),
+            tolerance: 6.0,
+        })
+        .unwrap();
+    for _ in 0..40 {
+        let frame = tick(&mut runtime);
+        assert!(!runtime.latched(), "{:?}", frame.disposition);
+    }
+    assert!(runtime.simulation().body.vel > 45.0);
+    arrive(&mut runtime, Vec2::new(850.0, 288.0), 2400);
+    assert_eq!(runtime.stats().brakes, 0);
+    assert_eq!(runtime.stats().rejected, 0);
+    assert_eq!(runtime.margin_stats().stop_interventions, 0);
+}
