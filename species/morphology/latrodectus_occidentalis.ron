@@ -1,0 +1,36 @@
+(
+    scientific_name: "Latrodectus occidentalis",
+    family: "Theridiidae",
+    specimen: "Adult female holotype CNAN-T01589",
+    source: "https://zenodo.org/records/8415063",
+    body_reference: Measured(10.7),
+    prosoma: (Measured(4.3), Measured(3.75), Missing),
+    abdomen: (Missing, Missing, Missing),
+    ground_clearance: Missing,
+    legs: (
+        ( // pair 1
+            segments: (Missing, Missing, Measured(8.1), Measured(2.3), Measured(7.2), Measured(8.7), Measured(2.5)),
+            published_total_mm: 28.80,
+            coverage: FemurToTarsus,
+            patella_tibia_mm: None,
+        ),
+        ( // pair 2
+            segments: (Missing, Missing, Measured(5.5), Measured(1.8), Measured(4.0), Measured(5.3), Measured(1.72)),
+            published_total_mm: 18.32,
+            coverage: FemurToTarsus,
+            patella_tibia_mm: None,
+        ),
+        ( // pair 3
+            segments: (Missing, Missing, Measured(4.2), Measured(1.48), Measured(2.5), Measured(3.68), Measured(1.37)),
+            published_total_mm: 13.23,
+            coverage: FemurToTarsus,
+            patella_tibia_mm: None,
+        ),
+        ( // pair 4
+            segments: (Missing, Missing, Measured(7.2), Measured(2.08), Measured(5.6), Measured(7.3), Measured(2.0)),
+            published_total_mm: 24.18,
+            coverage: FemurToTarsus,
+            patella_tibia_mm: None,
+        ),
+    ),
+)

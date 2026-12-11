@@ -14,6 +14,7 @@ pub mod free_runtime;
 pub mod invariants;
 pub mod jump_runtime;
 pub mod jump_world;
+pub mod morphology;
 pub mod motor_model;
 pub mod preview;
 pub mod scale;

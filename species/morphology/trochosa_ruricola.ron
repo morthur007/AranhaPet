@@ -1,0 +1,36 @@
+(
+    scientific_name: "Trochosa ruricola",
+    family: "Lycosidae",
+    specimen: "Female, Wakamiya, Aomori, 24 Sep 1977",
+    source: "https://www.jstage.jst.go.jp/article/asjaa1936/36/2/36_2_93/_pdf",
+    body_reference: Measured(11.6),
+    prosoma: (Measured(5.6), Measured(4.1), Missing),
+    abdomen: (Measured(6.0), Measured(3.4), Missing),
+    ground_clearance: Missing,
+    legs: (
+        ( // pair 1
+            segments: (Missing, Missing, Measured(3.9), Missing, Missing, Measured(2.5), Measured(1.8)),
+            published_total_mm: 13.20,
+            coverage: FemurToTarsus,
+            patella_tibia_mm: Some(5.00),
+        ),
+        ( // pair 2
+            segments: (Missing, Missing, Measured(3.4), Missing, Missing, Measured(2.5), Measured(1.8)),
+            published_total_mm: 12.20,
+            coverage: FemurToTarsus,
+            patella_tibia_mm: Some(4.50),
+        ),
+        ( // pair 3
+            segments: (Missing, Missing, Measured(3.4), Missing, Missing, Measured(2.9), Measured(1.7)),
+            published_total_mm: 12.10,
+            coverage: FemurToTarsus,
+            patella_tibia_mm: Some(4.10),
+        ),
+        ( // pair 4
+            segments: (Missing, Missing, Measured(4.4), Missing, Missing, Measured(4.8), Measured(2.0)),
+            published_total_mm: 16.80,
+            coverage: FemurToTarsus,
+            patella_tibia_mm: Some(5.60),
+        ),
+    ),
+)
