@@ -1,0 +1,18 @@
+(
+    scientific_name: "Trochosa ruricola",
+    rationale: "Explicit engineering hypotheses for static screening only; bilateral symmetry, equal-density ellipsoids, common radii per pair, no measured joint limits.",
+    prosoma_missing_mm: (None, None, Some(2.4)),
+    abdomen_missing_mm: (None, None, Some(3.0)),
+    ground_clearance_mm: Some(1.8),
+    abdomen_overlap_bl: 0.02,
+    root_surface_fraction: 0.98,
+    radii_mm: (0.15, 0.13, 0.19, 0.15, 0.13, 0.1, 0.08),
+    proximal_bend: 0.18,
+    distal_bend: -0.22,
+    pairs: (
+        (coxa_mm: Some(0.9), trochanter_mm: Some(0.5), patella_share: Some(0.35), root_x_fraction: 0.75, azimuth_deg: 43.0, extension: 0.74, planar_bend_right: -1),
+        (coxa_mm: Some(0.9), trochanter_mm: Some(0.5), patella_share: Some(0.35), root_x_fraction: 0.25, azimuth_deg: 75.0, extension: 0.74, planar_bend_right: -1),
+        (coxa_mm: Some(0.9), trochanter_mm: Some(0.5), patella_share: Some(0.35), root_x_fraction: -0.25, azimuth_deg: 105.0, extension: 0.74, planar_bend_right: -1),
+        (coxa_mm: Some(0.9), trochanter_mm: Some(0.5), patella_share: Some(0.35), root_x_fraction: -0.75, azimuth_deg: 140.0, extension: 0.74, planar_bend_right: -1),
+    ),
+)

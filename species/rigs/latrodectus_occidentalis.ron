@@ -1,0 +1,18 @@
+(
+    scientific_name: "Latrodectus occidentalis",
+    rationale: "Explicit engineering hypotheses for static screening only; bilateral symmetry, equal-density ellipsoids, common radii per pair, no measured joint limits.",
+    prosoma_missing_mm: (None, None, Some(1.9)),
+    abdomen_missing_mm: (Some(6.4), Some(5.8), Some(5.5)),
+    ground_clearance_mm: Some(3.0),
+    abdomen_overlap_bl: 0.02,
+    root_surface_fraction: 0.98,
+    radii_mm: (0.105, 0.09, 0.1, 0.09, 0.085, 0.065, 0.05),
+    proximal_bend: 0.18,
+    distal_bend: -0.22,
+    pairs: (
+        (coxa_mm: Some(0.85), trochanter_mm: Some(0.45), patella_share: None, root_x_fraction: 0.75, azimuth_deg: 43.0, extension: 0.74, planar_bend_right: -1),
+        (coxa_mm: Some(0.85), trochanter_mm: Some(0.45), patella_share: None, root_x_fraction: 0.25, azimuth_deg: 75.0, extension: 0.74, planar_bend_right: -1),
+        (coxa_mm: Some(0.85), trochanter_mm: Some(0.45), patella_share: None, root_x_fraction: -0.25, azimuth_deg: 105.0, extension: 0.74, planar_bend_right: -1),
+        (coxa_mm: Some(0.85), trochanter_mm: Some(0.45), patella_share: None, root_x_fraction: -0.75, azimuth_deg: 140.0, extension: 0.74, planar_bend_right: 1),
+    ),
+)

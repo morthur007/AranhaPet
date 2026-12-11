@@ -1,0 +1,18 @@
+(
+    scientific_name: "Phidippus regius",
+    rationale: "Explicit engineering hypotheses for static screening only; bilateral symmetry, equal-density ellipsoids, common radii per pair, no measured joint limits.",
+    prosoma_missing_mm: (None, Some(3.4), Some(2.3)),
+    abdomen_missing_mm: (None, Some(4.6), Some(3.7)),
+    ground_clearance_mm: Some(1.4),
+    abdomen_overlap_bl: 0.02,
+    root_surface_fraction: 0.98,
+    radii_mm: (0.13, 0.12, 0.18, 0.15, 0.13, 0.1, 0.08),
+    proximal_bend: 0.18,
+    distal_bend: -0.22,
+    pairs: (
+        (coxa_mm: None, trochanter_mm: None, patella_share: None, root_x_fraction: 0.75, azimuth_deg: 43.0, extension: 0.74, planar_bend_right: -1),
+        (coxa_mm: None, trochanter_mm: None, patella_share: None, root_x_fraction: 0.25, azimuth_deg: 75.0, extension: 0.74, planar_bend_right: -1),
+        (coxa_mm: None, trochanter_mm: None, patella_share: None, root_x_fraction: -0.25, azimuth_deg: 105.0, extension: 0.74, planar_bend_right: -1),
+        (coxa_mm: None, trochanter_mm: None, patella_share: None, root_x_fraction: -0.75, azimuth_deg: 140.0, extension: 0.74, planar_bend_right: -1),
+    ),
+)
