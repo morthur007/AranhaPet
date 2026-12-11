@@ -30,3 +30,27 @@ bash tools/run_stage24_h24_checks.sh
 ```
 
 Em caso de falha, não reduzir margens, não encurtar segmentos, não afinar raios e não liberar skills. Analisar as primeiras falhas e escolher calibrações explícitas em H2.4-R1 ou H3 conforme a causa. Mesmo com os 15 cenários aprovados, permanece a validação dinâmica amostrada de postura rígida, não certificação completa da marcha ou do giro, nem autorização de produção.
+
+## R1 — Diagnóstico da reserva planar (sem calibração)
+
+Primeiro ensaio: 9/15 cenários aprovados. As seis rejeições ocorreram em
+Phidippus e Trochosa, em creep, walk e giro anti-horário, com oito pés em
+apoio no candidato. A reserva planar de 8 u rejeitou a futura cauda de Stop
+por aproximação de R3/R4 (por exemplo Phidippus walk: pedido no tick 25,
+violação no tick 60, 7.964061060045 u). As cápsulas anatômicas do candidato
+não violavam o limite de 6 u. Não se conclui daí que a cauda 3D seria segura.
+
+O replay agora registra P (duas barras planares de cada pata) e G (menor
+folga entre barras dos pares vizinhos), em cada frame. Em rejeições do
+MarginGuard, um arquivo `<scenario>-stop-tail.tsv` contém o pedido exato
+rejeitado seguido de Stop em clones, com a validação planar original a cada
+passo, até a primeira rejeição ou o limite de 240 ticks. H identifica a
+ramificação, Q a rejeição planar no frame; S=PREDICTED_REJECTION indica
+previsão, nunca execução. Erros espaciais na ramificação são diagnósticos;
+não interrompem a busca da rejeição planar. NOT_REPRODUCED indica que a
+rejeição não foi reproduzida e exige investigação. Nenhuma postura dessa
+ramificação é publicada, nem contabilizada pelo MotionMeter. No HTML,
+"Ver previsão de parada" abre a ramificação; "Ir à falha" nela seleciona Q
+ou o último frame disponível. A vista planar destaca as duas barras de
+menor distância. Os limiares e os 15 ensaios originais não foram alterados;
+R1 é exclusivamente um instrumento de diagnóstico.
