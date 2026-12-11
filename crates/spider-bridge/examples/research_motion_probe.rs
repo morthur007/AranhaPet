@@ -18,7 +18,6 @@ use spider_core::{
     vec3::Vec3,
     Body, BodyContour, BodyLimits, FrameReport, Simulation, Vec2,
 };
-use spider_runtime::MarginGuard;
 use spider_world::{
     continuous::{ContinuousWorld, ScreenEnvelope},
     motor::{MotorController, MotorIntent, MotorPhase},
@@ -33,6 +32,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const DT: f64 = 1.0 / 60.0;
 const EPS: f64 = 1e-7;
+const MAX_STOP_TICKS: usize = 240;
 const SPECIES: [&str; 3] = [
     "phidippus_regius",
     "trochosa_ruricola",
@@ -60,6 +60,7 @@ struct Sample {
     errors: Vec<String>,
     support_gap: Option<f64>,
     body_gap: Option<f64>,
+    closest: Option<(String, usize, String, usize, f64)>,
     // On a failed bounded IK only, retain an unconstrained candidate for
     // display. Never put it into a valid frame or commit it.
     diagnostic: Vec<Leg3D>,
@@ -77,6 +78,11 @@ impl Probe<'_> {
     fn simulation(&self) -> Result<(Simulation, MotorController)> {
         let mut config = self.template.loaded().gait.clone();
         config.legs = self.rig.legs.iter().map(|l| l.planar.clone()).collect();
+        // Research-only configuration. The two-link proxy still schedules
+        // anchors, but its crossing/clearance tests must not decide anatomy.
+        // Keep the original neighbor pairs in the immutable template for
+        // record_planar; all legacy constructors retain their original pairs.
+        config.neighbor_pairs.clear();
         config.body_contour = BodyContour {
             half_length: self.rig.prosoma.radii.x,
             half_width: self.rig.prosoma.radii.y,
@@ -123,13 +129,45 @@ impl Probe<'_> {
             errors: Vec::new(),
             support_gap: None,
             body_gap: None,
+            closest: None,
             diagnostic: Vec::with_capacity(8),
         };
+        // With no experimental neighbor pairs, remaining scheduler errors
+        // are NOT collision proxies: contact, reach, support, speed, clocks.
         if !planar.violations.is_empty() {
-            out.errors.push(format!("planar: {:?}", planar.violations));
+            out.errors
+                .push(format!("scheduler: {:?}", planar.violations));
         }
-        if planar.legs.len() != rig.legs.len() {
-            return Err("unexpected leg count".into());
+        if previous.is_some_and(|p| p.tick.checked_add(1) != Some(planar.tick)) {
+            out.errors.push("clock mismatch".into());
+        }
+        if !planar.body.pos.is_finite()
+            || !planar.body.heading.is_finite()
+            || !planar.body.vel.is_finite()
+            || !planar.body.omega.is_finite()
+            || !self.world.contains_center(planar.body.pos)
+        {
+            out.errors
+                .push("planar-domain: invalid body or center outside safe zone".into());
+        }
+        if planar.legs.len() != rig.legs.len()
+            || rig
+                .legs
+                .iter()
+                .any(|l| planar.legs.iter().filter(|p| p.name == l.name).count() != 1)
+        {
+            return Err("unexpected leg count or identity".into());
+        }
+        for p in &planar.legs {
+            if !self.world.contains_foot(planar.body.pos, p.foot_world)
+                || !p.swing_height.is_finite()
+                || p.swing_height < 0.0
+            {
+                out.errors.push(format!(
+                    "planar-domain: {} invalid foot/height/reach",
+                    p.name
+                ));
+            }
         }
         let limits = constraints(self.limits);
         for leg in &rig.legs {
@@ -154,7 +192,8 @@ impl Probe<'_> {
             let display = match geometry {
                 Ok(g) => Ok(g),
                 Err(e) => {
-                    out.errors.push(format!("{} bounded IK: {e:?}", leg.name));
+                    out.errors
+                        .push(format!("ik-failure: {} bounded IK: {e:?}", leg.name));
                     let raw = solve_leg(hip, foot, outward, Vec3::UP, leg.anatomy);
                     match &raw {
                         Ok(g) => {
@@ -184,7 +223,8 @@ impl Probe<'_> {
                 let speed = foot.dist(old.target) / DT;
                 out.frame.max_foot_speed = out.frame.max_foot_speed.max(speed);
                 if old.stance && p.stance && foot.dist(old.target) > 1e-9 {
-                    out.errors.push(format!("{} stance anchor moved", leg.name));
+                    out.errors
+                        .push(format!("3d-contact: {} stance anchor moved", leg.name));
                 }
                 if let (Ok(a), Ok(b)) = (&old.geometry, &geometry) {
                     for (u, v) in a.joints.windows(2).zip(b.joints.windows(2)) {
@@ -218,10 +258,12 @@ impl Probe<'_> {
             if g.joints[7].dist(leg.target) > EPS
                 || g.joints.iter().any(|p| !p.is_finite() || p.z < -EPS)
             {
-                out.errors.push(format!("{} contact/floor", leg.name));
+                out.errors
+                    .push(format!("3d-contact: {} contact/floor", leg.name));
             }
             if joint_angles(g).is_none_or(|a| limits.bounds.violations(a).iter().any(|v| *v)) {
-                out.errors.push(format!("{} joint bounds", leg.name));
+                out.errors
+                    .push(format!("3d-joint: {} joint bounds", leg.name));
             }
             for (k, pair) in g.joints.windows(2).enumerate() {
                 let a = (pair[0] - body.origin).rotate(0.0, 0.0, -body.yaw);
@@ -231,7 +273,8 @@ impl Probe<'_> {
                 let start = divide(a, pr);
                 let end = divide(b, pr);
                 if k == 0 && (start.len() > 1.0 + EPS || start.dot(end - start) <= 0.0) {
-                    out.errors.push(format!("{} invalid coxa", leg.name));
+                    out.errors
+                        .push(format!("3d-leg-body: {} invalid coxa", leg.name));
                 }
                 let pg = capsule_ellipsoid_gap(if k == 0 { b } else { a }, b, r, pr);
                 let ag = capsule_ellipsoid_gap(
@@ -246,16 +289,19 @@ impl Probe<'_> {
                         minimum(&mut out.body_gap, gap);
                         if gap <= EPS {
                             out.errors
-                                .push(format!("{}:{k} body gap {gap:.9}", leg.name));
+                                .push(format!("3d-leg-body: {}:{k} body gap {gap:.9}", leg.name));
                         }
                     }
-                    _ => out
-                        .errors
-                        .push(format!("{}:{k} indeterminate body gap", leg.name)),
+                    _ => out.errors.push(format!(
+                        "3d-leg-body: {}:{k} indeterminate body gap",
+                        leg.name
+                    )),
                 }
                 if !self.world.contains_capsule(pair[0].xy(), pair[1].xy(), r) {
-                    out.errors
-                        .push(format!("{}:{k} capsule outside world", leg.name));
+                    out.errors.push(format!(
+                        "planar-domain: {}:{k} capsule outside world",
+                        leg.name
+                    ));
                 }
                 for other in &out.frame.legs[i + 1..] {
                     let Ok(og) = &other.geometry else {
@@ -265,10 +311,13 @@ impl Probe<'_> {
                         let gap = segment_distance(pair[0], pair[1], q[0], q[1])
                             - r
                             - other.anatomy.radii[j];
+                        if gap.is_finite() && out.closest.as_ref().is_none_or(|p| gap < p.4) {
+                            out.closest = Some((leg.name.clone(), k, other.name.clone(), j, gap));
+                        }
                         minimum(&mut out.frame.min_capsule_clearance, gap);
                         if !gap.is_finite() || gap < self.limits.min_gap {
                             out.errors.push(format!(
-                                "{}:{k}/{}:{j} capsule gap {gap:.9}",
+                                "3d-leg-leg: {}:{k}/{}:{j} capsule gap {gap:.9}",
                                 leg.name, other.name
                             ));
                         }
@@ -287,7 +336,7 @@ impl Probe<'_> {
         let hull = convex_hull(&contacts);
         if contacts.len() < 4 || !point_in_convex_polygon(com, &hull, EPS) {
             out.errors
-                .push("COM outside support polygon or insufficient contacts".into());
+                .push("3d-support: COM outside support polygon or insufficient contacts".into());
         } else {
             let gap = hull
                 .iter()
@@ -296,28 +345,30 @@ impl Probe<'_> {
                 .fold(f64::INFINITY, f64::min);
             out.support_gap = Some(gap);
             if gap <= EPS || !gap.is_finite() {
-                out.errors.push("degenerate support margin".into());
+                out.errors
+                    .push("3d-support: degenerate support margin".into());
             }
         }
         if !self.world.contains_center(planar.body.pos)
             || !self.world.contains_disk(body.origin.xy(), rig.body_extent)
         {
-            out.errors.push("body outside world".into());
+            out.errors.push("planar-domain: body outside world".into());
         }
         if rig.height - rig.prosoma.radii.z <= EPS
             || rig.height + rig.abdomen.center.z - rig.abdomen.radii.z <= EPS
         {
-            out.errors.push("body floor".into());
+            out.errors.push("3d-leg-body: body floor".into());
         }
         if out.frame.max_foot_speed > self.template.loaded().gait.gait.max_foot_speed + EPS {
             out.errors
-                .push(format!("spatial foot speed {}", out.frame.max_foot_speed));
+                .push(format!("3d-foot-speed: {}", out.frame.max_foot_speed));
         }
         let mut audit = Audit::default();
         let mut log = Vec::new();
         audit.observe(&out.frame, self.limits, DT, &mut log)?;
         if !audit.passed() {
-            out.errors.push(String::from_utf8_lossy(&log).into_owned());
+            out.errors
+                .push(format!("3d-audit: {}", String::from_utf8_lossy(&log)));
         }
         Ok(out)
     }
@@ -389,14 +440,16 @@ fn record(
         }
         writeln!(out)?;
     }
+    if let Some((a, i, b, j, gap)) = &sample.closest {
+        writeln!(out, "C\t{a}\t{i}\t{b}\t{j}\t{gap:.12}")?;
+    }
     out.flush()?;
     Ok(())
 }
 
-// Record the virtual two-link chains used by the planar reserve, not the
-// seven-link anatomical projection. The minimum is computed over exactly
-// the neighbor pairs and four segment combinations used by MarginGuard.
-fn record_planar(out: &mut impl Write, sim: &Simulation, frame: &FrameReport) -> Result<()> {
+// Historical virtual two-link clearance is diagnostic ONLY. Use the
+// template's pairs, not the cleared pairs of the research simulation.
+fn record_planar(out: &mut impl Write, probe: &Probe<'_>, frame: &FrameReport) -> Result<()> {
     for l in &frame.legs {
         writeln!(
             out,
@@ -411,7 +464,7 @@ fn record_planar(out: &mut impl Write, sim: &Simulation, frame: &FrameReport) ->
         )?;
     }
     let mut minimum: Option<(&str, usize, &str, usize, f64)> = None;
-    for (a, b) in &sim.neighbor_pairs {
+    for (a, b) in &probe.template.loaded().gait.neighbor_pairs {
         let x = frame
             .legs
             .iter()
@@ -440,64 +493,100 @@ fn record_planar(out: &mut impl Write, sim: &Simulation, frame: &FrameReport) ->
     Ok(())
 }
 
-// Replay only the rejected exact request and its Stop tail on fresh clones.
-// The reserve remains authoritative: the independently replayed branch uses
-// the same motor, validation and 240-tick stop bound. It never commits state,
-// and continues past spatial errors solely to locate the original planar gate.
+// Keep the actual speculative frames, not a separate re-simulation of
+// a planar rejection. No candidate or Stop frame mutates the live state.
+struct TailPreview {
+    frames: Vec<(FrameReport, Sample, MotorPhase)>,
+    failure: Option<(u64, String)>,
+}
+
+fn preview_stop(
+    probe: &Probe<'_>,
+    candidate: &Simulation,
+    candidate_motor: &MotorController,
+    first: &Frame3D,
+) -> TailPreview {
+    let mut sim = candidate.clone();
+    let mut motor = candidate_motor.clone();
+    let mut preview = TailPreview {
+        frames: Vec::new(),
+        failure: None,
+    };
+    for i in 0..=MAX_STOP_TICKS {
+        if motor.phase() == MotorPhase::Walking && sim.turn_entry().settled {
+            return preview;
+        }
+        if i == MAX_STOP_TICKS {
+            break;
+        }
+        let expected = sim.tick + 1;
+        let planar = match motor.step(&mut sim, MotorIntent::Stop) {
+            Ok(frame) => frame,
+            Err(e) => {
+                preview.failure = Some((expected, format!("stop-tail-motor: {e}")));
+                return preview;
+            }
+        };
+        let previous = preview
+            .frames
+            .last()
+            .map_or(first, |(_, sample, _)| &sample.frame);
+        let mut sample = match probe.sample(&planar, Some(previous)) {
+            Ok(sample) => sample,
+            Err(e) => {
+                preview.failure = Some((expected, format!("stop-tail-sample: {e}")));
+                return preview;
+            }
+        };
+        if planar.tick != expected || sim.tick != expected {
+            sample.errors.push("stop-tail-clock mismatch".into());
+        }
+        let failed = !sample.errors.is_empty();
+        if failed {
+            preview.failure = Some((planar.tick, sample.errors.join(" | ")));
+        }
+        preview.frames.push((planar, sample, motor.phase()));
+        if failed {
+            return preview;
+        }
+    }
+    preview.failure = Some((
+        sim.tick,
+        "stop-tail-timeout: did not settle in 240 ticks".into(),
+    ));
+    preview
+}
+
 fn record_stop_tail(
     probe: &Probe<'_>,
     out: &mut impl Write,
-    mut sim: Simulation,
-    mut motor: MotorController,
     first: &FrameReport,
-    previous: &Frame3D,
+    sample: &Sample,
+    phase: MotorPhase,
     requested: MotorIntent,
+    preview: &TailPreview,
 ) -> Result<()> {
+    let Some((tick, error)) = &preview.failure else {
+        return Err("cannot record a rejected tail without a failure".into());
+    };
     writeln!(out, "H\tstop-tail\t{}", first.tick)?;
-    let mut planar = first.clone();
-    let mut previous = previous.clone();
-    let mut intent = requested;
-    for i in 0..=240 {
-        let mut sample = probe.sample(&planar, Some(&previous))?;
-        let failure = MarginGuard::validate_continuous(&sim, &planar, &probe.world).err();
-        if let Some(error) = &failure {
-            sample.errors.push(format!("planar reserve: {error}"));
-        }
-        record(out, probe.rig, &sample, &planar, intent, motor.phase())?;
-        record_planar(out, &sim, &planar)?;
-        if let Some(error) = failure {
-            writeln!(out, "Q\t{}", clean(&error))?;
-            writeln!(out, "S\tPREDICTED_REJECTION\t{}", clean(&error))?;
-            out.flush()?;
-            return Ok(());
-        }
-        if motor.phase() == MotorPhase::Walking && sim.turn_entry().settled {
-            writeln!(
-                out,
-                "S\tNOT_REPRODUCED\tStop tail settled without planar rejection"
-            )?;
-            out.flush()?;
-            return Ok(());
-        }
-        if i == 240 {
-            break;
-        }
-        previous = sample.frame;
-        intent = MotorIntent::Stop;
-        planar = match motor.step(&mut sim, intent) {
-            Ok(frame) => frame,
-            Err(error) => {
-                writeln!(out, "E\t{}\tStop\t{}", sim.tick + 1, clean(&error))?;
-                writeln!(out, "S\tPREDICTED_REJECTION\t{}", clean(&error))?;
-                out.flush()?;
-                return Ok(());
-            }
-        };
+    record(out, probe.rig, sample, first, requested, phase)?;
+    record_planar(out, probe, first)?;
+    for (planar, sample, phase) in &preview.frames {
+        record(out, probe.rig, sample, planar, MotorIntent::Stop, *phase)?;
+        record_planar(out, probe, planar)?;
     }
-    writeln!(
-        out,
-        "S\tPREDICTED_REJECTION\tmargin preflight Stop tail did not settle"
-    )?;
+    if preview
+        .frames
+        .last()
+        .is_some_and(|(p, s, _)| p.tick == *tick && !s.errors.is_empty())
+    {
+        writeln!(out, "Q\t{}", clean(error))?;
+    } else {
+        // Motor error or timeout without an invalid spatial frame.
+        writeln!(out, "E\t{tick}\tStop\t{}", clean(error))?;
+    }
+    writeln!(out, "S\tPREDICTED_REJECTION\t{}", clean(error))?;
     out.flush()?;
     Ok(())
 }
@@ -509,12 +598,8 @@ fn run(
     tail: &mut impl Write,
 ) -> Result<()> {
     let (mut sim, mut motor) = probe.simulation()?;
-    let mut guard = MarginGuard::default();
     let start = sim.initial_frame()?;
     let mut prior = probe.sample(&start, None)?;
-    if let Err(e) = MarginGuard::validate_continuous(&sim, &start, &probe.world) {
-        prior.errors.push(e);
-    }
     record(
         out,
         probe.rig,
@@ -523,14 +608,14 @@ fn run(
         MotorIntent::Stop,
         motor.phase(),
     )?;
-    record_planar(out, &sim, &start)?;
+    record_planar(out, probe, &start)?;
     if !prior.errors.is_empty() {
         return Err(prior.errors.join(" | ").into());
     }
     let mut meter = MotionMeter::new(probe.rig.body_length_u, DT, &start)?;
     let mut yaw_travel = 0.0;
-    // Each scenario is independent, including failures. Only exact requested
-    // actions are accepted; a MarginGuard alternative is NOT a passing probe.
+    // Each scenario is independent. No fallback, no reduced action and no
+    // partial commit: the exact requested tick and full Stop tail must pass.
     for i in 0..scenario.ticks + 300 {
         let intent = if i < scenario.ticks {
             scenario.intent
@@ -567,35 +652,26 @@ fn run(
                 return Err(e);
             }
         };
-        let mut guarded = sim.clone();
-        let mut guarded_motor = motor.clone();
-        let mut next_guard = guard.clone();
-        let guard_error = match next_guard.step_continuous_detailed(
-            &mut guarded,
-            &mut guarded_motor,
-            intent,
-            &probe.world,
-        ) {
-            Ok((checked, applied, evidence)) => {
-                if applied != intent
-                    || checked != planar
-                    || guarded != candidate
-                    || guarded_motor != candidate_motor
-                {
-                    Some(format!(
-                        "planar reserve: applied={applied:?} rejected={evidence:?}"
-                    ))
-                } else {
-                    None
-                }
-            }
-            Err(e) => Some(format!("planar reserve: {e}")),
-        };
-        if let Some(error) = &guard_error {
-            next.errors.push(error.clone());
-        }
-        if planar.tick != sim.tick + 1 {
+        if planar.tick != sim.tick + 1 || candidate.tick != planar.tick {
             next.errors.push("clock mismatch".into());
+        }
+        if next.errors.is_empty() {
+            let preview = preview_stop(probe, &candidate, &candidate_motor, &next.frame);
+            if let Some((tick, error)) = &preview.failure {
+                // First save the actual future branch while the first sample
+                // is still marked valid; then mark the request rejected.
+                record_stop_tail(
+                    probe,
+                    tail,
+                    &planar,
+                    &next,
+                    candidate_motor.phase(),
+                    intent,
+                    &preview,
+                )?;
+                next.errors
+                    .push(format!("spatial Stop reserve: future tick {tick}: {error}"));
+            }
         }
         if next.errors.is_empty() {
             next.errors
@@ -609,41 +685,13 @@ fn run(
             intent,
             candidate_motor.phase(),
         )?;
-        record_planar(out, &candidate, &planar)?;
-        if let Some(error) = guard_error {
-            // Preserve the real rejection even if the diagnostic itself fails.
-            if let Err(diagnostic) = record_stop_tail(
-                probe,
-                tail,
-                candidate.clone(),
-                candidate_motor.clone(),
-                &planar,
-                &prior.frame,
-                intent,
-            ) {
-                writeln!(
-                    tail,
-                    "S\tDIAGNOSTIC_ERROR\t{}",
-                    clean(&diagnostic.to_string())
-                )?;
-                tail.flush()?;
-                eprintln!(
-                    "{} {} Stop-tail diagnostic: {diagnostic}",
-                    probe.rig.scientific_name, scenario.name
-                );
-            }
-            eprintln!(
-                "{} {} Stop-tail diagnostic requested: {error}",
-                probe.rig.scientific_name, scenario.name
-            );
-        }
+        record_planar(out, probe, &planar)?;
         if !next.errors.is_empty() {
             return Err(next.errors.join(" | ").into());
         }
         yaw_travel += planar.body.omega * DT;
         sim = candidate;
         motor = candidate_motor;
-        guard = next_guard;
         prior = next;
         if i + 1 >= scenario.ticks
             && sim.body.vel.abs() < 1e-8
@@ -872,33 +920,104 @@ mod tests {
         assert!(trace.contains("\trejected\t"));
         assert!(trace.contains("bounded IK"));
         assert_eq!(trace.lines().filter(|l| l.starts_with("L\t")).count(), 8);
-        // Regression from the first H2.4 report: the exact walk request at
-        // tick 25 fails because its speculative Stop tail reaches tick 60.
-        let mut main_trace = Vec::new();
-        let mut tail_trace = Vec::new();
-        let result = run(
-            &probe,
-            Scenario {
-                name: "walk",
-                intent: MotorIntent::Walk {
-                    v: 44.28,
-                    omega: 0.0,
-                },
-                ticks: 360,
-            },
-            &mut main_trace,
-            &mut tail_trace,
+        Ok(())
+    }
+
+    #[test]
+    fn planar_false_positive_is_only_telemetry_but_future_spatial_failure_rejects() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let name = SPECIES[0];
+        let m = Morphology::load(&root.join(format!("species/morphology/{name}.ron")))?;
+        let model = RigModel::load(&root.join(format!("species/rigs/{name}.ron")))?;
+        let limits = AuditLimits::load(&root.join("species/biomechanics/generic.ron"))?;
+        let rig = ResearchRig::build(&m, &model, REFERENCE_L, limits)?;
+        let template = CanonicalSpecies::load(&root.join("species/generic.ron"))?;
+        let probe = Probe {
+            rig: &rig,
+            limits,
+            template: &template,
+            accel: 147.6,
+            yaw: 0.3,
+            world: ContinuousWorld::new(
+                Rect::new(Vec2::new(-3000.0, -3000.0), Vec2::new(3000.0, 3000.0))?,
+                ScreenEnvelope::new(rig.r_max, rig.body_extent, 10.0)?,
+            )?,
+        };
+        let (mut sim, mut motor) = probe.simulation()?;
+        assert!(sim.neighbor_pairs.is_empty());
+        assert!(!template.loaded().gait.neighbor_pairs.is_empty());
+        let mut planar = sim.initial_frame()?;
+        let mut current = probe.sample(&planar, None)?;
+        let request = MotorIntent::Walk {
+            v: 44.28,
+            omega: 0.0,
+        };
+        for _ in 0..25 {
+            planar = motor.step(&mut sim, request)?;
+            current = probe.sample(&planar, Some(&current.frame))?;
+            assert!(current.errors.is_empty(), "{:?}", current.errors);
+        }
+        assert_eq!(planar.tick, 25);
+        let original_sim = sim.clone();
+        let original_motor = motor.clone();
+        let preview = preview_stop(&probe, &sim, &motor, &current.frame);
+        // R1 measured 7.964061 u in the virtual chain at tick 60, while the
+        // actual 3D gap was > 10 u. Do not require that later ticks pass:
+        // this test is a regression for the specific false positive only.
+        let (future, sample, _) = preview
+            .frames
+            .iter()
+            .find(|(p, _, _)| p.tick == 60)
+            .ok_or_else(|| format!("tail ended before known frame: {:?}", preview.failure))?;
+        assert!(sample.errors.is_empty(), "{:?}", sample.errors);
+        assert!(sample.frame.min_capsule_clearance.is_some_and(|v| v >= 6.0));
+        let mut telemetry = Vec::new();
+        record_planar(&mut telemetry, &probe, future)?;
+        let telemetry = String::from_utf8(telemetry)?;
+        assert!(
+            telemetry.contains("G\tR3\t1\tR4\t0\t7.964061"),
+            "{telemetry}"
         );
-        let main_trace = String::from_utf8(main_trace)?;
-        let tail_trace = String::from_utf8(tail_trace)?;
-        assert!(result.is_err());
-        assert!(main_trace.contains("F\t25\trejected\t"));
-        assert!(!main_trace.contains("F\t26\t"));
-        assert!(tail_trace.starts_with("H\tstop-tail\t25\n"));
-        assert!(tail_trace.contains("F\t60\trejected\t"));
-        assert!(tail_trace.contains("Q\tmargin preflight tick 60 R3/R4:"));
-        assert!(tail_trace.contains("S\tPREDICTED_REJECTION\t"));
-        assert!(tail_trace.contains("P\tR3\t"));
+        assert_eq!(sim, original_sim);
+        assert_eq!(motor, original_motor);
+        // Strengthen only the TEST's reach limit: R1 shows the candidate at
+        // tick 25 has >17 u, but its real Stop branch drops below 16 u.
+        // This ensures checking the candidate alone cannot pass the test.
+        let strict = Probe {
+            limits: AuditLimits {
+                min_reach: 16.0,
+                ..limits
+            },
+            ..probe
+        };
+        let initial = strict.sample(&planar, None)?;
+        assert!(initial.errors.is_empty(), "{:?}", initial.errors);
+        let failure = preview_stop(&strict, &sim, &motor, &initial.frame);
+        let (tick, error) = failure
+            .failure
+            .as_ref()
+            .ok_or("unsafe future tail accepted")?;
+        assert!(*tick > 25 && *tick < 60, "{tick}: {error}");
+        assert!(
+            error.contains("bounded IK") || error.contains("reach"),
+            "{error}"
+        );
+        assert_eq!(sim, original_sim);
+        assert_eq!(motor, original_motor);
+        let mut trace = Vec::new();
+        record_stop_tail(
+            &strict,
+            &mut trace,
+            &planar,
+            &initial,
+            motor.phase(),
+            request,
+            &failure,
+        )?;
+        let trace = String::from_utf8(trace)?;
+        assert!(trace.starts_with("H\tstop-tail\t25\n"));
+        assert!(trace.contains(&format!("F\t{tick}\trejected\t")));
+        assert!(trace.contains("S\tPREDICTED_REJECTION\t"));
         Ok(())
     }
 }
