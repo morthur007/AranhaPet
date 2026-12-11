@@ -1,7 +1,7 @@
 //! H2.4: offline sampled dynamic screening. Never admits a production motor.
 //! Fixed neutral body height and yaw only; suspension calibration is H3 work.
 use spider_bridge::{
-    capability_units::{MotionMeter, MotionUnits},
+    capability_units::{MotionMeasurement, MotionMeter, MotionUnits},
     compact::constraints,
     functional_profile::{FunctionalProfile, TargetPace},
     morphology::Morphology,
@@ -46,6 +46,96 @@ struct Scenario {
     ticks: u64,
 }
 
+/// A fixed, auditable scheduler calibration; no anatomy or safety changes.
+#[derive(Clone, Copy)]
+struct GaitTrial {
+    id: &'static str,
+    threshold_a: f64,
+    threshold_b: f64,
+    first_b: bool,
+    swing_max: Option<f64>,
+    forecast: bool,
+}
+
+const BASELINE: GaitTrial = GaitTrial {
+    id: "baseline-18",
+    threshold_a: 18.0,
+    threshold_b: 18.0,
+    first_b: false,
+    swing_max: None,
+    forecast: false,
+};
+
+// Deliberately small, predefined matrix. Group B contains L4. Earlier
+// trigger and first-group order are independent from swing duration.
+const TRIALS: [GaitTrial; 9] = [
+    BASELINE,
+    GaitTrial {
+        id: "global-15",
+        threshold_a: 15.0,
+        threshold_b: 15.0,
+        forecast: true,
+        ..BASELINE
+    },
+    GaitTrial {
+        id: "global-12",
+        threshold_a: 12.0,
+        threshold_b: 12.0,
+        forecast: true,
+        ..BASELINE
+    },
+    GaitTrial {
+        id: "b-first-15",
+        threshold_a: 18.0,
+        threshold_b: 15.0,
+        first_b: true,
+        forecast: true,
+        ..BASELINE
+    },
+    GaitTrial {
+        id: "b-first-12",
+        threshold_a: 18.0,
+        threshold_b: 12.0,
+        first_b: true,
+        forecast: true,
+        ..BASELINE
+    },
+    GaitTrial {
+        id: "a15-b12",
+        threshold_a: 15.0,
+        threshold_b: 12.0,
+        first_b: true,
+        forecast: true,
+        ..BASELINE
+    },
+    GaitTrial {
+        id: "global-15-swing20",
+        threshold_a: 15.0,
+        threshold_b: 15.0,
+        swing_max: Some(0.20),
+        forecast: true,
+        ..BASELINE
+    },
+    GaitTrial {
+        id: "global-12-swing20",
+        threshold_a: 12.0,
+        threshold_b: 12.0,
+        swing_max: Some(0.20),
+        forecast: true,
+        ..BASELINE
+    },
+    GaitTrial {
+        id: "a12-b12-swing18",
+        threshold_a: 12.0,
+        threshold_b: 12.0,
+        first_b: true,
+        swing_max: Some(0.18),
+        forecast: true,
+        ..BASELINE
+    },
+];
+
+#[derive(Clone, Copy)]
 struct Probe<'a> {
     rig: &'a ResearchRig,
     limits: AuditLimits,
@@ -53,6 +143,7 @@ struct Probe<'a> {
     template: &'a CanonicalSpecies,
     accel: f64,
     yaw: f64,
+    trial: GaitTrial,
 }
 
 struct Sample {
@@ -83,12 +174,27 @@ impl Probe<'_> {
         // Keep the original neighbor pairs in the immutable template for
         // record_planar; all legacy constructors retain their original pairs.
         config.neighbor_pairs.clear();
+        if self.trial.id != BASELINE.id {
+            for leg in &mut config.legs {
+                leg.step_threshold = match leg.group.as_str() {
+                    "A" => self.trial.threshold_a,
+                    "B" => self.trial.threshold_b,
+                    _ => return Err("unexpected calibration gait group".into()),
+                };
+            }
+        }
+        if self.trial.first_b {
+            config.gait.groups.sort_by_key(|g| g.name != "B");
+        }
+        if let Some(max) = self.trial.swing_max {
+            config.gait.swing_dur_max = max;
+        }
         config.body_contour = BodyContour {
             half_length: self.rig.prosoma.radii.x,
             half_width: self.rig.prosoma.radii.y,
         };
-        // Use the unchanged generic scheduler parameters at reference L.
-        // Only body acceleration and turn cap come from the H2.3 hypotheses.
+        // All unlisted scheduler parameters remain unchanged at reference L.
+        // Body acceleration and turn cap come from the H2.3 hypotheses.
         let nav = &self.template.loaded().nav;
         let sim = Simulation::new(
             Body::new(Vec2::ZERO, 0.0),
@@ -439,6 +545,11 @@ fn record(
             }
         }
         writeln!(out)?;
+        if let Ok(g) = &shown.geometry {
+            let length = shown.anatomy.lengths.iter().sum::<f64>();
+            let extension = g.joints[0].dist(g.joints[7]) / length;
+            writeln!(out, "A\t{}\t{}\t{}", shown.name, g.reach_margin, extension)?;
+        }
     }
     if let Some((a, i, b, j, gap)) = &sample.closest {
         writeln!(out, "C\t{a}\t{i}\t{b}\t{j}\t{gap:.12}")?;
@@ -494,8 +605,31 @@ fn record_planar(out: &mut impl Write, probe: &Probe<'_>, frame: &FrameReport) -
 }
 
 // Keep the actual speculative frames, not a separate re-simulation of
-// a planar rejection. No candidate or Stop frame mutates the live state.
+// a rejected request. No candidate or preview frame mutates the live state.
+#[derive(Clone, Copy)]
+enum PreviewMode {
+    Stop,
+    Swing { intent: MotorIntent, remaining: u64 },
+}
+
+impl PreviewMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stop => "stop-tail",
+            Self::Swing { .. } => "swing-tail",
+        }
+    }
+
+    fn intent(self) -> MotorIntent {
+        match self {
+            Self::Stop => MotorIntent::Stop,
+            Self::Swing { intent, .. } => intent,
+        }
+    }
+}
+
 struct TailPreview {
+    mode: PreviewMode,
     frames: Vec<(FrameReport, Sample, MotorPhase)>,
     failure: Option<(u64, String)>,
 }
@@ -506,24 +640,56 @@ fn preview_stop(
     candidate_motor: &MotorController,
     first: &Frame3D,
 ) -> TailPreview {
+    preview_branch(probe, candidate, candidate_motor, first, PreviewMode::Stop)
+}
+
+/// Forecast a complete active swing at the actual requested pace, or only
+/// until the planned end of that command. The ordinary Stop reserve is still
+/// mandatory on every committed tick. Neither preview changes live state.
+fn preview_branch(
+    probe: &Probe<'_>,
+    candidate: &Simulation,
+    candidate_motor: &MotorController,
+    first: &Frame3D,
+    mode: PreviewMode,
+) -> TailPreview {
     let mut sim = candidate.clone();
     let mut motor = candidate_motor.clone();
+    let swing_members: Vec<_> = candidate
+        .legs
+        .iter()
+        .filter(|l| l.mode.is_swing())
+        .map(|l| (l.config.name.as_str(), l.transition_count))
+        .collect();
     let mut preview = TailPreview {
+        mode,
         frames: Vec::new(),
         failure: None,
     };
     for i in 0..=MAX_STOP_TICKS {
-        if motor.phase() == MotorPhase::Walking && sim.turn_entry().settled {
+        let entry = sim.turn_entry();
+        let done = match mode {
+            PreviewMode::Stop => motor.phase() == MotorPhase::Walking && entry.settled,
+            PreviewMode::Swing { remaining, .. } => {
+                i as u64 >= remaining
+                    || swing_members.iter().all(|(name, count)| {
+                        sim.legs
+                            .iter()
+                            .any(|leg| leg.config.name == *name && leg.transition_count > *count)
+                    })
+            }
+        };
+        if done {
             return preview;
         }
         if i == MAX_STOP_TICKS {
             break;
         }
         let expected = sim.tick + 1;
-        let planar = match motor.step(&mut sim, MotorIntent::Stop) {
+        let planar = match motor.step(&mut sim, mode.intent()) {
             Ok(frame) => frame,
             Err(e) => {
-                preview.failure = Some((expected, format!("stop-tail-motor: {e}")));
+                preview.failure = Some((expected, format!("{}-motor: {e}", mode.name())));
                 return preview;
             }
         };
@@ -534,12 +700,14 @@ fn preview_stop(
         let mut sample = match probe.sample(&planar, Some(previous)) {
             Ok(sample) => sample,
             Err(e) => {
-                preview.failure = Some((expected, format!("stop-tail-sample: {e}")));
+                preview.failure = Some((expected, format!("{}-sample: {e}", mode.name())));
                 return preview;
             }
         };
         if planar.tick != expected || sim.tick != expected {
-            sample.errors.push("stop-tail-clock mismatch".into());
+            sample
+                .errors
+                .push(format!("{}-clock mismatch", mode.name()));
         }
         let failed = !sample.errors.is_empty();
         if failed {
@@ -552,12 +720,15 @@ fn preview_stop(
     }
     preview.failure = Some((
         sim.tick,
-        "stop-tail-timeout: did not settle in 240 ticks".into(),
+        format!(
+            "{}-timeout: did not complete in {MAX_STOP_TICKS} ticks",
+            mode.name()
+        ),
     ));
     preview
 }
 
-fn record_stop_tail(
+fn record_rejected_preview(
     probe: &Probe<'_>,
     out: &mut impl Write,
     first: &FrameReport,
@@ -569,11 +740,18 @@ fn record_stop_tail(
     let Some((tick, error)) = &preview.failure else {
         return Err("cannot record a rejected tail without a failure".into());
     };
-    writeln!(out, "H\tstop-tail\t{}", first.tick)?;
+    writeln!(out, "H\t{}\t{}", preview.mode.name(), first.tick)?;
     record(out, probe.rig, sample, first, requested, phase)?;
     record_planar(out, probe, first)?;
     for (planar, sample, phase) in &preview.frames {
-        record(out, probe.rig, sample, planar, MotorIntent::Stop, *phase)?;
+        record(
+            out,
+            probe.rig,
+            sample,
+            planar,
+            preview.mode.intent(),
+            *phase,
+        )?;
         record_planar(out, probe, planar)?;
     }
     if preview
@@ -584,11 +762,23 @@ fn record_stop_tail(
         writeln!(out, "Q\t{}", clean(error))?;
     } else {
         // Motor error or timeout without an invalid spatial frame.
-        writeln!(out, "E\t{tick}\tStop\t{}", clean(error))?;
+        writeln!(
+            out,
+            "E\t{tick}\t{:?}\t{}",
+            preview.mode.intent(),
+            clean(error)
+        )?;
     }
     writeln!(out, "S\tPREDICTED_REJECTION\t{}", clean(error))?;
     out.flush()?;
     Ok(())
+}
+
+struct RunEvidence {
+    motion: MotionMeasurement,
+    min_reach: Option<f64>,
+    min_l4_reach: Option<f64>,
+    min_preview_reach: Option<f64>,
 }
 
 fn run(
@@ -596,7 +786,8 @@ fn run(
     scenario: Scenario,
     out: &mut impl Write,
     tail: &mut impl Write,
-) -> Result<()> {
+    swing_tail: &mut impl Write,
+) -> Result<RunEvidence> {
     let (mut sim, mut motor) = probe.simulation()?;
     let start = sim.initial_frame()?;
     let mut prior = probe.sample(&start, None)?;
@@ -614,6 +805,15 @@ fn run(
     }
     let mut meter = MotionMeter::new(probe.rig.body_length_u, DT, &start)?;
     let mut yaw_travel = 0.0;
+    let mut min_reach = prior.frame.min_reach_margin;
+    let mut min_l4_reach = prior
+        .frame
+        .legs
+        .iter()
+        .find(|l| l.name == "L4")
+        .and_then(|l| l.geometry.as_ref().ok())
+        .map(|g| g.reach_margin);
+    let mut min_preview_reach = None;
     // Each scenario is independent. No fallback, no reduced action and no
     // partial commit: the exact requested tick and full Stop tail must pass.
     for i in 0..scenario.ticks + 300 {
@@ -657,10 +857,15 @@ fn run(
         }
         if next.errors.is_empty() {
             let preview = preview_stop(probe, &candidate, &candidate_motor, &next.frame);
+            for (_, sample, _) in &preview.frames {
+                if let Some(reach) = sample.frame.min_reach_margin {
+                    minimum(&mut min_preview_reach, reach);
+                }
+            }
             if let Some((tick, error)) = &preview.failure {
                 // First save the actual future branch while the first sample
                 // is still marked valid; then mark the request rejected.
-                record_stop_tail(
+                record_rejected_preview(
                     probe,
                     tail,
                     &planar,
@@ -671,6 +876,45 @@ fn run(
                 )?;
                 next.errors
                     .push(format!("spatial Stop reserve: future tick {tick}: {error}"));
+            }
+        }
+        // At group entry, verify the still-anchored opposite group through
+        // the actual swing, including the first frame of its next turn.
+        // No forced release, speed reduction or shortened forecast on failure.
+        if next.errors.is_empty()
+            && probe.trial.forecast
+            && matches!(intent, MotorIntent::Walk { v, .. } if v > 0.0)
+            && candidate.legs.iter().zip(&sim.legs).any(|(new, old)| {
+                new.mode.is_swing() && new.transition_count > old.transition_count
+            })
+        {
+            let preview = preview_branch(
+                probe,
+                &candidate,
+                &candidate_motor,
+                &next.frame,
+                PreviewMode::Swing {
+                    intent,
+                    remaining: scenario.ticks.saturating_sub(i + 1),
+                },
+            );
+            for (_, sample, _) in &preview.frames {
+                if let Some(reach) = sample.frame.min_reach_margin {
+                    minimum(&mut min_preview_reach, reach);
+                }
+            }
+            if let Some((tick, error)) = &preview.failure {
+                record_rejected_preview(
+                    probe,
+                    swing_tail,
+                    &planar,
+                    &next,
+                    candidate_motor.phase(),
+                    intent,
+                    &preview,
+                )?;
+                next.errors
+                    .push(format!("swing-reserve: future tick {tick}: {error}"));
             }
         }
         if next.errors.is_empty() {
@@ -688,6 +932,18 @@ fn run(
         record_planar(out, probe, &planar)?;
         if !next.errors.is_empty() {
             return Err(next.errors.join(" | ").into());
+        }
+        if let Some(reach) = next.frame.min_reach_margin {
+            minimum(&mut min_reach, reach);
+        }
+        if let Some(g) = next
+            .frame
+            .legs
+            .iter()
+            .find(|l| l.name == "L4")
+            .and_then(|l| l.geometry.as_ref().ok())
+        {
+            minimum(&mut min_l4_reach, g.reach_margin);
         }
         yaw_travel += planar.body.omega * DT;
         sim = candidate;
@@ -723,7 +979,12 @@ fn run(
                     format!("insufficient intended motion: {m:?}, yaw_rad={yaw_travel}").into(),
                 );
             }
-            return Ok(());
+            return Ok(RunEvidence {
+                motion: m,
+                min_reach,
+                min_l4_reach,
+                min_preview_reach,
+            });
         }
     }
     Err("settling timeout after 300 recovery ticks".into())
@@ -781,6 +1042,7 @@ fn species(root: &Path, out: &Path, name: &str) -> Result<bool> {
         )?,
         accel: walk.acceleration.min(walk.braking),
         yaw: ground.stationary_yaw_rad_s,
+        trial: BASELINE,
     };
     let scenarios = [
         Scenario {
@@ -815,29 +1077,145 @@ fn species(root: &Path, out: &Path, name: &str) -> Result<bool> {
             ticks: 360,
         },
     ];
-    let mut passed = true;
-    for scenario in scenarios {
+    if name != SPECIES[0] {
+        return Ok(run_trial(&probe, &out, &scenarios)?.passed == scenarios.len());
+    }
+    let calibration = out.join("calibration");
+    fs::create_dir_all(&calibration)?;
+    let mut table = BufWriter::new(File::create(calibration.join("summary.tsv"))?);
+    writeln!(table, "trial\tthreshold_a_u\tthreshold_b_u\tfirst_group\tswing_max_s\tforecast\tpassed\ttotal\twalk_stride_bl\twalk_peak_bl_s\twalk_min_reach_u\twalk_min_l4_reach_u\twalk_min_preview_reach_u")?;
+    let mut best: Option<(GaitTrial, f64)> = None;
+    for trial in TRIALS {
+        let directory = calibration.join(trial.id);
+        fs::create_dir_all(&directory)?;
+        let trial_probe = Probe { trial, ..probe };
+        let evidence = run_trial(&trial_probe, &directory, &scenarios)?;
+        let stride = evidence.walk_stride;
+        writeln!(
+            table,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            trial.id,
+            trial.threshold_a,
+            trial.threshold_b,
+            if trial.first_b { "B" } else { "A" },
+            trial
+                .swing_max
+                .unwrap_or(template.loaded().gait.gait.swing_dur_max),
+            trial.forecast,
+            evidence.passed,
+            scenarios.len(),
+            opt(stride),
+            opt(evidence.walk_peak),
+            opt(evidence.walk_reach),
+            opt(evidence.walk_l4_reach),
+            opt(evidence.walk_preview_reach)
+        )?;
+        table.flush()?;
+        // Prefer the longest observed average stride among fully passing
+        // trials. Equal scores keep the earlier declaration.
+        if let Some(stride) = stride.filter(|v| {
+            trial.forecast
+                && evidence.passed == scenarios.len()
+                && v.is_finite()
+                && *v > 0.0
+                && best.is_none_or(|(_, old)| *v > old)
+        }) {
+            best = Some((trial, stride));
+        }
+    }
+    let chosen = best.map_or(BASELINE, |(trial, _)| trial);
+    // A failed sweep displays the control; never label it selected/pass.
+    // The historical control has no swing forecast, so is not selectable.
+    fs::write(
+        calibration.join("selected.txt"),
+        if best.is_some() {
+            format!("{}\n", chosen.id)
+        } else {
+            "NONE — no fully passing calibration\n".into()
+        },
+    )?;
+    let directory = calibration.join(chosen.id);
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), out.join(entry.file_name()))?;
+        }
+    }
+    println!(
+        "{name} calibration selected={:?}",
+        best.map(|(trial, score)| (trial.id, score))
+    );
+    Ok(best.is_some())
+}
+
+#[derive(Default)]
+struct TrialEvidence {
+    passed: usize,
+    walk_stride: Option<f64>,
+    walk_peak: Option<f64>,
+    walk_reach: Option<f64>,
+    walk_l4_reach: Option<f64>,
+    walk_preview_reach: Option<f64>,
+}
+
+fn run_trial(probe: &Probe<'_>, out: &Path, scenarios: &[Scenario]) -> Result<TrialEvidence> {
+    rig_metadata(out, probe.rig)?;
+    fs::write(
+        out.join("gait-trial.txt"),
+        format!(
+            "{}\nthreshold_a={} u\nthreshold_b={} u\nfirst_group={}\nswing_max={:?}\nforecast={}\n",
+            probe.trial.id,
+            probe.trial.threshold_a,
+            probe.trial.threshold_b,
+            if probe.trial.first_b { "B" } else { "A" },
+            probe.trial.swing_max,
+            probe.trial.forecast,
+        ),
+    )?;
+    let mut evidence = TrialEvidence::default();
+    for &scenario in scenarios {
         let mut trace = BufWriter::new(File::create(out.join(format!("{}.tsv", scenario.name)))?);
         let tail_path = out.join(format!("{}-stop-tail.tsv", scenario.name));
+        let swing_path = out.join(format!("{}-swing-tail.tsv", scenario.name));
         let mut tail = BufWriter::new(File::create(&tail_path)?);
-        let result = run(&probe, scenario, &mut trace, &mut tail);
+        let mut swing = BufWriter::new(File::create(&swing_path)?);
+        let result = run(probe, scenario, &mut trace, &mut tail, &mut swing);
         tail.flush()?;
+        swing.flush()?;
         drop(tail);
-        if fs::metadata(&tail_path)?.len() == 0 {
-            fs::remove_file(&tail_path)?;
+        drop(swing);
+        for path in [tail_path, swing_path] {
+            if fs::metadata(&path)?.len() == 0 {
+                fs::remove_file(path)?;
+            }
         }
         let (status, reason) = match result {
-            Ok(()) => ("PASS", String::new()),
-            Err(e) => {
-                passed = false;
-                ("FAIL", clean(&e.to_string()))
+            Ok(result) => {
+                evidence.passed += 1;
+                if scenario.name == "walk" {
+                    let m = result.motion;
+                    let strides: Option<Vec<f64>> =
+                        m.legs.iter().map(|l| l.mean_stride_bl).collect();
+                    evidence.walk_stride = strides
+                        .filter(|s| s.len() == 8)
+                        .map(|s| s.iter().sum::<f64>() / 8.0);
+                    evidence.walk_peak = Some(m.peak_speed_bl_s);
+                    evidence.walk_reach = result.min_reach;
+                    evidence.walk_l4_reach = result.min_l4_reach;
+                    evidence.walk_preview_reach = result.min_preview_reach;
+                }
+                ("PASS", String::new())
             }
+            Err(e) => ("FAIL", clean(&e.to_string())),
         };
         writeln!(trace, "S\t{status}\t{reason}")?;
         trace.flush()?;
-        println!("{name}/{}={status} {reason}", scenario.name);
+        println!(
+            "{}/{} /{}={status} {reason}",
+            probe.rig.scientific_name, probe.trial.id, scenario.name
+        );
     }
-    Ok(passed)
+    Ok(evidence)
 }
 
 fn main() -> Result<()> {
@@ -885,6 +1263,7 @@ mod tests {
             template: &template,
             accel: 147.6,
             yaw: 0.3,
+            trial: BASELINE,
             world: ContinuousWorld::new(
                 Rect::new(Vec2::new(-3000.0, -3000.0), Vec2::new(3000.0, 3000.0))?,
                 ScreenEnvelope::new(rig.r_max, rig.body_extent, 10.0)?,
@@ -938,6 +1317,7 @@ mod tests {
             template: &template,
             accel: 147.6,
             yaw: 0.3,
+            trial: BASELINE,
             world: ContinuousWorld::new(
                 Rect::new(Vec2::new(-3000.0, -3000.0), Vec2::new(3000.0, 3000.0))?,
                 ScreenEnvelope::new(rig.r_max, rig.body_extent, 10.0)?,
@@ -980,6 +1360,58 @@ mod tests {
         );
         assert_eq!(sim, original_sim);
         assert_eq!(motor, original_motor);
+        // R2 control: forecast full-speed continuation while A is in swing.
+        // L4 must fail in the future, not move an anchor or commit a tick.
+        let mut walk_sim = sim.clone();
+        let mut walk_motor = motor.clone();
+        let mut walk_sample = current;
+        for _ in 25..33 {
+            let f = walk_motor.step(&mut walk_sim, request)?;
+            walk_sample = probe.sample(&f, Some(&walk_sample.frame))?;
+            assert!(walk_sample.errors.is_empty(), "{:?}", walk_sample.errors);
+        }
+        assert_eq!(walk_sim.turn_entry().active_group.as_deref(), Some("A"));
+        let before_sim = walk_sim.clone();
+        let before_motor = walk_motor.clone();
+        let forecast = preview_branch(
+            &probe,
+            &walk_sim,
+            &walk_motor,
+            &walk_sample.frame,
+            PreviewMode::Swing {
+                intent: request,
+                remaining: 100,
+            },
+        );
+        let (future_tick, reason) = forecast
+            .failure
+            .as_ref()
+            .ok_or("missing L4 forecast rejection")?;
+        assert!(
+            *future_tick > 33 && *future_tick <= 47,
+            "{future_tick}: {reason}"
+        );
+        assert!(
+            reason.contains("L4") && reason.contains("bounded IK"),
+            "{reason}"
+        );
+        assert_eq!(walk_sim, before_sim);
+        assert_eq!(walk_motor, before_motor);
+        let trial_probe = Probe {
+            trial: TRIALS[4],
+            ..probe
+        };
+        let (calibrated, _) = trial_probe.simulation()?;
+        assert_eq!(calibrated.gait.groups[0].name, "B");
+        assert!(calibrated.legs.iter().all(|leg| {
+            let expected = if leg.config.group == "B" {
+                12.0_f64
+            } else {
+                18.0_f64
+            };
+            leg.config.step_threshold.to_bits() == expected.to_bits()
+        }));
+        assert_eq!(template.loaded().gait.gait.groups[0].name, "A");
         // Strengthen only the TEST's reach limit: R1 shows the candidate at
         // tick 25 has >17 u, but its real Stop branch drops below 16 u.
         // This ensures checking the candidate alone cannot pass the test.
@@ -1005,7 +1437,7 @@ mod tests {
         assert_eq!(sim, original_sim);
         assert_eq!(motor, original_motor);
         let mut trace = Vec::new();
-        record_stop_tail(
+        record_rejected_preview(
             &strict,
             &mut trace,
             &planar,
