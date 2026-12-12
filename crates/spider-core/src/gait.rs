@@ -1,6 +1,6 @@
 //! Marcha tetrápode data-driven, com apoio imutável e transições por grupo.
 use crate::body::{Body, BodyError, BodyLimits};
-use crate::brake_reach::{BrakeReach, ReachModel};
+use crate::brake_reach::{BrakeChoice, BrakeReach, ReachModel};
 use crate::geometry::convex_hull;
 use crate::ik::two_bone::TwoBoneSolution;
 use crate::invariants::{
@@ -10,6 +10,7 @@ use crate::invariants::{
     check_transition_cooldown, check_two_bone, Violation,
 };
 use crate::leg::{Leg, LegConfig, LegMode};
+use crate::walk_phase::{WalkPhase, WalkPhaseConfig};
 use crate::Vec2;
 use std::collections::BTreeSet;
 
@@ -117,6 +118,10 @@ pub struct Simulation {
     sequential_recenter: bool,
     hold_on_stop: bool,
     brake_reach: Option<BrakeReach>,
+    brake_choice: Option<BrakeChoice>,
+    resume_choice: Option<BrakeChoice>,
+    resume_contact: bool,
+    pub(crate) walk_phase: Option<WalkPhase>,
 }
 
 impl GaitConfig {
@@ -314,6 +319,10 @@ impl Simulation {
             sequential_recenter: false,
             hold_on_stop: false,
             brake_reach: None,
+            brake_choice: None,
+            resume_choice: None,
+            resume_contact: false,
+            walk_phase: None,
         };
         let initial = sim.make_frame(Vec::new())?;
         if !initial.violations.is_empty() {
@@ -644,6 +653,7 @@ impl Simulation {
             .map(|leg| (leg.foot_world(), leg.has_contact()))
             .collect();
 
+        let previous_position = self.body.pos;
         self.body
             .update(desired_v, desired_omega, self.dt, self.body_limits)
             .map_err(|e| format!("erro no corpo: {}", body_error_text(e)))?;
@@ -651,7 +661,10 @@ impl Simulation {
         let mut violations = Vec::new();
         let holding_stop =
             self.hold_on_stop && desired_v.abs() <= 1e-8 && desired_omega.abs() <= 1e-8;
-        for leg in &mut self.legs {
+        if let Some(phase) = &mut self.walk_phase {
+            phase.travel += self.body.pos.dist(previous_position);
+        }
+        for (index, leg) in self.legs.iter_mut().enumerate() {
             if let LegMode::Swing {
                 start,
                 end,
@@ -665,7 +678,18 @@ impl Simulation {
                 // Already airborne legs finish their original trajectory.
                 if holding_stop && elapsed < 0.0 {
                     leg.mode = LegMode::Stance { foot_world: start };
+                    if let Some(phase) = &mut self.walk_phase {
+                        phase.pending[index] = None;
+                    }
                     continue;
+                }
+                if let Some(phase) = &mut self.walk_phase {
+                    if let Some(lift_at) = phase.pending[index] {
+                        if phase.travel + 1e-9 < lift_at {
+                            continue;
+                        }
+                        phase.pending[index] = None;
+                    }
                 }
                 let mut new_elapsed = elapsed + self.dt;
                 // Pending contacts remain anchored until the exact lift-off
@@ -712,14 +736,29 @@ impl Simulation {
         // A Stop is not a request to move every foot back to home.
         // While the body is braking, release only contacts whose radial
         // deadline would otherwise be violated. At rest keep the anchors.
-        if holding_stop {
-            let step = match &self.brake_reach {
-                Some(planner) => planner.choose(self, next_tick)?,
-                None => None,
+        let choice = self.brake_choice.take();
+        let resume = self.resume_choice.take();
+        let resume_active = self.resume_contact;
+        if resume.is_some()
+            && (holding_stop || choice.is_some() || desired_v <= 1e-8 || desired_omega.abs() > 1e-8)
+        {
+            return Err("resume contact requires a positive straight command".into());
+        }
+        if choice.is_some() && !holding_stop {
+            return Err("spatial brake choice requires Stop".into());
+        }
+        if holding_stop || resume.is_some() {
+            let step = match (&self.brake_reach, choice.or(resume)) {
+                (Some(planner), Some(choice)) => {
+                    Some(planner.choose_explicit(self, next_tick, choice)?)
+                }
+                (Some(planner), None) => planner.choose(self, next_tick)?,
+                (None, Some(_)) => return Err("brake reach not enabled".into()),
+                (None, None) => None,
             };
             if let Some(step) = step {
                 let leg = &mut self.legs[step.index];
-                leg.set_swing_offset(Vec2::ZERO);
+                leg.set_swing_offset(step.curve);
                 leg.mode = LegMode::Swing {
                     start: step.start,
                     end: step.end,
@@ -730,10 +769,19 @@ impl Simulation {
                 leg.last_transition_tick = Some(next_tick);
                 leg.transition_count += 1;
                 self.last_group_started = Some(leg.config.group.clone());
+                if resume.is_some() {
+                    self.resume_contact = true;
+                }
             }
         }
+        // On touchdown of a single recovery contact, do not automatically
+        // launch a tetrad in the same tick. The next proposal is audited
+        // from the new anchor configuration. Stop never retains this latch.
+        if holding_stop || self.active_group().is_none() {
+            self.resume_contact = false;
+        }
         // Preserve historical moving and turning scheduler.
-        if !holding_stop && self.active_group().is_none() {
+        if !holding_stop && resume.is_none() && !resume_active && self.active_group().is_none() {
             if let Some(group) = preferred_group.filter(|_| strict_first) {
                 if self
                     .group_order
@@ -752,12 +800,23 @@ impl Simulation {
                     {
                         return Err(format!("strict first swing would defer another reach emergency at tick {next_tick}"));
                     }
-                    self.start_group(group, next_tick, false)?;
+                    self.start_group(group, next_tick, false, None)?;
                 }
             } else if let Some(group) = preferred_group.filter(|group| {
                 self.group_needs_step(group) && self.group_can_start(group, next_tick)
             }) {
-                self.start_group(group, next_tick, false)?;
+                self.start_group(group, next_tick, false, None)?;
+            } else if let Some(phase) = self
+                .walk_phase
+                .filter(|_| desired_v > 1e-8 && desired_omega.abs() <= 1e-8)
+            {
+                let group = self.group_order[phase.group].clone();
+                if phase.travel + 1e-9 >= phase.next_at && self.group_can_start(&group, next_tick) {
+                    self.start_group(&group, next_tick, true, Some(desired_v))?;
+                    if let Some(phase) = &mut self.walk_phase {
+                        phase.launched();
+                    }
+                }
             } else {
                 self.try_start_next_group(
                     next_tick,
@@ -825,6 +884,107 @@ impl Simulation {
         Ok(())
     }
 
+    /// One-shot alternative for the next Stop tick. Research callers apply
+    /// it only to a clone, then require a complete spatial certificate.
+    pub fn propose_brake_choice(&mut self, choice: BrakeChoice) -> Result<(), String> {
+        if self.brake_reach.is_none()
+            || self.brake_choice.is_some()
+            || choice.index >= self.legs.len()
+        {
+            return Err("invalid spatial brake choice".into());
+        }
+        self.brake_choice = Some(choice);
+        Ok(())
+    }
+
+    /// Enable the forward distance scheduler on a fresh simulation.
+    /// Spatial certification is the caller's responsibility.
+    pub fn enable_walk_phase(&mut self, config: WalkPhaseConfig) -> Result<(), String> {
+        config.validate()?;
+        if self.tick != 0
+            || self.legs.len() != 8
+            || self.gait.groups.len() != 2
+            || self
+                .gait
+                .groups
+                .iter()
+                .any(|group| group.leg_names.len() != 4)
+            || !self.hold_on_stop
+            || self.brake_reach.is_none()
+        {
+            return Err("distance phase requires fresh tetrapods and brake reach".into());
+        }
+        self.walk_phase = Some(WalkPhase::new(config));
+        Ok(())
+    }
+
+    /// Continuous body distance in cycles, including braking travel.
+    #[must_use]
+    pub fn walk_phase_cycles(&self) -> Option<f64> {
+        self.walk_phase
+            .map(|phase| phase.travel / phase.config.cycle_u)
+    }
+
+    /// Low-speed straight re-entry is an explicit research transaction.
+    /// Do not change any existing anchor or bypass a contact gate.
+    #[must_use]
+    pub fn resume_eligible(&self) -> bool {
+        self.brake_reach.is_some()
+            && self.hold_on_stop
+            && self.body.vel >= 0.0
+            && self.body.vel <= 2.0 * self.body_limits.max_accel * self.dt + 1e-8
+            && self.body.omega.abs() <= 1e-8
+            && !self.resume_contact
+            && self.resume_choice.is_none()
+            && self.brake_choice.is_none()
+            && self.legs.iter().all(|leg| leg.mode.is_stance())
+    }
+
+    /// Prefer a different tetrad on the next ordinary scheduling tick.
+    /// Only the order changes; eligibility and all support gates remain.
+    pub fn prefer_resume_group(&mut self, group: &str) -> Result<(), String> {
+        if !self.resume_eligible() {
+            return Err("resume group requires low-speed stance".into());
+        }
+        let position = self
+            .group_order
+            .iter()
+            .position(|name| name == group)
+            .ok_or("unknown resume group")?;
+        if let Some(phase) = &mut self.walk_phase {
+            phase.group = position;
+            phase.next_at = phase.travel;
+        }
+        let previous = (position + self.group_order.len() - 1) % self.group_order.len();
+        self.last_group_started = Some(self.group_order[previous].clone());
+        Ok(())
+    }
+
+    /// One-shot single-contact re-entry. The ordinary brake reach planner
+    /// filters the candidate; the research caller must additionally prove
+    /// the moving swing and its Stop reserve before committing the clone.
+    pub fn propose_resume_choice(&mut self, choice: BrakeChoice) -> Result<(), String> {
+        if !self.resume_eligible() || choice.index >= self.legs.len() {
+            return Err("invalid resume contact choice".into());
+        }
+        self.resume_choice = Some(choice);
+        Ok(())
+    }
+
+    /// Adjust an already airborne swing on a speculative Stop branch.
+    pub fn retarget_brake_swing(
+        &mut self,
+        index: usize,
+        delta: Vec2,
+        arc: Vec2,
+    ) -> Result<(), String> {
+        if self.brake_reach.is_none() || !self.hold_on_stop {
+            return Err("spatial brake retarget not enabled".into());
+        }
+        let leg = self.legs.get_mut(index).ok_or("unknown brake leg")?;
+        leg.retarget_brake_swing(delta, arc, self.dt)
+    }
+
     /// Kinematic completion only. Callers must still validate the spatial
     /// frame and body-pose relaxation before admitting a stopped state.
     #[must_use]
@@ -888,7 +1048,7 @@ impl Simulation {
         let Some(last) = self.last_group_started.as_ref() else {
             for group_name in self.group_order.clone() {
                 if self.group_needs_step(&group_name) && self.group_can_start(&group_name, tick) {
-                    self.start_group(&group_name, tick, forward_command)?;
+                    self.start_group(&group_name, tick, forward_command, None)?;
                     return Ok(());
                 }
             }
@@ -902,7 +1062,7 @@ impl Simulation {
         for offset in 0..self.group_order.len() {
             let name = self.group_order[(start_at + offset) % self.group_order.len()].clone();
             if self.group_needs_step(&name) && self.group_can_start(&name, tick) {
-                self.start_group(&name, tick, forward_command)?;
+                self.start_group(&name, tick, forward_command, None)?;
                 return Ok(());
             }
         }
@@ -987,6 +1147,7 @@ impl Simulation {
         group_name: &str,
         tick: u64,
         forward_command: bool,
+        phase_speed: Option<f64>,
     ) -> Result<(), String> {
         let mut names = self
             .gait
@@ -1023,7 +1184,13 @@ impl Simulation {
                     .map(|leg| leg.config.home_local.len())
                     .fold(0.0, f64::max),
         );
-        let base_duration = if speed > 1e-8 {
+        let phased = self.walk_phase.zip(phase_speed);
+        let base_duration = if let Some((phase, speed)) = phased {
+            phase
+                .config
+                .swing_duration(speed)
+                .clamp(self.gait.swing_dur_min, self.gait.swing_dur_max)
+        } else if speed > 1e-8 {
             (self.gait.k / speed).clamp(self.gait.swing_dur_min, self.gait.swing_dur_max)
         } else {
             self.gait.swing_dur_max
@@ -1059,10 +1226,11 @@ impl Simulation {
 
         let mut plans = Vec::with_capacity(names.len());
         for name in &names {
-            let leg = self
+            let (index, leg) = self
                 .legs
                 .iter()
-                .find(|leg| leg.config.name == *name)
+                .enumerate()
+                .find(|(_, leg)| leg.config.name == *name)
                 .ok_or_else(|| format!("pata {name} não encontrada"))?;
             let start = leg.foot_world();
             let hip = leg.hip_world(body_pos, heading);
@@ -1173,24 +1341,38 @@ impl Simulation {
                 ));
             }
             // Preserve synchronous recentering. Delay only moving groups.
-            let delay = if moving { leg.swing_delay(dt) } else { 0.0 };
+            let distance_delay = phased.and_then(|(phase, _)| {
+                let offset = phase.config.lift_offsets[index] * phase.config.cycle_u;
+                (offset > 0.0).then_some(phase.travel + offset)
+            });
+            let delay = if phased.is_some() {
+                if distance_delay.is_some() {
+                    dt
+                } else {
+                    0.0
+                }
+            } else if moving {
+                leg.swing_delay(dt)
+            } else {
+                0.0
+            };
             plans.push((
-                name.clone(),
+                index,
                 start,
                 end,
                 duration,
                 curve,
                 delay,
+                distance_delay,
                 lift_height,
             ));
         }
 
-        for (name, start, end, duration, curve, delay, lift_height) in plans {
-            let leg = self
-                .legs
-                .iter_mut()
-                .find(|leg| leg.config.name == name)
-                .ok_or_else(|| format!("pata {name} não encontrada"))?;
+        for (index, start, end, duration, curve, delay, distance_delay, lift_height) in plans {
+            let leg = &mut self.legs[index];
+            if let Some(phase) = &mut self.walk_phase {
+                phase.pending[index] = distance_delay;
+            }
             leg.set_swing_offset(curve);
             leg.mode = LegMode::Swing {
                 start,
@@ -1464,6 +1646,70 @@ mod tests {
     }
 
     #[test]
+    fn distance_phase_delays_liftoff_and_cancels_it_on_async_stop() {
+        use crate::{biomechanics::Anatomy, vec3::Vec3};
+
+        let mut sim = simulation();
+        sim.neighbor_pairs.clear();
+        sim.enable_sequential_recenter();
+        sim.enable_rest_hold();
+        let anatomy = Anatomy {
+            lengths: [8.0, 6.0, 65.0, 20.0, 45.0, 30.0, 10.0],
+            radii: [2.0; 7],
+            proximal_bend: 0.2,
+            distal_bend: -0.2,
+        };
+        let models = sim
+            .legs
+            .iter()
+            .map(|leg| {
+                let root = Vec3::from_xy(leg.config.hip_local, 0.0);
+                let model = ReachModel::new(root, 32.0, anatomy, 0.0, 0.0).expect("reach");
+                (leg.config.name.clone(), model)
+            })
+            .collect();
+        sim.enable_brake_reach(models, Vec2::ZERO, 8.0)
+            .expect("brake reach");
+        let mut offsets = [0.0; 8];
+        let delayed = sim
+            .legs
+            .iter()
+            .position(|leg| leg.config.group == sim.group_order[0])
+            .expect("first tetrad");
+        offsets[delayed] = 0.06;
+        sim.enable_walk_phase(WalkPhaseConfig {
+            cycle_u: 40.0,
+            duty_factor: 0.65,
+            lift_offsets: offsets,
+        })
+        .expect("phase");
+        let anchor = sim.legs[delayed].foot_world();
+        let initial = sim.clone();
+        sim.step(30.0, 0.0).expect("launch");
+        assert!(sim.legs[delayed].has_contact());
+        assert_eq!(sim.legs[delayed].transition_count, 0);
+        assert!(sim.walk_phase_cycles().expect("clock") > 0.0);
+        let mut stopped = sim.clone();
+        stopped.step(0.0, 0.0).expect("async stop");
+        assert!(stopped.legs[delayed].mode.is_stance());
+        assert!(stopped.legs[delayed].foot_world().dist(anchor) <= 1e-12);
+        assert_eq!(stopped.legs[delayed].transition_count, 0);
+
+        let lift_at = sim.walk_phase.expect("clock").pending[delayed].expect("pending");
+        let mut replay = initial;
+        replay.step(30.0, 0.0).expect("replay launch");
+        while sim.legs[delayed].has_contact() {
+            assert!(sim.legs[delayed].foot_world().dist(anchor) <= 1e-12);
+            assert!(sim.tick < 30, "lift never became due");
+            let frame = sim.step(30.0, 0.0).expect("distance tick");
+            assert_eq!(replay.step(30.0, 0.0).expect("replay tick"), frame);
+        }
+        assert!(sim.walk_phase.expect("clock").travel + 1e-9 >= lift_at);
+        assert!(sim.legs[delayed].foot_world().dist(anchor) <= 1e-12);
+        assert_eq!(sim.legs[delayed].transition_count, 1);
+    }
+
+    #[test]
     fn brake_reach_lifts_endangered_anchor_without_recenter_at_rest() {
         use crate::{biomechanics::Anatomy, vec3::Vec3};
         let mut sim = simulation();
@@ -1495,6 +1741,23 @@ mod tests {
             .collect();
         sim.enable_brake_reach(models, Vec2::ZERO, 8.0)
             .expect("enable");
+        // Re-entry must only change scheduling metadata on a clone.
+        let mut resume = sim.clone();
+        assert!(resume.resume_eligible());
+        let group = resume.gait.groups[0].name.clone();
+        resume.prefer_resume_group(&group).expect("resume group");
+        assert_eq!(resume.body, sim.body);
+        assert_eq!(resume.legs, sim.legs);
+        assert!(resume
+            .propose_resume_choice(BrakeChoice::new(sim.legs.len(), 0.5))
+            .is_err());
+        resume
+            .propose_resume_choice(BrakeChoice::new(0, 0.5))
+            .expect("resume choice");
+        assert!(!resume.resume_eligible());
+        assert!(resume
+            .propose_resume_choice(BrakeChoice::new(1, 0.5))
+            .is_err());
         // Start with anchors unchanged, but the body near posterior reach.
         sim.body.pos = Vec2::new(30.0, 0.0);
         sim.body.vel = 60.0;

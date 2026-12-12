@@ -98,6 +98,16 @@ pub struct Leg {
     // Relative to the neutral home: (PEP, AEP, signed first-cycle lead).
     walk_window: Option<(f64, f64, f64)>,
     first_aep_reduction: f64,
+    brake_retarget: Option<BrakeRetarget>,
+}
+
+/// World-space displacement vectors; translation of the frame leaves them
+/// unchanged. The original swing clock and height are retained.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BrakeRetarget {
+    elapsed: f64,
+    delta: Vec2,
+    arc: Vec2,
 }
 
 impl Leg {
@@ -117,6 +127,7 @@ impl Leg {
             swing_delay_ticks: 0,
             walk_window: None,
             first_aep_reduction: 0.0,
+            brake_retarget: None,
         }
     }
 
@@ -245,6 +256,52 @@ impl Leg {
 
     pub(crate) fn set_swing_offset(&mut self, offset: Vec2) {
         self.curve_offset = offset;
+        self.brake_retarget = None;
+    }
+
+    /// C1 correction of an airborne swing, without changing its clock,
+    /// lift height or contact events. The displacement and velocity
+    /// corrections are both zero at the instant of replanning.
+    pub(crate) fn retarget_brake_swing(
+        &mut self,
+        delta: Vec2,
+        arc: Vec2,
+        dt: f64,
+    ) -> Result<(), String> {
+        let LegMode::Swing {
+            start,
+            end,
+            elapsed,
+            duration,
+            h_max,
+        } = self.mode
+        else {
+            return Err("brake retarget requires an airborne foot".into());
+        };
+        if self.brake_retarget.is_some()
+            || elapsed < 0.0
+            || duration - elapsed < 2.0 * dt
+            || !delta.is_finite()
+            || !arc.is_finite()
+            || !(end + delta).is_finite()
+            || start.dist(end) + 2.0 * self.curve_offset.len() + delta.len() + 2.0 * arc.len()
+                > self.max_reach()
+        {
+            return Err("inadmissible brake retarget".into());
+        }
+        self.mode = LegMode::Swing {
+            start,
+            end: end + delta,
+            elapsed,
+            duration,
+            h_max,
+        };
+        self.brake_retarget = Some(BrakeRetarget {
+            elapsed,
+            delta,
+            arc,
+        });
+        Ok(())
     }
 
     #[must_use]
@@ -253,14 +310,24 @@ impl Leg {
         match self.mode {
             LegMode::Swing {
                 elapsed, duration, ..
-            } if self.curve_offset.len() > 0.0 => {
+            } if self.curve_offset.len() > 0.0 || self.brake_retarget.is_some() => {
                 let t = if duration > 0.0 {
                     (elapsed / duration).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
                 // 16 t²(1-t)²: zero endpoint velocity, unit midpoint.
-                base + self.curve_offset * (16.0 * t * t * (1.0 - t) * (1.0 - t))
+                let bump = |x: f64| 16.0 * x * x * (1.0 - x) * (1.0 - x);
+                let smooth = |x: f64| x * x * (3.0 - 2.0 * x);
+                let mut point = base + self.curve_offset * bump(t);
+                if let Some(edit) = self.brake_retarget {
+                    let u = ((elapsed - edit.elapsed) / (duration - edit.elapsed)).clamp(0.0, 1.0);
+                    // The base interpolation uses the new end. Subtract
+                    // its premature correction, then apply a fresh blend
+                    // over the remaining time, with unchanged touchdown.
+                    point = point + edit.delta * (smooth(u) - smooth(t)) + edit.arc * bump(u);
+                }
+                point
             }
             _ => base,
         }
@@ -306,6 +373,41 @@ mod tests {
             group: "A".to_string(),
             step_threshold: 10.0,
         }
+    }
+
+    #[test]
+    fn brake_retarget_preserves_position_and_velocity_and_new_touchdown() {
+        let mut leg = Leg::new(config(), Vec2::ZERO, 0.0);
+        let start = Vec2::new(0.0, 0.0);
+        let end = Vec2::new(20.0, 0.0);
+        let elapsed = 0.2;
+        let duration = 0.5;
+        leg.mode = LegMode::Swing {
+            start,
+            end,
+            elapsed,
+            duration,
+            h_max: 8.0,
+        };
+        leg.set_swing_offset(Vec2::new(0.0, 2.0));
+        let old = leg.clone();
+        let delta = Vec2::new(1.0, 2.0);
+        leg.retarget_brake_swing(delta, Vec2::new(0.0, 1.0), 1.0 / 60.0)
+            .expect("retarget");
+        assert!(old.foot_world().dist(leg.foot_world()) < 1e-9);
+        let at = |mut leg: Leg, time| {
+            if let LegMode::Swing { elapsed, .. } = &mut leg.mode {
+                *elapsed = time;
+            }
+            leg.foot_world()
+        };
+        let epsilon = 1e-6;
+        let old_velocity =
+            (at(old.clone(), elapsed + epsilon) - at(old.clone(), elapsed)) * (1.0 / epsilon);
+        let new_velocity =
+            (at(leg.clone(), elapsed + epsilon) - at(leg.clone(), elapsed)) * (1.0 / epsilon);
+        assert!(old_velocity.dist(new_velocity) < 1e-3);
+        assert!(at(leg, duration).dist(end + delta) < 1e-9);
     }
 
     #[test]

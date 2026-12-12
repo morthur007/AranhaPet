@@ -1,0 +1,13 @@
+species	case	status	speed_bl_s	planned_stroke_u	old_reason
+phidippus_regius	wide-recovery	PASS	0.27	42.54372649505983	accepted
+phidippus_regius	phase-only	PASS	0.27	32.54372649505983	accepted
+phidippus_regius	pull-paced	PASS	0.3307289277953235	44.379756884497624	accepted
+phidippus_regius	run-target	FAIL	0.8999999999999999	44.155726495059824	swing-reserve: R4 reach below 8 u
+phidippus_regius	pull-mid	PASS	0.30036446389766175	44.71174168977872	accepted
+trochosa_ruricola	phase-only	PASS	0.27	92.848	accepted
+trochosa_ruricola	pull-paced	FAIL	0.9435772357723577	92.848	3d-leg-leg: R2:3/R3:4 capsule gap 4.507035901
+trochosa_ruricola	run-target	FAIL	1.22	92.848	3d-leg-leg: R2:4/R3:4 capsule gap 5.215257951
+trochosa_ruricola	pull-mid	FAIL	0.6067886178861789	92.848	3d-leg-leg: R1:4/R2:3 capsule gap 5.972016687
+latrodectus_occidentalis	phase-only	PASS	0.18	92.848	accepted
+latrodectus_occidentalis	pull-paced	FAIL	0.44999999999999996	92.848	3d-leg-body: L4:2 body gap -0.243486979
+latrodectus_occidentalis	pull-mid	FAIL	0.315	92.848	3d-leg-body: L4:2 body gap -0.089480343

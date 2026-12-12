@@ -1,12 +1,17 @@
 //! H3 stabilization/cadence refinement and H4.1 speed-limit audit.
 //! All trials use the same transactional 3D Stop and swing forecasts as H3.
 use super::*;
+#[path = "a3_admission.rs"]
+mod a3;
+#[path = "a3_governor.rs"]
+mod a3b;
 
 #[derive(Clone, Copy)]
 struct Rhythm {
     all_stance_fraction: f64,
     longest_gap_ticks: u64,
     steady_stride_bl: Option<f64>,
+    min_complete_cycles: u64,
 }
 
 fn rhythm(path: &Path, speed: f64, length: f64) -> Result<Rhythm> {
@@ -80,10 +85,16 @@ fn rhythm(path: &Path, speed: f64, length: f64) -> Result<Rhythm> {
             .sum::<f64>()
             / 8.0
     });
+    let min_complete_cycles = if strides.len() == 8 {
+        strides.values().map(|(_, n)| *n).min().unwrap_or(0)
+    } else {
+        0
+    };
     Ok(Rhythm {
         all_stance_fraction: all_stance as f64 / samples as f64,
         longest_gap_ticks: longest_gap,
         steady_stride_bl,
+        min_complete_cycles,
     })
 }
 
@@ -100,6 +111,7 @@ fn paced(probe: Probe<'_>, stroke: f64, speed: f64, phase_start: bool) -> Probe<
         cadence: Some(CadencePolicy {
             swing_k: speed * swing,
             phase_start,
+            planning_reach: None,
         }),
         ..probe
     }
@@ -118,6 +130,131 @@ struct Candidate {
     speed: f64,
 }
 
+/// A timing infeasibility cannot be corrected by changing a foot that
+/// has already reached its lift-off deadline. Search calibrated group
+/// durations, phase lags and swing curvature at the SAME requested speed
+/// and nominal stroke. Retain the original failure and every attempted
+/// configuration. This is a bounded search, not a claim of feasibility.
+fn repair_case(
+    probe: &Probe<'_>,
+    path: &Path,
+    scenario: Scenario,
+    baseline: Case,
+    speed: f64,
+) -> Result<Case> {
+    let Some(stroke) = baseline.stroke_u else {
+        return Ok(baseline);
+    };
+    if baseline.passed() || !crate::a2b_stop::enabled(probe) {
+        return Ok(baseline);
+    }
+    let parent = path.parent().ok_or("missing case directory")?;
+    let name = path.file_name().ok_or("missing case name")?;
+    let attempts = parent
+        .parent()
+        .ok_or("missing species directory")?
+        .join("stride-repairs")
+        .join(name);
+    fs::create_dir_all(&attempts)?;
+    let mut report = BufWriter::new(File::create(attempts.join("search.tsv"))?);
+    writeln!(
+        report,
+        "attempt\tphase_ticks\tcurve\tswing_cap_s\tsteady_touchdown\tphase_start\tfirst_b\tplanned_stroke_u\tstatus"
+    )?;
+    let gait = &probe.template.loaded().gait.gait;
+    let low = gait.swing_dur_min;
+    let high = probe.stride.swing_max.unwrap_or(gait.swing_dur_max);
+    // Begin with the shorter startup swing and remove the three delayed
+    // liftoffs; for collision-limited species try straight/outward arcs.
+    // Caps are bounded by the original gait's permissible swing duration.
+    let options = [
+        (0, 0.0, 0.18, true, true, false),
+        (0, 0.10, 0.20, true, true, false),
+        (0, -0.10, 0.18, true, true, false),
+        (0, 0.15, 0.24, true, true, false),
+        (0, 0.0, 0.24, true, true, false),
+        (1, 0.10, 0.24, true, true, false),
+        (1, 0.0, 0.28, true, true, false),
+        (0, -0.05, 0.16, true, true, false),
+        (0, 0.0, 0.16, true, true, false),
+        (0, 0.20, 0.28, false, true, false),
+        (1, 0.15, 0.32, false, true, false),
+        (1, -0.10, 0.32, false, true, false),
+        (0, 0.0, 0.20, false, true, true),
+        (0, 0.10, 0.24, true, true, true),
+        (1, 0.10, 0.28, true, true, true),
+        (0, -0.15, 0.20, true, true, true),
+        (0, 0.0, 0.28, false, false, false),
+        (1, 0.15, 0.38, false, false, false),
+        (0, 0.25, 0.32, true, true, false),
+        (1, 0.25, 0.38, true, true, false),
+        (0, -0.25, 0.22, true, true, false),
+        (2, 0.10, 0.32, true, true, false),
+        (0, 0.0, 0.38, false, true, false),
+        (1, 0.0, 0.38, false, true, true),
+    ];
+    for (i, (phase, curve, cap, touchdown, startup, mirror)) in options.into_iter().enumerate() {
+        let cap = f64::clamp(cap, low, high);
+        let variant = Probe {
+            stride: StrideTrial {
+                phase_ticks: phase,
+                curve_ratio: curve,
+                swing_max: Some(cap),
+                ..probe.stride
+            },
+            trial: GaitTrial {
+                first_b: probe.trial.first_b ^ mirror,
+                ..probe.trial
+            },
+            window_policy: walk_windows::Policy {
+                stroke_cap_u: Some(stroke),
+                steady_touchdown: touchdown,
+            },
+            ..*probe
+        };
+        let variant = paced(variant, stroke, speed, startup);
+        let trial_name = format!("candidate-{i:02}");
+        let trial_path = attempts.join(&trial_name);
+        let actual = match planned(&variant, speed) {
+            Ok(plan) => plan.stroke_u(),
+            Err(error) => {
+                writeln!(report, "{trial_name}\t{phase}\t{curve}\t{cap}\t{touchdown}\t{startup}\t{}\t-\tPLAN_REJECTED: {}", variant.trial.first_b, clean(&error.to_string()))?;
+                report.flush()?;
+                continue;
+            }
+        };
+        if (actual - stroke).abs() > 1e-6 {
+            writeln!(report, "{trial_name}\t{phase}\t{curve}\t{cap}\t{touchdown}\t{startup}\t{}\t{actual}\tSTROKE_MISMATCH", variant.trial.first_b)?;
+            report.flush()?;
+            continue;
+        }
+        let trial = run_case(&variant, &trial_path, scenario, None)?;
+        let steady = trial.passed()
+            && rhythm(&trial_path, speed, probe.rig.body_length_u)
+                .is_ok_and(|r| r.steady_stride_bl.is_some());
+        let valid = steady && trial.stroke_u.is_some_and(|s| (s - stroke).abs() <= 1e-6);
+        let verdict = if valid { "PASS" } else { "FAIL" };
+        writeln!(report, "{trial_name}\t{phase}\t{curve}\t{cap}\t{touchdown}\t{startup}\t{}\t{actual}\t{verdict}", variant.trial.first_b)?;
+        report.flush()?;
+        fs::write(
+            trial_path.join("repair-config.txt"),
+            format!("speed_u_s={speed}\nnominal_stroke_u={stroke}\nswing_k={}\nphase_start={startup}\nfirst_b={}\n",
+                variant.cadence.ok_or("missing repair cadence")?.swing_k,
+                variant.trial.first_b),
+        )?;
+        if valid {
+            // Publish only a completely certified original-duration trial.
+            // The baseline trace remains available, not overwritten.
+            fs::rename(path, attempts.join("original"))?;
+            fs::rename(&trial_path, path)?;
+            fs::write(attempts.join("selected.txt"), &trial_name)?;
+            return Ok(trial);
+        }
+    }
+    fs::write(attempts.join("selected.txt"), "REVIEW_REQUIRED")?;
+    Ok(baseline)
+}
+
 fn evaluate(
     probe: &Probe<'_>,
     directory: &Path,
@@ -134,6 +271,7 @@ fn evaluate(
     };
     let path = directory.join(label);
     let case = run_case(probe, &path, scenario, None)?;
+    let case = repair_case(probe, &path, scenario, case, speed)?;
     row(table, label, scenario, &case, None)?;
     let measured = if case.passed() {
         match rhythm(&path, speed, probe.rig.body_length_u) {
@@ -171,6 +309,12 @@ pub(crate) fn advance_cadence(
     scenarios: &[Scenario],
     run_speed: f64,
 ) -> Result<bool> {
+    if std::env::var_os("ARANHAPET_H4_A3B").is_some() {
+        return a3b::advance(probe, out, name, scenarios, run_speed);
+    }
+    if std::env::var_os("ARANHAPET_H4_A3").is_some() {
+        return a3::advance(probe, out, name, scenarios, run_speed);
+    }
     let directory = out.join("stride-calibration");
     fs::create_dir_all(&directory)?;
     let mut table = BufWriter::new(File::create(directory.join("summary.tsv"))?);
@@ -202,6 +346,7 @@ pub(crate) fn advance_cadence(
             cadence: Some(CadencePolicy {
                 swing_k: high.template.loaded().gait.gait.k,
                 phase_start: false,
+                planning_reach: None,
             }),
             window_policy: walk_windows::Policy {
                 steady_touchdown: true,

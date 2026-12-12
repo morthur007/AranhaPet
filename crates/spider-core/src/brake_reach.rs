@@ -347,20 +347,32 @@ impl BrakeReach {
         &self,
         sim: &Simulation,
         path: &BodyPath,
-        index: usize,
-        end: Vec2,
+        choice: BrakeChoice,
     ) -> Option<BrakeStep> {
-        let leg = &sim.legs[index];
-        let start = leg.foot_world();
-        let chord = start.dist(end);
-        if chord <= EPS || chord > leg.max_reach() {
+        let index = choice.index;
+        let leg = sim.legs.get(index)?;
+        if !leg.mode.is_stance() || !choice.valid() {
             return None;
         }
-        let height = sim.gait.h_max.min(chord * 0.5);
+        let start = leg.foot_world();
+        let home = leg.home_world(path.last().pos, path.last().heading);
+        let end =
+            start.lerp(home, choice.fraction) + choice.offset_local.rotate(path.last().heading);
+        let curve = choice.curve_local.rotate(path.last().heading);
+        let chord = start.dist(end);
+        if chord <= EPS || chord + 2.0 * curve.len() > leg.max_reach() {
+            return None;
+        }
+        let height = sim.gait.h_max.min(chord * 0.5) * choice.height_scale;
+        // The bump derivative is bounded by 3.1. Unlike the normal
+        // perpendicular curve, arbitrary local offsets need the triangle
+        // inequality for the horizontal derivative.
+        let horizontal = 1.5 * chord + 3.1 * curve.len();
         let duration = sim
             .gait
             .swing_dur_min
-            .max((1.5 * chord).hypot(3.1 * height) / sim.gait.max_foot_speed);
+            .max(horizontal.hypot(3.1 * height) / sim.gait.max_foot_speed)
+            * choice.duration_scale;
         let ticks = (duration / sim.dt).ceil() as usize;
         if duration > sim.gait.swing_dur_max
             || ticks == 0
@@ -376,7 +388,8 @@ impl BrakeReach {
         for k in 0..=ticks.max(path.ticks()) {
             let t = (k as f64 * sim.dt / duration).min(1.0);
             let foot = Vec3::from_xy(
-                start.lerp(end, t * t * (3.0 - 2.0 * t)),
+                start.lerp(end, t * t * (3.0 - 2.0 * t))
+                    + curve * (16.0 * t * t * (1.0 - t) * (1.0 - t)),
                 16.0 * height * t * t * (1.0 - t) * (1.0 - t),
             );
             let body = path.at(k);
@@ -397,6 +410,7 @@ impl BrakeReach {
             end,
             duration,
             height,
+            curve,
         })
     }
 
@@ -437,18 +451,73 @@ impl BrakeReach {
             {
                 continue;
             }
-            let home = leg.home_world(path.last().pos, path.last().heading);
-            let start = leg.foot_world();
-            // Minimal necessary displacement first; longer alternatives only
-            // when required. Outward alternatives are left for A3/A4.
+            // Preserve the A2a order and geometry when no spatial
+            // intervention is requested.
             for fraction in [0.5, 0.75, 1.0] {
-                let end = start.lerp(home, fraction);
-                if let Some(step) = self.candidate(sim, &path, i, end) {
+                if let Some(step) = self.candidate(sim, &path, BrakeChoice::new(i, fraction)) {
                     return Ok(Some(step));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Explicit alternative proposed by the spatial Stop search. This may
+    /// lift a contact with enough radial reserve if it predicts interference.
+    /// It is still subject to all radial, support and cooldown constraints.
+    pub(crate) fn choose_explicit(
+        &self,
+        sim: &Simulation,
+        tick: u64,
+        choice: BrakeChoice,
+    ) -> Result<BrakeStep, String> {
+        let leg = sim.legs.get(choice.index).ok_or("unknown brake leg")?;
+        if sim.body.vel.abs() <= 1e-8 {
+            return Err("spatial brake lift requires residual translation".into());
+        }
+        check_transition_cooldown(
+            &leg.config.name,
+            leg.last_transition_tick,
+            tick,
+            sim.gait.cooldown_ticks,
+        )
+        .map_err(|e| e.to_string())?;
+        let path = BodyPath::stop(sim.body, sim.body_limits, sim.dt)?;
+        self.candidate(sim, &path, choice)
+            .ok_or_else(|| "spatial brake candidate rejected by radial/support filter".into())
+    }
+}
+
+/// One research-only Stop alternative; local offsets are canonical units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrakeChoice {
+    pub index: usize,
+    pub fraction: f64,
+    pub offset_local: Vec2,
+    pub curve_local: Vec2,
+    pub height_scale: f64,
+    pub duration_scale: f64,
+}
+
+impl BrakeChoice {
+    #[must_use]
+    pub fn new(index: usize, fraction: f64) -> Self {
+        Self {
+            index,
+            fraction,
+            offset_local: Vec2::ZERO,
+            curve_local: Vec2::ZERO,
+            height_scale: 1.0,
+            duration_scale: 1.0,
+        }
+    }
+
+    fn valid(self) -> bool {
+        (0.0..=1.0).contains(&self.fraction)
+            && self.offset_local.is_finite()
+            && self.curve_local.is_finite()
+            && (0.25..=1.0).contains(&self.height_scale)
+            && (1.0..=2.0).contains(&self.duration_scale)
     }
 }
 
@@ -459,6 +528,7 @@ pub(crate) struct BrakeStep {
     pub end: Vec2,
     pub duration: f64,
     pub height: f64,
+    pub curve: Vec2,
 }
 
 #[cfg(test)]
@@ -521,15 +591,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn conservative_margin_never_exceeds_nominal() {
-        let model = ReachModel::new(Vec3::ZERO, 32.0, anatomy(), 2.0, 1.0).expect("model");
-        let body = Body::new(Vec2::ZERO, 0.0);
-        for x in -180..=180 {
-            let foot = Vec3::new(f64::from(x), 20.0, 0.0);
-            assert!(
-                model.conservative_margin(body, foot) <= model.nominal_margin(body, foot) + EPS
-            );
+    proptest! {
+        #[test]
+        fn pose_envelope_does_not_overstate_radial_margin(
+            x in -200.0_f64..200.0,
+            y in -200.0_f64..200.0,
+            z in 0.0_f64..30.0,
+            heading in -std::f64::consts::PI..std::f64::consts::PI,
+            azimuth in -std::f64::consts::PI..std::f64::consts::PI,
+            vertical in -2.0_f64..=2.0,
+            horizontal_fraction in 0.0_f64..=1.0,
+            bob in 0.0_f64..=1.0,
+        ) {
+            let root = Vec3::new(10.0, -4.0, 2.0);
+            let body = Body::new(Vec2::ZERO, heading);
+            let foot = Vec3::new(x, y, z);
+            let horizontal = (4.0 - vertical * vertical).max(0.0).sqrt() * horizontal_fraction;
+            let displacement = Vec3::from_xy(Vec2::from_angle(azimuth) * horizontal, vertical);
+            let envelope = ReachModel::new(root, 32.0, anatomy(), 2.0, 1.0).expect("envelope");
+            let actual = ReachModel::new(root + displacement, 32.0 + bob, anatomy(), 0.0, 0.0)
+                .expect("perturbed pose");
+            prop_assert!(envelope.conservative_margin(body, foot) <= actual.nominal_margin(body, foot) + EPS);
         }
     }
 

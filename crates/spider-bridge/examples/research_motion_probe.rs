@@ -2,6 +2,8 @@
 //! H3.1 body pose and H3.2 stride calibration, audited in real and predicted frames.
 #[path = "ground_envelope/a02_metrics.rs"]
 mod a02_metrics;
+#[path = "ground_envelope/a2b_stop.rs"]
+mod a2b_stop;
 mod ground_envelope;
 mod walk_windows;
 
@@ -178,6 +180,8 @@ struct Probe<'a> {
 struct CadencePolicy {
     swing_k: f64,
     phase_start: bool,
+    // Optional planning-only reserve. The hard spatial audit is unchanged.
+    planning_reach: Option<f64>,
 }
 
 struct Sample {
@@ -225,6 +229,24 @@ fn body_floor(body: BodyPose3D, center: Vec3, radii: Vec3) -> f64 {
 }
 
 impl Probe<'_> {
+    fn distance_phase(&self, cycle_u: f64) -> Option<spider_core::walk_phase::WalkPhaseConfig> {
+        (std::env::var_os("ARANHAPET_H4_A4").is_some() && a2b_stop::enabled(self)).then(|| {
+            // Initial A4 hypotheses rounded from the fast A3b replay. Use
+            // the window width as the initial cycle target; measure the
+            // resulting touchdown cycle independently.
+            let duty_factor = if self.rig.scientific_name.starts_with("Latrodectus ") {
+                0.70
+            } else {
+                0.60
+            };
+            spider_core::walk_phase::WalkPhaseConfig {
+                cycle_u,
+                duty_factor,
+                lift_offsets: [0.0; 8],
+            }
+        })
+    }
+
     fn walk_plan(
         &self,
         sim: &Simulation,
@@ -248,7 +270,12 @@ impl Probe<'_> {
             self.stride.phase_ticks,
             self.stride.curve_ratio,
             walk_windows::PlanningLimits {
-                min_reach: self.limits.min_reach,
+                min_reach: self
+                    .cadence
+                    .and_then(|c| c.planning_reach)
+                    .map_or(self.limits.min_reach, |reserve| {
+                        reserve.max(self.limits.min_reach)
+                    }),
                 policy: self.window_policy,
             },
         )?;
@@ -824,6 +851,7 @@ struct TailPreview {
     mode: PreviewMode,
     frames: Vec<(FrameReport, Sample, MotorPhase)>,
     failure: Option<(u64, String)>,
+    edits: Vec<a2b_stop::TimedEdit>,
 }
 
 fn preview_stop(
@@ -832,7 +860,11 @@ fn preview_stop(
     candidate_motor: &MotorController,
     first: &Frame3D,
 ) -> TailPreview {
-    preview_branch(probe, candidate, candidate_motor, first, PreviewMode::Stop)
+    if a2b_stop::enabled(probe) {
+        a2b_stop::plan_stop(probe, candidate, candidate_motor, first)
+    } else {
+        preview_branch(probe, candidate, candidate_motor, first, PreviewMode::Stop)
+    }
 }
 
 /// Forecast a complete active swing at the actual requested pace, or only
@@ -844,6 +876,17 @@ fn preview_branch(
     candidate_motor: &MotorController,
     first: &Frame3D,
     mode: PreviewMode,
+) -> TailPreview {
+    preview_branch_with_edits(probe, candidate, candidate_motor, first, mode, &[])
+}
+
+fn preview_branch_with_edits(
+    probe: &Probe<'_>,
+    candidate: &Simulation,
+    candidate_motor: &MotorController,
+    first: &Frame3D,
+    mode: PreviewMode,
+    edits: &[a2b_stop::TimedEdit],
 ) -> TailPreview {
     let _timer = a02_metrics::preview();
     let mut sim = candidate.clone();
@@ -865,6 +908,7 @@ fn preview_branch(
         mode,
         frames: Vec::new(),
         failure: None,
+        edits: edits.to_vec(),
     };
     for i in 0..=MAX_STOP_TICKS {
         let body = preview
@@ -891,6 +935,10 @@ fn preview_branch(
             break;
         }
         let expected = sim.tick + 1;
+        if let Err(error) = a2b_stop::apply_edits(&mut sim, edits, expected) {
+            preview.failure = Some((expected, format!("spatial brake edit: {error}")));
+            return preview;
+        }
         let result = {
             let _timer = a02_metrics::motor();
             motor.step(&mut sim, mode.intent())
@@ -1024,6 +1072,9 @@ fn run(
     // The actual motor and every speculative Stop/swing clone share them.
     if let Some(plan) = probe.walk_plan(&sim, scenario.intent)? {
         plan.apply(&mut sim)?;
+        if let Some(config) = probe.distance_phase(plan.stroke_u()) {
+            sim.enable_walk_phase(config)?;
+        }
         println!(
             "{} {} {} longitudinal window:\n{}",
             probe.rig.scientific_name,
@@ -1047,6 +1098,8 @@ fn run(
         .map(|g| g.reach_margin);
     let mut min_preview_reach = None;
     let mut curve_peaks = [0.0_f64; 8];
+    let mut certified_stop: Option<TailPreview> = None;
+    let mut certified_swing: Option<TailPreview> = None;
     // Each scenario is independent. No fallback, no reduced action and no
     // partial commit: the exact requested tick and full Stop tail must pass.
     for i in 0..scenario.ticks + 300 {
@@ -1057,6 +1110,18 @@ fn run(
         };
         let mut candidate = sim.clone();
         let mut candidate_motor = motor.clone();
+        let replay_stop = i >= scenario.ticks && certified_stop.is_some();
+        let replay_swing = i < scenario.ticks
+            && certified_swing.as_ref().is_some_and(|plan| {
+                plan.frames
+                    .last()
+                    .is_some_and(|(frame, _, _)| frame.tick > sim.tick)
+            });
+        if let Some(plan) = certified_stop.as_ref().filter(|_| replay_stop) {
+            a2b_stop::apply_edits(&mut candidate, &plan.edits, sim.tick + 1)?;
+        } else if let Some(plan) = certified_swing.as_ref().filter(|_| replay_swing) {
+            a2b_stop::apply_edits(&mut candidate, &plan.edits, sim.tick + 1)?;
+        }
         let planar = match candidate_motor.step(&mut candidate, intent) {
             Ok(p) => p,
             Err(e) => {
@@ -1088,7 +1153,37 @@ fn run(
         if planar.tick != sim.tick + 1 || candidate.tick != planar.tick {
             next.errors.push("clock mismatch".into());
         }
-        if next.errors.is_empty() {
+        if replay_stop {
+            let expected = certified_stop
+                .as_ref()
+                .and_then(|plan| plan.frames.get((i - scenario.ticks) as usize));
+            if !expected.is_some_and(|(frame, _, phase)| {
+                frame == &planar && *phase == candidate_motor.phase()
+            }) {
+                next.errors
+                    .push("spatial Stop replay differs from certified plan".into());
+            }
+        }
+        if replay_swing {
+            let expected = certified_swing.as_ref().and_then(|plan| {
+                plan.frames
+                    .iter()
+                    .find(|(frame, _, _)| frame.tick == planar.tick)
+            });
+            if !expected.is_some_and(|(frame, _, phase)| {
+                frame == &planar && *phase == candidate_motor.phase()
+            }) {
+                next.errors
+                    .push("spatial swing replay differs from certified plan".into());
+            }
+        }
+        let swing_continues = replay_swing
+            && certified_swing.as_ref().is_some_and(|plan| {
+                plan.frames
+                    .last()
+                    .is_some_and(|(frame, _, _)| frame.tick > planar.tick)
+            });
+        if next.errors.is_empty() && !replay_stop {
             let preview = preview_stop(probe, &candidate, &candidate_motor, &next.frame);
             for (_, sample, _) in &preview.frames {
                 if let Some(reach) = sample.frame.min_reach_margin {
@@ -1109,28 +1204,33 @@ fn run(
                 )?;
                 next.errors
                     .push(format!("spatial Stop reserve: future tick {tick}: {error}"));
+            } else if a2b_stop::enabled(probe) && i + 1 == scenario.ticks {
+                // Execute exactly the certified schedule at the real Stop.
+                // Every real frame still goes through the complete auditor.
+                certified_stop = Some(preview);
             }
         }
         // At group entry, verify the still-anchored opposite group through
         // the actual swing, including the first frame of its next turn.
-        // No forced release, speed reduction or shortened forecast on failure.
+        // An edited forecast is replayed until its last frame. Delayed
+        // lifts inside that schedule cannot replace its certified edits.
         if next.errors.is_empty()
+            && !swing_continues
             && probe.trial.forecast
             && matches!(intent, MotorIntent::Walk { v, .. } if v > 0.0)
             && candidate.legs.iter().zip(&sim.legs).any(|(new, old)| {
                 new.mode.is_swing() && new.transition_count > old.transition_count
             })
         {
-            let preview = preview_branch(
-                probe,
-                &candidate,
-                &candidate_motor,
-                &next.frame,
-                PreviewMode::Swing {
-                    intent,
-                    remaining: scenario.ticks.saturating_sub(i + 1),
-                },
-            );
+            let mode = PreviewMode::Swing {
+                intent,
+                remaining: scenario.ticks.saturating_sub(i + 1),
+            };
+            let preview = if a2b_stop::enabled(probe) {
+                a2b_stop::plan_swing(probe, &candidate, &candidate_motor, &next.frame, mode)
+            } else {
+                preview_branch(probe, &candidate, &candidate_motor, &next.frame, mode)
+            };
             for (_, sample, _) in &preview.frames {
                 if let Some(reach) = sample.frame.min_reach_margin {
                     minimum(&mut min_preview_reach, reach);
@@ -1148,6 +1248,8 @@ fn run(
                 )?;
                 next.errors
                     .push(format!("swing-reserve: future tick {tick}: {error}"));
+            } else if !preview.edits.is_empty() {
+                certified_swing = Some(preview);
             }
         }
         if next.errors.is_empty() {

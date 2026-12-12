@@ -12,8 +12,10 @@ pub mod ik;
 pub mod invariants;
 pub mod leg;
 pub mod rng;
+pub mod speed_governor;
 pub mod vec2;
 pub mod vec3;
+pub mod walk_phase;
 
 pub use body::{Body, BodyError, BodyLimits};
 pub use gait::{
