@@ -336,13 +336,16 @@ pub(super) fn plan(
             .find(|l| l.config.name == leg.name)
             .ok_or("missing planning leg")?;
         let (inner, outer) = radial_bounds(rig, leg, gain, sim.gait.h_max, min_reach)?;
-        let (lower, upper) = longitudinal_interval(leg.home - leg.root.xy(), inner, outer)
+        // A5 may move the neutral contact, not the anatomical root. Use
+        // that exact contact for both the radial and support geometry.
+        let home = core.config.home_local;
+        let (lower, upper) = longitudinal_interval(home - leg.root.xy(), inner, outer)
             .map_err(|e| format!("{}: {e}", leg.name))?;
         bounds.push(Bound {
             name: leg.name.clone(),
             group: core.config.group.clone(),
             pair: leg.pair,
-            home: leg.home,
+            home,
             lower,
             upper,
             chord: (core.max_reach() / (1.0 + 2.0 * ratio)).min(speed_chord),

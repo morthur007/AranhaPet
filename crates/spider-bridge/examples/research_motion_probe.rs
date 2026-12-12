@@ -175,6 +175,33 @@ struct Probe<'a> {
     stride: StrideTrial,
     window_policy: walk_windows::Policy,
     cadence: Option<CadencePolicy>,
+    a5: Option<A5Tuning>,
+    a5_speed: Option<A5SpeedProfile>,
+}
+
+/// Explicit research-only timing/rate hypothesis. Never set by production
+/// or the historical A5 runner. Geometry and angle bounds stay unchanged.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+struct A5SpeedProfile {
+    rate_factor: f64,
+    swing_min_s: f64,
+    max_foot_speed_u_s: f64,
+    max_segment_rate_deg_s: f64,
+}
+
+/// Offline-only, bilateral parameterization. Distances are in BL except
+/// the requested stroke cap; neither anatomy nor audit limits are changed.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct A5Tuning {
+    stroke_cap_u: f64,
+    cycle_scale: f64,
+    duty_factor: f64,
+    home_x_bl: [f64; 4],
+    home_out_bl: [f64; 4],
+    curve_ratio: [f64; 4],
+    height_scale: [f64; 4],
+    lift_offsets: [f64; 4],
+    duration_scale: [f64; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -231,6 +258,13 @@ fn body_floor(body: BodyPose3D, center: Vec3, radii: Vec3) -> f64 {
 
 impl Probe<'_> {
     fn distance_phase(&self, cycle_u: f64) -> Option<spider_core::walk_phase::WalkPhaseConfig> {
+        if let Some(tune) = self.a5 {
+            return Some(spider_core::walk_phase::WalkPhaseConfig {
+                cycle_u: cycle_u * tune.cycle_scale,
+                duty_factor: tune.duty_factor,
+                lift_offsets: std::array::from_fn(|i| tune.lift_offsets[self.rig.legs[i].pair]),
+            });
+        }
         (std::env::var_os("ARANHAPET_H4_A4").is_some() && a2b_stop::enabled(self)).then(|| {
             // Initial A4 hypotheses rounded from the fast A3b replay. Use
             // the window width as the initial cycle target; measure the
@@ -269,7 +303,9 @@ impl Probe<'_> {
             v,
             self.body_motion,
             self.stride.phase_ticks,
-            self.stride.curve_ratio,
+            self.a5.map_or(self.stride.curve_ratio, |tune| {
+                tune.curve_ratio.iter().map(|x| x.abs()).fold(0.0, f64::max)
+            }),
             walk_windows::PlanningLimits {
                 min_reach: self
                     .cadence
@@ -333,7 +369,20 @@ impl Probe<'_> {
 
     fn simulation(&self) -> Result<(Simulation, MotorController)> {
         let mut config = self.template.loaded().gait.clone();
+        if let Some(profile) = self.a5_speed {
+            config.gait.swing_dur_min = profile.swing_min_s;
+            config.gait.max_foot_speed = profile.max_foot_speed_u_s;
+        }
         config.legs = self.rig.legs.iter().map(|l| l.planar.clone()).collect();
+        if let Some(tune) = self.a5 {
+            for (leg, rig_leg) in config.legs.iter_mut().zip(&self.rig.legs) {
+                let pair = rig_leg.pair;
+                let sign = rig_leg.home.y.signum();
+                leg.home_local = leg.home_local
+                    + Vec2::new(tune.home_x_bl[pair], sign * tune.home_out_bl[pair])
+                        * self.rig.body_length_u;
+            }
+        }
         // Research-only configuration. The two-link proxy still schedules
         // anchors, but its crossing/clearance tests must not decide anatomy.
         // Keep the original neighbor pairs in the immutable template for
@@ -405,8 +454,17 @@ impl Probe<'_> {
                 sim.enable_brake_reach(models, self.rig.com, self.limits.min_reach)?;
             }
         }
-        for leg in &mut sim.legs {
-            leg.configure_swing_curve(self.stride.curve_ratio)?;
+        for (leg, rig_leg) in sim.legs.iter_mut().zip(&self.rig.legs) {
+            if let Some(tune) = self.a5 {
+                let pair = rig_leg.pair;
+                leg.configure_swing_curve(tune.curve_ratio[pair])?;
+                leg.configure_walk_swing_scales(
+                    tune.height_scale[pair],
+                    tune.duration_scale[pair],
+                )?;
+            } else {
+                leg.configure_swing_curve(self.stride.curve_ratio)?;
+            }
             // One leg of each pair per group; forward wave 4-3-1-2.
             let rank = match leg.config.name.as_bytes().last() {
                 Some(b'4') => 0,
@@ -684,7 +742,13 @@ impl Probe<'_> {
                     .push("planar-domain: rotated body outside world".into());
             }
         }
-        if out.frame.max_foot_speed > self.template.loaded().gait.gait.max_foot_speed + EPS {
+        // The spatial gate and scheduler use the same explicit rate profile.
+        let max_foot_speed = self
+            .a5_speed
+            .map_or(self.template.loaded().gait.gait.max_foot_speed, |profile| {
+                profile.max_foot_speed_u_s
+            });
+        if out.frame.max_foot_speed > max_foot_speed + EPS {
             out.errors
                 .push(format!("3d-foot-speed: {}", out.frame.max_foot_speed));
         }
@@ -1426,6 +1490,8 @@ fn species(
         stride: STRIDE_CONTROL,
         window_policy: walk_windows::Policy::default(),
         cadence: None,
+        a5: None,
+        a5_speed: None,
     };
     let scenarios = [
         Scenario {
@@ -2188,6 +2254,8 @@ mod tests {
             stride: STRIDE_CONTROL,
             window_policy: walk_windows::Policy::default(),
             cadence: None,
+            a5: None,
+            a5_speed: None,
             world: ContinuousWorld::new(
                 Rect::new(Vec2::new(-3000.0, -3000.0), Vec2::new(3000.0, 3000.0))?,
                 ScreenEnvelope::new(rig.r_max, rig.body_extent, 10.0)?,
@@ -2385,6 +2453,8 @@ mod tests {
             stride: STRIDE_CONTROL,
             window_policy: walk_windows::Policy::default(),
             cadence: None,
+            a5: None,
+            a5_speed: None,
             world: ContinuousWorld::new(
                 Rect::new(Vec2::new(-3000.0, -3000.0), Vec2::new(3000.0, 3000.0))?,
                 ScreenEnvelope::new(rig.r_max, rig.body_extent, 10.0)?,

@@ -5,6 +5,8 @@ use super::*;
 mod a3;
 #[path = "a3_governor.rs"]
 mod a3b;
+#[path = "a5_search.rs"]
+mod a5;
 
 #[derive(Clone, Copy)]
 struct Rhythm {
@@ -104,7 +106,9 @@ fn paced(probe: Probe<'_>, stroke: f64, speed: f64, phase_start: bool) -> Probe<
     // Desired interval between group launches = half a cycle. Leave one
     // tick for the handoff. The actual path-speed limit can lengthen swing.
     let swing = (stroke / (2.0 * speed) - delay - DT).clamp(
-        gait.swing_dur_min,
+        probe
+            .a5_speed
+            .map_or(gait.swing_dur_min, |profile| profile.swing_min_s),
         probe.stride.swing_max.unwrap_or(gait.swing_dur_max),
     );
     Probe {
@@ -336,6 +340,9 @@ pub(crate) fn advance_cadence(
     scenarios: &[Scenario],
     run_speed: f64,
 ) -> Result<bool> {
+    if std::env::var_os("ARANHAPET_H4_A5").is_some() {
+        return a5::advance(probe, out, name, scenarios, run_speed);
+    }
     if std::env::var_os("ARANHAPET_H4_A3B").is_some() {
         return a3b::advance(probe, out, name, scenarios, run_speed);
     }

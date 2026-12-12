@@ -1311,20 +1311,23 @@ impl Simulation {
             // A tiny stationary correction is not a full walking stride.
             // Scale its lift and duration with the actual contact displacement.
             // Keep the legacy moving gait, maximum height and hard speed gate.
+            let scales = phased.and(leg.walk_swing_scales());
             let lift_height = if recenter {
                 h_max.min(0.5 * step_len)
             } else {
-                h_max
+                scales.map_or(h_max, |(height, _)| h_max * height)
             };
             let requested_duration = if recenter {
                 let fraction = (step_len / (2.0 * h_max)).clamp(0.0, 1.0);
                 self.gait.swing_dur_min + (base_duration - self.gait.swing_dur_min) * fraction
             } else {
-                base_duration
+                scales.map_or(base_duration, |(_, duration)| {
+                    (base_duration * duration).clamp(self.gait.swing_dur_min, dur_max)
+                })
             };
             // The squared parabolic bump has derivative bounded by 3.1.
-            // Include its vertical component in the stationary speed bound.
-            let speed_bound = if recenter {
+            // Include its vertical component for A5 and stationary correction.
+            let speed_bound = if recenter || scales.is_some() {
                 speed_numerator.hypot(3.1 * lift_height)
             } else {
                 speed_numerator

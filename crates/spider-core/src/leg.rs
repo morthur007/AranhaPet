@@ -99,6 +99,8 @@ pub struct Leg {
     walk_window: Option<(f64, f64, f64)>,
     first_aep_reduction: f64,
     brake_retarget: Option<BrakeRetarget>,
+    // A5 only: applied by the distance-phase forward scheduler.
+    walk_swing_scales: Option<(f64, f64)>,
 }
 
 /// World-space displacement vectors; translation of the frame leaves them
@@ -128,6 +130,7 @@ impl Leg {
             walk_window: None,
             first_aep_reduction: 0.0,
             brake_retarget: None,
+            walk_swing_scales: None,
         }
     }
 
@@ -219,6 +222,28 @@ impl Leg {
         self.curve_ratio = ratio;
         self.curve_offset = Vec2::ZERO;
         Ok(())
+    }
+
+    /// A5: configure per-pair lift and nominal duration without changing
+    /// any hard speed or reach limit. Existing swings are never retimed.
+    pub fn configure_walk_swing_scales(
+        &mut self,
+        height: f64,
+        duration: f64,
+    ) -> Result<(), String> {
+        if !self.mode.is_stance()
+            || self.transition_count != 0
+            || !(0.5..=1.0).contains(&height)
+            || !(0.75..=1.25).contains(&duration)
+        {
+            return Err("invalid walk swing scales".into());
+        }
+        self.walk_swing_scales = Some((height, duration));
+        Ok(())
+    }
+
+    pub(crate) fn walk_swing_scales(&self) -> Option<(f64, f64)> {
+        self.walk_swing_scales
     }
 
     /// Delay lift-off within a reserved group, while the foot remains anchored.
