@@ -96,6 +96,7 @@ impl BrainHost {
             Body::new(start.into_core(), heading),
             BodyLimits {
                 max_accel: config.max_accel,
+                max_decel: config.max_decel,
                 max_omega: config.max_omega,
             },
             loaded.gait.clone(),

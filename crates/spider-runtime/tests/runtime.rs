@@ -31,6 +31,7 @@ impl Fixture {
             Body::new(file.start.into(), file.heading),
             BodyLimits {
                 max_accel: config.max_accel,
+                max_decel: config.max_decel,
                 max_omega: config.max_omega,
             },
             species.gait,

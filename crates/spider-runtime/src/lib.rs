@@ -74,6 +74,7 @@ pub fn running_config(config: &NavConfig, sim: &Simulation) -> Option<NavConfig>
     if config != &expected
         || sim.dt != 1.0 / 60.0
         || sim.body_limits.max_accel != config.max_accel
+        || sim.body_limits.deceleration() != config.deceleration()
         || sim.body_limits.max_omega != config.max_omega
         || sim.gait != generic.gait
         || sim.neighbor_pairs != generic.neighbor_pairs
@@ -451,6 +452,7 @@ mod tests {
                     Body::new(Vec2::new(1400.0, 700.0), std::f64::consts::FRAC_PI_2),
                     BodyLimits {
                         max_accel: accel,
+                        max_decel: None,
                         max_omega: species.nav.max_omega,
                     },
                     species.gait.clone(),

@@ -63,6 +63,7 @@ fn prefix(
         Body::new(Vec2::ZERO, 0.0),
         BodyLimits {
             max_accel: species.nav.max_accel,
+            max_decel: species.nav.max_decel,
             max_omega: species.nav.max_omega,
         },
         species.gait.clone(),

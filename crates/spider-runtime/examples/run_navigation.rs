@@ -66,6 +66,7 @@ fn main() -> Result<(), String> {
         spider_core::Body::new(spider_core::Vec2::ZERO, 0.0),
         spider_core::BodyLimits {
             max_accel: species.nav.max_accel,
+            max_decel: species.nav.max_decel,
             max_omega: species.nav.max_omega,
         },
         species.gait.clone(),
@@ -221,6 +222,7 @@ fn smooth_bend(species: &spider_world::LoadedSpecies, sign: f64) -> Result<bool,
         Body::new(start, 0.0),
         BodyLimits {
             max_accel: species.nav.max_accel,
+            max_decel: species.nav.max_decel,
             max_omega: species.nav.max_omega,
         },
         species.gait.clone(),

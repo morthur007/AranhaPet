@@ -131,12 +131,12 @@ pub fn free_intent(
                     // Reserve half the tolerance and one tick of travel. The
                     // subsequent mechanical Stop preflight is authoritative.
                     let remaining = (distance - tolerance * 0.5).max(0.0);
-                    let a = config.max_accel;
+                    let a = config.deceleration();
                     let braking_cap = (2.0 * a * remaining).sqrt() - a * dt;
                     let speed = braking_cap.max(0.0).min(config.v_cruise) * error.cos().max(0.0);
                     // For tiny nonzero tolerances the conservative cap can
                     // vanish. Request a bounded crawl to avoid a dead zone.
-                    let speed = speed.max((remaining / dt).min(a * dt));
+                    let speed = speed.max((remaining / dt).min(config.max_accel * dt));
                     walk(speed, 2.0 * error)
                 }
             }
@@ -153,14 +153,22 @@ fn walk_has_stop_room(
     world: ContinuousWorld,
     body: Body,
     dt: f64,
-    accel: f64,
+    config: &NavConfig,
     speed: f64,
     omega: f64,
 ) -> bool {
-    let dv = accel * dt;
-    let v = body.vel + (speed - body.vel).clamp(-dv, dv);
+    let mut next = body;
+    let limits = spider_core::BodyLimits {
+        max_accel: config.max_accel,
+        max_decel: config.max_decel,
+        max_omega: config.max_omega,
+    };
+    if next.update(speed, 0.0, dt, limits).is_err() {
+        return false;
+    }
+    let v = next.vel;
     let step = Vec2::from_angle(body.heading) * (v * dt);
-    let tail_distance = v * v.abs() / (2.0 * accel);
+    let tail_distance = v * v.abs() / (2.0 * config.deceleration());
     [0.0, omega * 0.5, omega].into_iter().all(|yaw| {
         let tail = Vec2::from_angle(body.heading + yaw * dt) * tail_distance;
         // Independent axis extrema also cover smaller nonnegative speed
@@ -211,7 +219,7 @@ pub fn free_intent_in_world(
     let MotorIntent::Walk { v, omega } = launch else {
         return Ok(requested);
     };
-    if walk_has_stop_room(world, body, dt, config.max_accel, v, omega) {
+    if walk_has_stop_room(world, body, dt, config, v, omega) {
         return Ok(requested);
     }
     if body.vel.abs() >= 1e-8 {

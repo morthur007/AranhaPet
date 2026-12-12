@@ -145,11 +145,13 @@ impl BodyPath {
                 v,
                 omega,
                 limits.max_accel,
+                limits.deceleration(),
                 limits.max_omega,
             ]
             .iter()
             .all(|x| x.is_finite())
             || limits.max_accel <= 0.0
+            || limits.deceleration() <= 0.0
             || limits.max_omega <= 0.0
         {
             return Err("invalid body path horizon".into());
@@ -166,7 +168,7 @@ impl BodyPath {
     }
 
     pub fn stop(initial: Body, limits: BodyLimits, dt: f64) -> Result<Self, String> {
-        stop_distance(initial.vel, limits.max_accel, dt)?;
+        stop_distance(initial.vel, limits.deceleration(), dt)?;
         let mut path = Self::command(initial, limits, dt, 0.0, 0.0, 0)?;
         // At least one update if yaw was nonzero. No IK or gait involved.
         while path.last().vel.abs() > 0.0 || path.last().omega.abs() > 0.0 {
@@ -550,14 +552,15 @@ mod tests {
         #[test]
         fn stop_distance_matches_discrete_integrator(
             v in -250.0_f64..250.0, a in 20.0_f64..350.0,
+            d in 20.0_f64..2500.0,
             heading in -std::f64::consts::PI..std::f64::consts::PI,
         ) {
             let dt = 1.0 / 60.0;
             let mut body = Body::new(Vec2::ZERO, heading);
             body.vel = v;
-            let limits = BodyLimits { max_accel: a, max_omega: 1.2 };
+            let limits = BodyLimits { max_accel: a, max_decel: Some(d), max_omega: 1.2 };
             let path = BodyPath::stop(body, limits, dt).expect("stop path");
-            prop_assert!((stop_distance(v, a, dt).expect("distance") - path.travel_u()).abs() < 1e-6);
+            prop_assert!((stop_distance(v, d, dt).expect("distance") - path.travel_u()).abs() < 1e-6);
             prop_assert!(path.last().vel.abs() <= EPS);
         }
 
@@ -569,7 +572,7 @@ mod tests {
             let model = ReachModel::new(Vec3::ZERO, 32.0, anatomy(), 0.0, 0.0).expect("model");
             let mut body = Body::new(Vec2::ZERO, heading);
             body.vel = speed;
-            let path = BodyPath::command(body, BodyLimits { max_accel: 100.0, max_omega: 1.2 },
+            let path = BodyPath::command(body, BodyLimits { max_accel: 100.0, max_decel: None, max_omega: 1.2 },
                 1.0 / 60.0, speed, yaw, 60).expect("path");
             let foot = Vec3::new(120.0, 20.0, 0.0);
             let mut first = None;
@@ -624,6 +627,7 @@ mod tests {
         body.vel = 147.6;
         let limits = BodyLimits {
             max_accel: 147.6,
+            max_decel: None,
             max_omega: 1.2,
         };
         let iterations = 20_000;

@@ -90,6 +90,8 @@ pub struct NavConfigFile {
     pub support_switch: crate::navigation::SupportSwitchConfig,
     pub max_frame_speed: f64,
     pub max_accel: f64,
+    #[serde(default)]
+    pub max_decel: Option<f64>,
     pub max_omega: f64,
     /// Taxa de guinada da marcha em rad/s. Unidade igual à de `max_omega`, sem conversão para graus.
     pub gait_yaw_rate: f64,
@@ -115,6 +117,7 @@ impl From<NavConfigFile> for NavConfig {
             support_switch: value.support_switch,
             max_frame_speed: value.max_frame_speed,
             max_accel: value.max_accel,
+            max_decel: value.max_decel,
             max_omega: value.max_omega,
             gait_yaw_rate: value.gait_yaw_rate,
             yaw_table: None,

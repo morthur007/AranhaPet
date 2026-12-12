@@ -41,6 +41,8 @@ pub struct BodyFile {
     pub pos: (f64, f64),
     pub heading: f64,
     pub max_accel: f64,
+    #[serde(default)]
+    pub max_decel: Option<f64>,
     pub max_omega: f64,
 }
 
@@ -301,6 +303,7 @@ pub fn run_walk_commands(
     );
     let limits = BodyLimits {
         max_accel: scenario.body.max_accel,
+        max_decel: scenario.body.max_decel,
         max_omega: scenario.body.max_omega,
     };
     let mut sim = Simulation::new(body, limits, species, scenario.dt)?;

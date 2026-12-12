@@ -110,7 +110,7 @@ register('species', 'L', 'body_contour.half_length', 'body_contour.half_width',
          'envelope.parts.*.polygon.*.*', 'envelope.com_offset.*', 'envelope.anchors.eyes.*',
          'envelope.anchors.mouth.*', 'envelope.anchors.spinneret.*', 'envelope.body_clearance')
 register('species', 'V', 'nav.v_cruise', 'nav.v_giro_max', 'nav.max_frame_speed', 'gait.max_foot_speed')
-register('species', 'A', 'nav.max_accel')
+register('species', 'A', 'nav.max_accel', 'nav.max_decel')
 register('species', 'I', 'nav.nav_k_ld', 'nav.vertex_turn_angle', 'nav.turn_stop_angle',
          'nav.turn_resume_angle', 'nav.max_omega', 'nav.gait_yaw_rate', 'gait.foot_lookahead',
          'gait.swing_dur_min', 'gait.swing_dur_max', 'gait.cooldown_ticks',

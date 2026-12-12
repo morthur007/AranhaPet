@@ -588,7 +588,10 @@ fn experiment(
                     state.sim.tick
                 )?;
             }
-            if (actual.vel - old.vel).abs() > state.sim.body_limits.max_accel * DT + EPS
+            let dv = actual.vel - old.vel;
+            let limits = state.sim.body_limits;
+            if dv > limits.max_accel * DT + EPS
+                || -dv > limits.deceleration() * DT + EPS
                 || actual.vel < -EPS
                 || actual.vel > cap + EPS
             {
@@ -839,8 +842,9 @@ pub(super) fn advance(
         writeln!(trace, "S\t{status}\t{}", clean(&detail))?;
         trace.flush()?;
         drop(trace);
-        let stop_distance = spider_core::brake_reach::stop_distance(cap, accel, DT)?;
-        let stop_time = (cap / (accel * DT)).ceil() * DT;
+        let decel = trial_probe.decel.unwrap_or(accel);
+        let stop_distance = spider_core::brake_reach::stop_distance(cap, decel, DT)?;
+        let stop_time = (cap / (decel * DT)).ceil() * DT;
         let take = status == "PASS" || index + 1 == accelerations.len();
         writeln!(
             report,

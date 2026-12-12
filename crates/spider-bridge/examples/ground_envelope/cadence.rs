@@ -302,6 +302,33 @@ fn evaluate(
     })
 }
 
+fn fast_profile<'a>(
+    probe: Probe<'a>,
+    name: &str,
+    stroke: f64,
+    base_stroke: f64,
+    walk_speed: f64,
+    run_speed: f64,
+) -> (Probe<'a>, f64) {
+    let delay = 3.0 * f64::from(probe.stride.phase_ticks) * DT;
+    let gait = &probe.template.loaded().gait.gait;
+    let reference_swing = (gait.k / walk_speed).clamp(gait.swing_dur_min, gait.swing_dur_max);
+    let faster = pace_target(stroke, reference_swing, delay, walk_speed, run_speed);
+    let fast = paced(probe, stroke, faster, true);
+    let fast = Probe {
+        window_policy: walk_windows::Policy {
+            stroke_cap_u: if name == SPECIES[0] {
+                None
+            } else {
+                Some(base_stroke)
+            },
+            steady_touchdown: name == SPECIES[0],
+        },
+        ..fast
+    };
+    (fast, faster)
+}
+
 pub(crate) fn advance_cadence(
     probe: &Probe<'_>,
     out: &Path,
@@ -334,6 +361,17 @@ pub(crate) fn advance_cadence(
     // Preserve the actual H3.3a window. A new speed must replan and pass;
     // a previously passing stroke is not a proof at higher velocity.
     let base_stroke = planned(&high, walk_speed)?.stroke_u();
+    if std::env::var_os("ARANHAPET_H4_BRAKE_BOUNDARY").is_some() {
+        let (fast, _) = fast_profile(high, name, base_stroke, base_stroke, walk_speed, run_speed);
+        let run = paced(fast, base_stroke, run_speed, true);
+        let scenario = Scenario {
+            ticks: 480,
+            ..walk("walk", run_speed)
+        };
+        let case = run_case(&run, &directory.join("run-target"), scenario, None)?;
+        row(&mut table, "run-target", scenario, &case, None)?;
+        return Ok(case.passed());
+    }
     let mut chosen_probe = high;
     let mut chosen_stroke = base_stroke;
     let mut candidates = Vec::new();
@@ -384,22 +422,14 @@ pub(crate) fn advance_cadence(
     )?;
     candidates.push(trial);
 
-    let delay = 3.0 * f64::from(high.stride.phase_ticks) * DT;
-    let gait = &high.template.loaded().gait.gait;
-    let reference_swing = (gait.k / walk_speed).clamp(gait.swing_dur_min, gait.swing_dur_max);
-    let faster = pace_target(chosen_stroke, reference_swing, delay, walk_speed, run_speed);
-    let fast = paced(chosen_probe, chosen_stroke, faster, true);
-    let fast = Probe {
-        window_policy: walk_windows::Policy {
-            stroke_cap_u: if name == SPECIES[0] {
-                None
-            } else {
-                Some(base_stroke)
-            },
-            steady_touchdown: name == SPECIES[0],
-        },
-        ..fast
-    };
+    let (fast, faster) = fast_profile(
+        chosen_probe,
+        name,
+        chosen_stroke,
+        base_stroke,
+        walk_speed,
+        run_speed,
+    );
     let trial = evaluate(
         &fast,
         &directory,

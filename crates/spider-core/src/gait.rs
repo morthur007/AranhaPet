@@ -173,6 +173,8 @@ impl Simulation {
         }
         if !(body_limits.max_accel.is_finite()
             && body_limits.max_accel > 0.0
+            && body_limits.deceleration().is_finite()
+            && body_limits.deceleration() > 0.0
             && body_limits.max_omega.is_finite()
             && body_limits.max_omega > 0.0)
         {
@@ -1637,6 +1639,7 @@ mod tests {
             Body::new(Vec2::ZERO, 0.0),
             BodyLimits {
                 max_accel: 180.0,
+                max_decel: None,
                 max_omega: 1.2,
             },
             species(),
@@ -2359,6 +2362,7 @@ mod tests {
             body,
             BodyLimits {
                 max_accel: 10.0,
+                max_decel: None,
                 max_omega: 1.0
             },
             species(),
@@ -2375,6 +2379,7 @@ mod tests {
             Body::new(Vec2::ZERO, 0.0),
             BodyLimits {
                 max_accel: 10.0,
+                max_decel: None,
                 max_omega: 1.0
             },
             sp,

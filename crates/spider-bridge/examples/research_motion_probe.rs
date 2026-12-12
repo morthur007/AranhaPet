@@ -168,6 +168,7 @@ struct Probe<'a> {
     world: ContinuousWorld,
     template: &'a CanonicalSpecies,
     accel: f64,
+    decel: Option<f64>,
     yaw: f64,
     trial: GaitTrial,
     body_motion: f64,
@@ -370,6 +371,7 @@ impl Probe<'_> {
             Body::new(Vec2::ZERO, 0.0),
             BodyLimits {
                 max_accel: self.accel,
+                max_decel: self.decel,
                 max_omega: nav.max_omega,
             },
             config,
@@ -1417,6 +1419,7 @@ fn species(
             ScreenEnvelope::new(rig.r_max, rig.body_extent, 10.0)?,
         )?,
         accel: walk.acceleration.min(walk.braking),
+        decel: template.loaded().nav.max_decel,
         yaw: ground.stationary_yaw_rad_s,
         trial: BASELINE,
         body_motion: 0.0,
@@ -1469,6 +1472,22 @@ fn species(
         if let Some(audit) = h33 {
             if audit {
                 let run = ground.canonical(TargetPace::Run, units)?.values();
+                let mut probe = probe;
+                if let Some(value) = std::env::var_os("ARANHAPET_H4_BRAKE_TICKS") {
+                    let ticks: u32 = value.to_str().ok_or("invalid brake ticks")?.parse()?;
+                    if ticks == 0 {
+                        return Err("brake ticks must be positive".into());
+                    }
+                    probe.decel = Some(run.speed / (f64::from(ticks) * DT));
+                    fs::write(
+                        out.join("brake.txt"),
+                        format!(
+                            "target_ticks={ticks}\nmax_accel_u_s2={}\nmax_decel_u_s2={}\n",
+                            probe.accel,
+                            probe.decel.ok_or("missing brake limit")?,
+                        ),
+                    )?;
+                }
                 return ground_envelope::advance_cadence(&probe, &out, name, &scenarios, run.speed);
             }
             return ground_envelope::advance(
@@ -2116,7 +2135,14 @@ fn main() -> Result<()> {
     fs::create_dir_all(out)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut failed = false;
-    for name in SPECIES {
+    let boundary = std::env::var_os("ARANHAPET_H4_BRAKE_BOUNDARY").is_some();
+    if boundary && h33 != Some(true) {
+        return Err("brake boundary requires --h4-audit".into());
+    }
+    for name in SPECIES
+        .into_iter()
+        .take(if boundary { 1 } else { SPECIES.len() })
+    {
         match species(&root, out, name, h3, h32, wave, h33) {
             Ok(pass) => failed |= !pass,
             Err(e) => {
@@ -2155,6 +2181,7 @@ mod tests {
             limits,
             template: &template,
             accel: 147.6,
+            decel: None,
             yaw: 0.3,
             trial: BASELINE,
             body_motion: 0.0,
@@ -2351,6 +2378,7 @@ mod tests {
             limits,
             template: &template,
             accel: 147.6,
+            decel: None,
             yaw: 0.3,
             trial: BASELINE,
             body_motion: 0.0,

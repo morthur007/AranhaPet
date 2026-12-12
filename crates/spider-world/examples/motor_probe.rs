@@ -67,6 +67,7 @@ fn prefix(
         Body::new(Vec2::new(1400.0, 700.0), std::f64::consts::FRAC_PI_2),
         BodyLimits {
             max_accel: species.nav.max_accel,
+            max_decel: species.nav.max_decel,
             max_omega: species.nav.max_omega,
         },
         species.gait.clone(),

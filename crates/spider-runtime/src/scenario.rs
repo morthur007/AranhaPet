@@ -89,10 +89,11 @@ pub struct ScenarioArtifacts {
 /// Each sample must be reachable from both endpoint velocities.
 pub fn attainable_distance(ticks: u64, end_speed: f64, config: &NavConfig) -> f64 {
     let dv = config.max_accel * DT;
+    let brake_dv = config.deceleration() * DT;
     (1..=ticks)
         .map(|i| {
             let accelerating = i as f64 * dv;
-            let braking = end_speed + (ticks - i) as f64 * dv;
+            let braking = end_speed + (ticks - i) as f64 * brake_dv;
             config.v_cruise.min(accelerating).min(braking) * DT
         })
         .sum()
@@ -175,6 +176,7 @@ pub fn run_scenario_with_driver(
         World::build(world_config, r_max.max(body_extent)).map_err(|error| error.to_string())?;
     let body_limits = BodyLimits {
         max_accel: nav_config.max_accel,
+        max_decel: nav_config.max_decel,
         max_omega: nav_config.max_omega,
     };
     let start: Vec2 = scenario.start.clone().into();
@@ -1056,6 +1058,7 @@ pub fn fuzz_with_driver(
 
     let body_limits = BodyLimits {
         max_accel: species.nav.max_accel,
+        max_decel: species.nav.max_decel,
         max_omega: species.nav.max_omega,
     };
     let mut goal_s = pick_goal(&mut rng, start_s);

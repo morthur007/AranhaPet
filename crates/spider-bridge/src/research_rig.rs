@@ -472,6 +472,7 @@ impl ResearchRig {
             Body::new(Vec2::ZERO, 0.0),
             BodyLimits {
                 max_accel: nav.max_accel,
+                max_decel: nav.max_decel,
                 max_omega: nav.max_omega,
             },
             config,

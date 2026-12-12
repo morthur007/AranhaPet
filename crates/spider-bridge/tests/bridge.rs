@@ -20,6 +20,7 @@ fn sim(sp: &CanonicalSpecies) -> Simulation {
         Body::new(Vec2::new(1200.0, 900.0), 0.0),
         BodyLimits {
             max_accel: s.nav.max_accel,
+            max_decel: s.nav.max_decel,
             max_omega: s.nav.max_omega,
         },
         s.gait.clone(),

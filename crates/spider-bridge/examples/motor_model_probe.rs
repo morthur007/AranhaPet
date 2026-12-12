@@ -43,6 +43,7 @@ fn measure(
         Body::new(Vec2::new(1000.0, 700.0), 0.0),
         BodyLimits {
             max_accel: config.max_accel,
+            max_decel: config.max_decel,
             max_omega: config.max_omega,
         },
         species.loaded().gait.clone(),

@@ -6,8 +6,17 @@ use crate::Vec2;
 pub struct BodyLimits {
     /// Aceleração longitudinal máxima, em px/s².
     pub max_accel: f64,
+    /// Optional braking limit. None uses the historical symmetric limit.
+    pub max_decel: Option<f64>,
     /// Velocidade angular máxima, em rad/s.
     pub max_omega: f64,
+}
+
+impl BodyLimits {
+    #[must_use]
+    pub fn deceleration(self) -> f64 {
+        self.max_decel.unwrap_or(self.max_accel)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,7 +56,7 @@ impl Body {
     }
 
     /// Atualiza um tick. A posição usa o heading do início do tick; depois o heading gira.
-    /// A velocidade linear se aproxima do comando respeitando `max_accel`.
+    /// A velocidade linear se aproxima do comando respeitando os limites de aceleração e frenagem.
     pub fn update(
         &mut self,
         desired_v: f64,
@@ -60,6 +69,8 @@ impl Body {
         }
         if !(limits.max_accel.is_finite()
             && limits.max_accel > 0.0
+            && limits.deceleration().is_finite()
+            && limits.deceleration() > 0.0
             && limits.max_omega.is_finite()
             && limits.max_omega > 0.0)
         {
@@ -77,8 +88,24 @@ impl Body {
 
         // Calcular em variáveis locais torna o tick atômico: uma operação que
         // transborde não deixa metade do estado do corpo atualizada.
-        let max_dv = limits.max_accel * dt;
-        let dv = (desired_v - self.vel).clamp(-max_dv, max_dv);
+        // Preserve the legacy arithmetic for equal limits. With asymmetric
+        // limits, a reversal brakes to zero before accelerating backwards.
+        let decel = limits.deceleration();
+        let reversing = self.vel * desired_v < 0.0;
+        let braking = reversing || desired_v.abs() < self.vel.abs();
+        let asymmetric = (decel - limits.max_accel).abs() > 0.0;
+        let target = if asymmetric && reversing {
+            0.0
+        } else {
+            desired_v
+        };
+        let rate = if asymmetric && braking {
+            decel
+        } else {
+            limits.max_accel
+        };
+        let max_dv = rate * dt;
+        let dv = (target - self.vel).clamp(-max_dv, max_dv);
         let next_vel = self.vel + dv;
         let next_omega = desired_omega.clamp(-limits.max_omega, limits.max_omega);
         let next_pos = self
@@ -110,6 +137,7 @@ mod tests {
 
     const LIMITS: BodyLimits = BodyLimits {
         max_accel: 10.0,
+        max_decel: None,
         max_omega: 1.0,
     };
 
@@ -143,6 +171,44 @@ mod tests {
         b.update(0.0, 10.0, 0.5, LIMITS).expect("tick válido");
         assert!(approx_eq(b.omega, 1.0, 1e-12));
         assert!(approx_eq(b.heading, -2.783_185_307_179_586_2, 1e-12));
+    }
+
+    #[test]
+    fn independent_brake_reduces_speed_in_both_directions() {
+        let limits = BodyLimits {
+            max_decel: Some(50.0),
+            ..LIMITS
+        };
+        for sign in [-1.0, 1.0] {
+            let mut body = Body::new(Vec2::ZERO, 0.0);
+            body.update(100.0 * sign, 0.0, 0.1, limits)
+                .expect("acceleration");
+            assert!(approx_eq(body.vel, sign, 1e-12));
+            body.vel = 9.0 * sign;
+            body.update(0.0, 0.0, 0.1, limits).expect("braking");
+            assert!(approx_eq(body.vel, 4.0 * sign, 1e-12));
+            body.update(-100.0 * sign, 0.0, 0.1, limits)
+                .expect("reversal brake");
+            assert!(approx_eq(body.vel, 0.0, 1e-12));
+            body.update(-100.0 * sign, 0.0, 0.1, limits)
+                .expect("reversal acceleration");
+            assert!(approx_eq(body.vel, -sign, 1e-12));
+        }
+    }
+
+    #[test]
+    fn omitted_and_equal_brake_limits_replay_identically() {
+        let mut implicit = Body::new(Vec2::ZERO, 0.0);
+        let mut explicit = implicit;
+        let equal = BodyLimits {
+            max_decel: Some(LIMITS.max_accel),
+            ..LIMITS
+        };
+        for speed in [8.0, 8.0, -8.0, -8.0, -3.0, 0.0, 8.0] {
+            implicit.update(speed, 0.1, 0.15, LIMITS).expect("default");
+            explicit.update(speed, 0.1, 0.15, equal).expect("explicit");
+            assert_eq!(implicit, explicit);
+        }
     }
 
     #[test]

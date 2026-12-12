@@ -78,6 +78,7 @@ pub struct NavConfig {
     pub support_switch: SupportSwitchConfig,
     pub max_frame_speed: f64,
     pub max_accel: f64,
+    pub max_decel: Option<f64>,
     /// Teto angular do corpo, em rad/s. O giro no lugar não usa este valor como comando.
     pub max_omega: f64,
     /// Limite de guinada da marcha, em rad/s.
@@ -93,6 +94,11 @@ pub const RUN_ACCEL_SAFE: f64 = 180.0;
 const BRAKE_FRACTION: f64 = 0.8;
 
 impl NavConfig {
+    #[must_use]
+    pub fn deceleration(&self) -> f64 {
+        self.max_decel.unwrap_or(self.max_accel)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if let Some(motor) = &self.motor {
             motor.validate(self.max_omega)?;
@@ -113,6 +119,7 @@ impl NavConfig {
             self.attach_dist,
             self.max_frame_speed,
             self.max_accel,
+            self.deceleration(),
             self.max_omega,
             self.gait_yaw_rate,
             self.v_giro_max,
@@ -534,7 +541,7 @@ impl Navigator {
                 // A corner immediately beyond the lap seam must enter the
                 // path before its braking horizon, including discrete capture.
                 let brake_horizon = body.vel.abs() * 2.0 * dt
-                    + body.vel * body.vel / (2.0 * BRAKE_FRACTION * config.max_accel);
+                    + body.vel * body.vel / (2.0 * BRAKE_FRACTION * config.deceleration());
                 if remaining <= (config.nav_ld_min * 0.5).max(brake_horizon) {
                     // A new lap is not a new attachment. Do not manufacture a
                     // perpendicular reentry connector from normal cross-track
@@ -743,7 +750,7 @@ impl Navigator {
             } else {
                 (distance - boundary_capture).max(0.0)
             };
-            let a_brake = BRAKE_FRACTION * config.max_accel;
+            let a_brake = BRAKE_FRACTION * config.deceleration();
             speed_limit = speed_limit.min((2.0 * a_brake * brake_distance).sqrt());
             vertex_s = Some(s_vertex);
             let captured = if precise {
@@ -782,7 +789,7 @@ impl Navigator {
         }
 
         if matches!(self.command, NavCommand::Goal { .. }) {
-            let a_brake = BRAKE_FRACTION * config.max_accel;
+            let a_brake = BRAKE_FRACTION * config.deceleration();
             speed_limit = speed_limit
                 .min((2.0 * a_brake * (remaining - config.goal_tolerance).max(0.0)).sqrt());
         }
@@ -1651,6 +1658,7 @@ mod tests {
             support_switch: SupportSwitchConfig::default(),
             max_frame_speed: 1500.0,
             max_accel: 180.0,
+            max_decel: None,
             max_omega: 1.2,
             gait_yaw_rate: 0.12,
             yaw_table: None,
@@ -2195,6 +2203,7 @@ mod tests {
             Body::new(start, 0.0),
             spider_core::body::BodyLimits {
                 max_accel: species.nav.max_accel,
+                max_decel: species.nav.max_decel,
                 max_omega: species.nav.max_omega,
             },
             species.gait.clone(),
@@ -2265,6 +2274,7 @@ mod tests {
             Body::new(body_pos, 0.0),
             spider_core::body::BodyLimits {
                 max_accel: species.nav.max_accel,
+                max_decel: species.nav.max_decel,
                 max_omega: species.nav.max_omega,
             },
             species.gait.clone(),
@@ -2387,6 +2397,7 @@ mod tests {
             Body::new(start, 0.0),
             spider_core::body::BodyLimits {
                 max_accel: species.nav.max_accel,
+                max_decel: species.nav.max_decel,
                 max_omega: species.nav.max_omega,
             },
             species.gait,
@@ -2536,6 +2547,7 @@ mod tests {
         let dt = 1.0 / 60.0;
         let limits = spider_core::body::BodyLimits {
             max_accel: cfg.max_accel,
+            max_decel: cfg.max_decel,
             max_omega: cfg.max_omega,
         };
         for sign in [-1.0, 1.0] {
@@ -2699,6 +2711,7 @@ mod tests {
             let goal_s = 500.0;
             let limits = spider_core::body::BodyLimits {
                 max_accel: species.nav.max_accel,
+                max_decel: species.nav.max_decel,
                 max_omega: species.nav.max_omega,
             };
             let dt = 1.0 / 60.0;

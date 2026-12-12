@@ -141,6 +141,7 @@ fn measure(
         Body::new(Vec2::new(1400.0, 700.0), std::f64::consts::FRAC_PI_2),
         BodyLimits {
             max_accel: accel,
+            max_decel: None,
             max_omega: species.nav.max_omega,
         },
         species.gait.clone(),

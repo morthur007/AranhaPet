@@ -21,6 +21,7 @@ fn switch_carried_matches_discrete_transport_at_the_shared_node() {
         .y;
     let limits = BodyLimits {
         max_accel: species.nav.max_accel,
+        max_decel: species.nav.max_decel,
         max_omega: species.nav.max_omega,
     };
     let dt = 1.0 / 60.0;

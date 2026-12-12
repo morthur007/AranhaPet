@@ -479,6 +479,7 @@ fn main() -> Result<(), String> {
             Body::new(Vec2::ZERO, 0.0),
             BodyLimits {
                 max_accel: s.nav.max_accel,
+                max_decel: s.nav.max_decel,
                 max_omega: s.nav.max_omega,
             },
             s.gait.clone(),
@@ -501,6 +502,7 @@ fn main() -> Result<(), String> {
                 Body::new(Vec2::ZERO, 0.0),
                 BodyLimits {
                     max_accel: s.nav.max_accel,
+                    max_decel: s.nav.max_decel,
                     max_omega: s.nav.max_omega,
                 },
                 s.gait.clone(),

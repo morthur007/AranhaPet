@@ -11,6 +11,7 @@ fn fixture() -> (CanonicalSpecies, Simulation, PathBuf) {
         Body::new(Vec2::ZERO, 0.0),
         BodyLimits {
             max_accel: loaded.nav.max_accel,
+            max_decel: loaded.nav.max_decel,
             max_omega: loaded.nav.max_omega,
         },
         loaded.gait.clone(),
