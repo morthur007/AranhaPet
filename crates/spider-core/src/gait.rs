@@ -709,14 +709,17 @@ impl Simulation {
                     {
                         return Err(format!("strict first swing would defer another reach emergency at tick {next_tick}"));
                     }
-                    self.start_group(group, next_tick)?;
+                    self.start_group(group, next_tick, false)?;
                 }
             } else if let Some(group) = preferred_group.filter(|group| {
                 self.group_needs_step(group) && self.group_can_start(group, next_tick)
             }) {
-                self.start_group(group, next_tick)?;
+                self.start_group(group, next_tick, false)?;
             } else {
-                self.try_start_next_group(next_tick)?;
+                self.try_start_next_group(
+                    next_tick,
+                    desired_v > 1e-8 && desired_omega.abs() <= 1e-8,
+                )?;
             }
         }
         self.tick = next_tick;
@@ -799,11 +802,11 @@ impl Simulation {
         })
     }
 
-    fn try_start_next_group(&mut self, tick: u64) -> Result<(), String> {
+    fn try_start_next_group(&mut self, tick: u64, forward_command: bool) -> Result<(), String> {
         let Some(last) = self.last_group_started.as_ref() else {
             for group_name in self.group_order.clone() {
                 if self.group_needs_step(&group_name) && self.group_can_start(&group_name, tick) {
-                    self.start_group(&group_name, tick)?;
+                    self.start_group(&group_name, tick, forward_command)?;
                     return Ok(());
                 }
             }
@@ -817,7 +820,7 @@ impl Simulation {
         for offset in 0..self.group_order.len() {
             let name = self.group_order[(start_at + offset) % self.group_order.len()].clone();
             if self.group_needs_step(&name) && self.group_can_start(&name, tick) {
-                self.start_group(&name, tick)?;
+                self.start_group(&name, tick, forward_command)?;
                 return Ok(());
             }
         }
@@ -884,13 +887,25 @@ impl Simulation {
                                 >= leg.max_reach() - self.gait.emergency_margin
                                 || d_hip <= min_reach + self.gait.emergency_margin;
                             let needs_recenter = !moving && d_home > self.gait.settle_threshold;
-                            d_home > leg.config.step_threshold || reach_emergency || needs_recenter
+                            let needs_step =
+                                if self.body.vel > 1e-8 && self.body.omega.abs() <= 1e-8 {
+                                    leg.walk_needs_step(foot - home, self.body.heading)
+                                        .unwrap_or(d_home > leg.config.step_threshold)
+                                } else {
+                                    d_home > leg.config.step_threshold
+                                };
+                            needs_step || reach_emergency || needs_recenter
                         })
                 })
             })
     }
 
-    fn start_group(&mut self, group_name: &str, tick: u64) -> Result<(), String> {
+    fn start_group(
+        &mut self,
+        group_name: &str,
+        tick: u64,
+        forward_command: bool,
+    ) -> Result<(), String> {
         let names = self
             .gait
             .groups
@@ -950,7 +965,11 @@ impl Simulation {
             let start = leg.foot_world();
             let hip = leg.hip_world(body_pos, heading);
             let home = leg.home_world(body_pos, heading);
-            let mut end = if moving {
+            let forward = self.body.vel > 1e-8 && self.body.omega.abs() <= 1e-8;
+            let mut end = if forward && leg.has_walk_window() {
+                leg.walk_target(home, heading, forward_command)
+                    .ok_or("missing longitudinal window")?
+            } else if moving {
                 home.add(vel_world.scale(foot_lookahead))
             } else {
                 home
@@ -970,8 +989,22 @@ impl Simulation {
                 end = hip.add(dir.scale(min_reach));
             }
             let mut step_len = start.dist(end);
-            if step_len > max_reach {
-                end = start.add(end.sub(start).normalized_or_zero().scale(max_reach));
+            // Limit the *planned contact displacement*, not the anatomy or
+            // a solved joint. The polynomial arc and its speed have separate
+            // upper bounds. Recenter with a straight path when braking.
+            let chord_limit = if leg.has_walk_window() {
+                let ratio = if forward && forward_command && step_len > 1e-12 {
+                    leg.planned_curve(start, end, heading).len() / step_len
+                } else {
+                    0.0
+                };
+                (max_reach / (1.0 + 2.0 * ratio))
+                    .min(max_foot_speed * dur_max / 1.5_f64.hypot(3.1 * ratio))
+            } else {
+                max_reach
+            };
+            if step_len > chord_limit {
+                end = start.add(end.sub(start).normalized_or_zero().scale(chord_limit));
                 step_len = start.dist(end);
             }
             check_step_length(name, start, end, max_reach, INVARIANT_TOL)
@@ -984,7 +1017,9 @@ impl Simulation {
             }
             // A curve is planned only for translation, never recentering or
             // pure yaw. Its normal is fixed in world coordinates at lift-off.
-            let curve = if vel_world.len() > 1e-8 {
+            let curve = if vel_world.len() > 1e-8
+                && (!leg.has_walk_window() || (forward && forward_command))
+            {
                 leg.planned_curve(start, end, heading)
             } else {
                 Vec2::ZERO

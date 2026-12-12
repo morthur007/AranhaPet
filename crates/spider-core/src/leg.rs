@@ -95,6 +95,8 @@ pub struct Leg {
     curve_ratio: f64,
     curve_offset: Vec2,
     swing_delay_ticks: u32,
+    // Relative to the neutral home: (PEP, AEP, first-cycle lead).
+    walk_window: Option<(f64, f64, f64)>,
 }
 
 impl Leg {
@@ -112,6 +114,7 @@ impl Leg {
             curve_ratio: 0.0,
             curve_offset: Vec2::ZERO,
             swing_delay_ticks: 0,
+            walk_window: None,
         }
     }
 
@@ -123,6 +126,56 @@ impl Leg {
     #[must_use]
     pub fn home_world(&self, body_pos: Vec2, heading: f64) -> Vec2 {
         body_pos.add(self.config.home_local.rotate(heading))
+    }
+
+    /// Research-only longitudinal foot-placement window in body coordinates.
+    /// PEP is the posterior trigger; AEP is the planned anterior target.
+    /// The first group may trigger early to establish the alternating phase.
+    pub fn configure_walk_window(
+        &mut self,
+        pep: f64,
+        aep: f64,
+        startup_lead: f64,
+    ) -> Result<(), String> {
+        if !self.mode.is_stance()
+            || self.transition_count != 0
+            || ![pep, aep, startup_lead].iter().all(|v| v.is_finite())
+            || pep >= -1e-8
+            || aep < 0.0
+            || startup_lead < 0.0
+            || startup_lead > aep - pep
+        {
+            return Err("invalid longitudinal walk window".into());
+        }
+        self.walk_window = Some((pep, aep, startup_lead));
+        Ok(())
+    }
+
+    pub(crate) fn has_walk_window(&self) -> bool {
+        self.walk_window.is_some()
+    }
+
+    // A foot ahead of home must NOT trigger a new forward step.
+    pub(crate) fn walk_needs_step(&self, foot_delta: Vec2, heading: f64) -> Option<bool> {
+        self.walk_window.map(|(pep, _, lead)| {
+            let trigger = if self.transition_count == 0 {
+                (pep + lead).min(-0.5)
+            } else {
+                pep
+            };
+            foot_delta.dot(Vec2::from_angle(heading)) < trigger
+        })
+    }
+
+    pub(crate) fn walk_target(
+        &self,
+        home: Vec2,
+        heading: f64,
+        forward_command: bool,
+    ) -> Option<Vec2> {
+        self.walk_window.map(|(_, aep, _)| {
+            home + Vec2::from_angle(heading) * if forward_command { aep } else { 0.0 }
+        })
     }
 
     /// Opt in before walking, with the foot anchored. Ratio is the peak
@@ -232,6 +285,21 @@ mod tests {
             group: "A".to_string(),
             step_threshold: 10.0,
         }
+    }
+
+    #[test]
+    fn longitudinal_window_does_not_retrigger_an_advanced_foot() {
+        let mut leg = Leg::new(config(), Vec2::ZERO, 0.0);
+        leg.configure_walk_window(-12.0, 20.0, 0.0).expect("window");
+        assert_eq!(leg.walk_needs_step(Vec2::new(19.0, 0.0), 0.0), Some(false));
+        assert_eq!(leg.walk_needs_step(Vec2::new(-13.0, 0.0), 0.0), Some(true));
+        assert_eq!(leg.walk_needs_step(Vec2::new(-11.0, 0.0), 0.0), Some(false));
+        let home = Vec2::new(20.0, -25.0);
+        assert_eq!(
+            leg.walk_target(home, 0.0, true),
+            Some(Vec2::new(40.0, -25.0))
+        );
+        assert_eq!(leg.walk_target(home, 0.0, false), Some(home));
     }
 
     #[test]

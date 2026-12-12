@@ -1,5 +1,7 @@
 //! H2.4: offline sampled dynamic screening. Never admits a production motor.
 //! H3.1 body pose and H3.2a stride calibration, audited in real and predicted frames.
+mod walk_windows;
+
 use spider_bridge::{
     capability_units::{MotionMeasurement, MotionMeter, MotionUnits},
     compact::constraints,
@@ -212,6 +214,32 @@ fn body_floor(body: BodyPose3D, center: Vec3, radii: Vec3) -> f64 {
 }
 
 impl Probe<'_> {
+    fn walk_plan(
+        &self,
+        sim: &Simulation,
+        intent: MotorIntent,
+    ) -> Result<Option<walk_windows::Plan>> {
+        let MotorIntent::Walk { v, omega } = intent else {
+            return Ok(None);
+        };
+        if v <= EPS
+            || omega.abs() > EPS
+            || !(self.stride.id.starts_with("wide-")
+                || matches!(self.stride.id, "wave-control" | "inward-wave"))
+        {
+            return Ok(None);
+        }
+        Ok(Some(walk_windows::plan(
+            self.rig,
+            sim,
+            v,
+            self.body_motion,
+            self.stride.phase_ticks,
+            self.stride.curve_ratio,
+            self.limits.min_reach,
+        )?))
+    }
+
     fn pose(&self, planar: &FrameReport, previous: Option<&Frame3D>) -> BodyPose3D {
         let mut body = BodyPose3D {
             origin: Vec3::from_xy(planar.body.pos, self.rig.height),
@@ -933,6 +961,18 @@ fn run(
     if !prior.errors.is_empty() {
         return Err(prior.errors.join(" | ").into());
     }
+    // Select physical foot-placement windows before the first motion tick.
+    // The actual motor and every speculative Stop/swing clone share them.
+    if let Some(plan) = probe.walk_plan(&sim, scenario.intent)? {
+        plan.apply(&mut sim)?;
+        println!(
+            "{} {} {} longitudinal window:\n{}",
+            probe.rig.scientific_name,
+            probe.stride.id,
+            scenario.name,
+            plan.tsv()
+        );
+    }
     let mut meter = MotionMeter::new(probe.rig.body_length_u, DT, &start)?;
     let mut yaw_travel = 0.0;
     let mut max_bob_u = 0.0_f64;
@@ -1575,6 +1615,22 @@ fn stride_trials(
             swing_max: Some(0.38),
         },
         StrideTrial {
+            id: "wide-240-fit-fast",
+            lookahead: Some(2.4),
+            extra_threshold: extra - 3.0,
+            curve_ratio: -0.15,
+            phase_ticks: 1,
+            swing_max: Some(0.20),
+        },
+        StrideTrial {
+            id: "wide-240-fit-soft",
+            lookahead: Some(2.4),
+            extra_threshold: extra - 3.0,
+            curve_ratio: -0.10,
+            phase_ticks: 1,
+            swing_max: Some(0.18),
+        },
+        StrideTrial {
             id: "wide-52-early",
             lookahead: Some(0.52),
             extra_threshold: extra - 3.0,
@@ -1770,6 +1826,28 @@ fn run_trial_with_turn_control(
                 .unwrap_or(probe.stride),
             ..*probe
         };
+        // Retain planned per-leg limits even when an actual dynamic trial fails.
+        // The run independently computes the same deterministic plan.
+        if matches!(scenario.intent, MotorIntent::Walk { .. }) {
+            let preview = scenario_probe
+                .simulation()
+                .and_then(|(sim, _)| scenario_probe.walk_plan(&sim, scenario.intent));
+            match preview {
+                Ok(Some(plan)) => {
+                    fs::write(
+                        out.join(format!("{}-window.tsv", scenario.name)),
+                        plan.tsv(),
+                    )?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    fs::write(
+                        out.join(format!("{}-window-error.txt", scenario.name)),
+                        clean(&error.to_string()),
+                    )?;
+                }
+            }
+        }
         let mut trace = BufWriter::new(File::create(out.join(format!("{}.tsv", scenario.name)))?);
         let tail_path = out.join(format!("{}-stop-tail.tsv", scenario.name));
         let swing_path = out.join(format!("{}-swing-tail.tsv", scenario.name));
