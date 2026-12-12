@@ -95,8 +95,9 @@ pub struct Leg {
     curve_ratio: f64,
     curve_offset: Vec2,
     swing_delay_ticks: u32,
-    // Relative to the neutral home: (PEP, AEP, first-cycle lead).
+    // Relative to the neutral home: (PEP, AEP, signed first-cycle lead).
     walk_window: Option<(f64, f64, f64)>,
+    first_aep_reduction: f64,
 }
 
 impl Leg {
@@ -115,6 +116,7 @@ impl Leg {
             curve_offset: Vec2::ZERO,
             swing_delay_ticks: 0,
             walk_window: None,
+            first_aep_reduction: 0.0,
         }
     }
 
@@ -142,12 +144,24 @@ impl Leg {
             || ![pep, aep, startup_lead].iter().all(|v| v.is_finite())
             || pep >= -1e-8
             || aep < 0.0
-            || startup_lead < 0.0
-            || startup_lead > aep - pep
+            || startup_lead.abs() > aep - pep
         {
             return Err("invalid longitudinal walk window".into());
         }
         self.walk_window = Some((pep, aep, startup_lead));
+        Ok(())
+    }
+
+    /// Shorten only the first forward target; never move an existing anchor.
+    pub fn configure_first_aep_reduction(&mut self, reduction: f64) -> Result<(), String> {
+        if self.transition_count != 0
+            || !self.mode.is_stance()
+            || !reduction.is_finite()
+            || reduction < 0.0
+        {
+            return Err("invalid first-cycle AEP reduction".into());
+        }
+        self.first_aep_reduction = reduction;
         Ok(())
     }
 
@@ -174,7 +188,14 @@ impl Leg {
         forward_command: bool,
     ) -> Option<Vec2> {
         self.walk_window.map(|(_, aep, _)| {
-            home + Vec2::from_angle(heading) * if forward_command { aep } else { 0.0 }
+            let advance = if !forward_command {
+                0.0
+            } else if self.transition_count == 0 {
+                (aep - self.first_aep_reduction).max(0.0)
+            } else {
+                aep
+            };
+            home + Vec2::from_angle(heading) * advance
         })
     }
 
@@ -298,6 +319,28 @@ mod tests {
         assert_eq!(
             leg.walk_target(home, 0.0, true),
             Some(Vec2::new(40.0, -25.0))
+        );
+        assert_eq!(leg.walk_target(home, 0.0, false), Some(home));
+    }
+
+    #[test]
+    fn signed_startup_phase_and_short_first_target_are_one_shot() {
+        let mut leg = Leg::new(config(), Vec2::ZERO, 0.0);
+        leg.configure_walk_window(-12.0, 20.0, -8.0)
+            .expect("delayed group");
+        leg.configure_first_aep_reduction(5.0).expect("first step");
+        let home = leg.config.home_local;
+        assert_eq!(leg.walk_needs_step(Vec2::new(-15.0, 0.0), 0.0), Some(false));
+        assert_eq!(leg.walk_needs_step(Vec2::new(-21.0, 0.0), 0.0), Some(true));
+        assert_eq!(
+            leg.walk_target(home, 0.0, true),
+            Some(home + Vec2::new(15.0, 0.0))
+        );
+        leg.transition_count = 2;
+        assert_eq!(leg.walk_needs_step(Vec2::new(-15.0, 0.0), 0.0), Some(true));
+        assert_eq!(
+            leg.walk_target(home, 0.0, true),
+            Some(home + Vec2::new(20.0, 0.0))
         );
         assert_eq!(leg.walk_target(home, 0.0, false), Some(home));
     }

@@ -1,5 +1,6 @@
 //! H2.4: offline sampled dynamic screening. Never admits a production motor.
-//! H3.1 body pose and H3.2a stride calibration, audited in real and predicted frames.
+//! H3.1 body pose and H3.2 stride calibration, audited in real and predicted frames.
+mod ground_envelope;
 mod walk_windows;
 
 use spider_bridge::{
@@ -167,6 +168,14 @@ struct Probe<'a> {
     trial: GaitTrial,
     body_motion: f64,
     stride: StrideTrial,
+    window_policy: walk_windows::Policy,
+    cadence: Option<CadencePolicy>,
+}
+
+#[derive(Clone, Copy)]
+struct CadencePolicy {
+    swing_k: f64,
+    phase_start: bool,
 }
 
 struct Sample {
@@ -229,15 +238,22 @@ impl Probe<'_> {
         {
             return Ok(None);
         }
-        Ok(Some(walk_windows::plan(
+        let mut plan = walk_windows::plan(
             self.rig,
             sim,
             v,
             self.body_motion,
             self.stride.phase_ticks,
             self.stride.curve_ratio,
-            self.limits.min_reach,
-        )?))
+            walk_windows::PlanningLimits {
+                min_reach: self.limits.min_reach,
+                policy: self.window_policy,
+            },
+        )?;
+        if self.cadence.is_some_and(|c| c.phase_start) {
+            plan.phase_start(sim, v, self.window_policy.steady_touchdown)?;
+        }
+        Ok(Some(plan))
     }
 
     fn pose(&self, planar: &FrameReport, previous: Option<&Frame3D>) -> BodyPose3D {
@@ -330,6 +346,13 @@ impl Probe<'_> {
             config,
             DT,
         )?;
+        if let Some(cadence) = self.cadence {
+            sim.gait.k = cadence.swing_k;
+            // Normal Stop retains contacts. Recenter only when a later
+            // action (for example precise yaw preparation) requests it.
+            sim.enable_sequential_recenter();
+            sim.enable_rest_hold();
+        }
         for leg in &mut sim.legs {
             leg.configure_swing_curve(self.stride.curve_ratio)?;
             // One leg of each pair per group; forward wave 4-3-1-2.
@@ -804,7 +827,14 @@ fn preview_branch(
         .legs
         .iter()
         .filter(|l| l.mode.is_swing())
-        .map(|l| (l.config.name.as_str(), l.transition_count))
+        .map(|l| {
+            // Pending swing contacts still need both lift-off and touchdown.
+            let transitions = if l.has_contact() { 2 } else { 1 };
+            (
+                l.config.name.as_str(),
+                l.transition_count.saturating_add(transitions),
+            )
+        })
         .collect();
     let mut preview = TailPreview {
         mode,
@@ -812,21 +842,20 @@ fn preview_branch(
         failure: None,
     };
     for i in 0..=MAX_STOP_TICKS {
-        let entry = sim.turn_entry();
         let body = preview
             .frames
             .last()
             .map_or(first.body, |(_, s, _)| s.frame.body);
         let done = match mode {
             PreviewMode::Stop => {
-                motor.phase() == MotorPhase::Walking && entry.settled && probe.pose_settled(body)
+                motor.phase() == MotorPhase::Walking && sim.rest_ready() && probe.pose_settled(body)
             }
             PreviewMode::Swing { remaining, .. } => {
                 i as u64 >= remaining
                     || swing_members.iter().all(|(name, count)| {
                         sim.legs
                             .iter()
-                            .any(|leg| leg.config.name == *name && leg.transition_count > *count)
+                            .any(|leg| leg.config.name == *name && leg.transition_count >= *count)
                     })
             }
         };
@@ -927,6 +956,7 @@ fn record_rejected_preview(
 
 struct RunEvidence {
     motion: MotionMeasurement,
+    yaw_rad: f64,
     min_reach: Option<f64>,
     min_l4_reach: Option<f64>,
     min_preview_reach: Option<f64>,
@@ -1143,7 +1173,7 @@ fn run(
             && sim.body.vel.abs() < 1e-8
             && sim.body.omega.abs() < 1e-8
             && motor.phase() == MotorPhase::Walking
-            && sim.turn_entry().settled
+            && sim.rest_ready()
             && probe.pose_settled(prior.frame.body)
         {
             let m = meter.measurement()?;
@@ -1182,6 +1212,7 @@ fn run(
             }
             return Ok(RunEvidence {
                 motion: m,
+                yaw_rad: yaw_travel,
                 min_reach,
                 min_l4_reach,
                 min_preview_reach,
@@ -1220,7 +1251,15 @@ fn rig_metadata(out: &Path, rig: &ResearchRig) -> Result<()> {
     Ok(())
 }
 
-fn species(root: &Path, out: &Path, name: &str, h3: bool, h32: bool, wave: bool) -> Result<bool> {
+fn species(
+    root: &Path,
+    out: &Path,
+    name: &str,
+    h3: bool,
+    h32: bool,
+    wave: bool,
+    h33: Option<bool>,
+) -> Result<bool> {
     let out = out.join(name);
     fs::create_dir_all(&out)?;
     let morph = Morphology::load(&root.join(format!("species/morphology/{name}.ron")))?;
@@ -1251,6 +1290,8 @@ fn species(root: &Path, out: &Path, name: &str, h3: bool, h32: bool, wave: bool)
         trial: BASELINE,
         body_motion: 0.0,
         stride: STRIDE_CONTROL,
+        window_policy: walk_windows::Policy::default(),
+        cadence: None,
     };
     let scenarios = [
         Scenario {
@@ -1294,6 +1335,19 @@ fn species(root: &Path, out: &Path, name: &str, h3: bool, h32: bool, wave: bool)
             BASELINE
         };
         let probe = Probe { trial, ..probe };
+        if let Some(audit) = h33 {
+            if audit {
+                let run = ground.canonical(TargetPace::Run, units)?.values();
+                return ground_envelope::advance_cadence(&probe, &out, name, &scenarios, run.speed);
+            }
+            return ground_envelope::advance(
+                &probe,
+                &out,
+                name,
+                &scenarios,
+                ground.moving_yaw_rad_s,
+            );
+        }
         if h32 {
             return stride_trials(&probe, &out, &scenarios, name, wave);
         }
@@ -1919,15 +1973,20 @@ fn main() -> Result<()> {
         .nth(1)
         .ok_or("usage: research_motion_probe OUT")?;
     let mode = std::env::args_os().nth(2);
+    let h33 = match mode.as_deref().and_then(|arg| arg.to_str()) {
+        Some("--h33") => Some(false),
+        Some("--h4-audit") => Some(true),
+        _ => None,
+    };
     let wave = mode.as_ref().is_some_and(|arg| arg == "--h32b");
     let h32 = wave || mode.as_ref().is_some_and(|arg| arg == "--h32");
-    let h3 = h32 || mode.as_ref().is_some_and(|arg| arg == "--h3");
+    let h3 = h33.is_some() || h32 || mode.as_ref().is_some_and(|arg| arg == "--h3");
     let out = Path::new(&out);
     fs::create_dir_all(out)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut failed = false;
     for name in SPECIES {
-        match species(&root, out, name, h3, h32, wave) {
+        match species(&root, out, name, h3, h32, wave, h33) {
             Ok(pass) => failed |= !pass,
             Err(e) => {
                 failed = true;
@@ -1966,6 +2025,8 @@ mod tests {
             trial: BASELINE,
             body_motion: 0.0,
             stride: STRIDE_CONTROL,
+            window_policy: walk_windows::Policy::default(),
+            cadence: None,
             world: ContinuousWorld::new(
                 Rect::new(Vec2::new(-3000.0, -3000.0), Vec2::new(3000.0, 3000.0))?,
                 ScreenEnvelope::new(rig.r_max, rig.body_extent, 10.0)?,
@@ -2160,6 +2221,8 @@ mod tests {
             trial: BASELINE,
             body_motion: 0.0,
             stride: STRIDE_CONTROL,
+            window_policy: walk_windows::Policy::default(),
+            cadence: None,
             world: ContinuousWorld::new(
                 Rect::new(Vec2::new(-3000.0, -3000.0), Vec2::new(3000.0, 3000.0))?,
                 ScreenEnvelope::new(rig.r_max, rig.body_extent, 10.0)?,

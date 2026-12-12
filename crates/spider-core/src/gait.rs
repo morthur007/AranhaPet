@@ -113,6 +113,8 @@ pub struct Simulation {
     group_order: Vec<String>,
     body_contour: BodyContour,
     trajectory_hash: u64,
+    sequential_recenter: bool,
+    hold_on_stop: bool,
 }
 
 impl GaitConfig {
@@ -307,6 +309,8 @@ impl Simulation {
             group_order,
             body_contour: species.body_contour,
             trajectory_hash: FNV_OFFSET,
+            sequential_recenter: false,
+            hold_on_stop: false,
         };
         let initial = sim.make_frame(Vec::new())?;
         if !initial.violations.is_empty() {
@@ -538,8 +542,11 @@ impl Simulation {
         }
         let mut candidate = self.clone();
         candidate.gait.settle_threshold = tolerance;
+        // Explicit turn preparation still requires the neutral posture.
+        candidate.hold_on_stop = false;
         let frame = candidate.step(0.0, 0.0)?;
         candidate.gait.settle_threshold = self.gait.settle_threshold;
+        candidate.hold_on_stop = self.hold_on_stop;
         *self = candidate;
         Ok(frame)
     }
@@ -639,6 +646,8 @@ impl Simulation {
             .map_err(|e| format!("erro no corpo: {}", body_error_text(e)))?;
 
         let mut violations = Vec::new();
+        let holding_stop =
+            self.hold_on_stop && desired_v.abs() <= 1e-8 && desired_omega.abs() <= 1e-8;
         for leg in &mut self.legs {
             if let LegMode::Swing {
                 start,
@@ -648,6 +657,13 @@ impl Simulation {
                 h_max,
             } = leg.mode
             {
+                // A delayed leg has not left the ground. Cancel the reserved
+                // swing on Stop without moving its anchor or recording a lift.
+                // Already airborne legs finish their original trajectory.
+                if holding_stop && elapsed < 0.0 {
+                    leg.mode = LegMode::Stance { foot_world: start };
+                    continue;
+                }
                 let mut new_elapsed = elapsed + self.dt;
                 // Pending contacts remain anchored until the exact lift-off
                 // sample. Do not skip from stance directly into moving swing.
@@ -690,7 +706,10 @@ impl Simulation {
             }
         }
 
-        if self.active_group().is_none() {
+        // A Stop is not a request to move every foot back to home.
+        // Continue braking and finish airborne swings; keep other anchors.
+        // The same reach, contact and support checks run below.
+        if !holding_stop && self.active_group().is_none() {
             if let Some(group) = preferred_group.filter(|_| strict_first) {
                 if self
                     .group_order
@@ -753,6 +772,30 @@ impl Simulation {
         let frame = self.make_frame(violations)?;
         self.hash_frame(&frame);
         Ok(frame)
+    }
+
+    /// Research-only: at rest, recenter one foot at a time instead of
+    /// lifting the entire tetrad. The normal frame gates remain active.
+    pub fn enable_sequential_recenter(&mut self) {
+        self.sequential_recenter = true;
+    }
+
+    /// Opt in to a natural Stop, retaining valid contact anchors.
+    /// Explicit turn preparation remains a separate neutralization action.
+    pub fn enable_rest_hold(&mut self) {
+        self.hold_on_stop = true;
+    }
+
+    /// Kinematic completion only. Callers must still validate the spatial
+    /// frame and body-pose relaxation before admitting a stopped state.
+    #[must_use]
+    pub fn rest_ready(&self) -> bool {
+        if !self.hold_on_stop {
+            return self.turn_entry().settled;
+        }
+        self.body.vel.abs() <= 1e-8
+            && self.body.omega.abs() <= 1e-8
+            && self.legs.iter().all(|leg| leg.mode.is_stance())
     }
 
     /// Snapshot inicial (tick 0), para o renderizador incluir a postura parada.
@@ -906,7 +949,7 @@ impl Simulation {
         tick: u64,
         forward_command: bool,
     ) -> Result<(), String> {
-        let names = self
+        let mut names = self
             .gait
             .groups
             .iter()
@@ -914,6 +957,25 @@ impl Simulation {
             .ok_or_else(|| format!("grupo {group_name} não encontrado"))?
             .leg_names
             .clone();
+        // At rest the most displaced foot is returned while the other
+        // seven contacts remain fixed. No change to the moving gait.
+        if self.sequential_recenter
+            && !forward_command
+            && self.body.vel.abs() <= 1e-8
+            && self.body.omega.abs() <= 1e-8
+        {
+            let error = |leg: &Leg| {
+                leg.foot_world()
+                    .dist(leg.home_world(self.body.pos, self.body.heading))
+            };
+            let chosen = self
+                .legs
+                .iter()
+                .filter(|leg| names.contains(&leg.config.name))
+                .max_by(|a, b| error(a).total_cmp(&error(b)))
+                .ok_or("empty recenter group")?;
+            names.retain(|name| name == &chosen.config.name);
+        }
         let speed = self.body.vel.abs().max(
             self.body.omega.abs()
                 * self
@@ -931,6 +993,7 @@ impl Simulation {
         let body_pos = self.body.pos;
         let heading = self.body.heading;
         let moving = speed > 1e-8;
+        let recenter = self.sequential_recenter && !forward_command && !moving;
         let foot_lookahead = self.gait.foot_lookahead;
         let max_foot_speed = self.gait.max_foot_speed;
         let dt = self.dt;
@@ -1036,8 +1099,29 @@ impl Simulation {
             } else {
                 1.5 * step_len
             };
-            let speed_limited_duration = speed_numerator / max_foot_speed;
-            let duration = base_duration.max(speed_limited_duration);
+            // A tiny stationary correction is not a full walking stride.
+            // Scale its lift and duration with the actual contact displacement.
+            // Keep the legacy moving gait, maximum height and hard speed gate.
+            let lift_height = if recenter {
+                h_max.min(0.5 * step_len)
+            } else {
+                h_max
+            };
+            let requested_duration = if recenter {
+                let fraction = (step_len / (2.0 * h_max)).clamp(0.0, 1.0);
+                self.gait.swing_dur_min + (base_duration - self.gait.swing_dur_min) * fraction
+            } else {
+                base_duration
+            };
+            // The squared parabolic bump has derivative bounded by 3.1.
+            // Include its vertical component in the stationary speed bound.
+            let speed_bound = if recenter {
+                speed_numerator.hypot(3.1 * lift_height)
+            } else {
+                speed_numerator
+            };
+            let speed_limited_duration = speed_bound / max_foot_speed;
+            let duration = requested_duration.max(speed_limited_duration);
             if duration > dur_max + 1e-12 {
                 return Err(format!(
                     "{name}: limite de velocidade do pé exige swing de {duration:.4}s, acima de dur_max={dur_max:.4}s"
@@ -1051,10 +1135,18 @@ impl Simulation {
             }
             // Preserve synchronous recentering. Delay only moving groups.
             let delay = if moving { leg.swing_delay(dt) } else { 0.0 };
-            plans.push((name.clone(), start, end, duration, curve, delay));
+            plans.push((
+                name.clone(),
+                start,
+                end,
+                duration,
+                curve,
+                delay,
+                lift_height,
+            ));
         }
 
-        for (name, start, end, duration, curve, delay) in plans {
+        for (name, start, end, duration, curve, delay, lift_height) in plans {
             let leg = self
                 .legs
                 .iter_mut()
@@ -1066,7 +1158,7 @@ impl Simulation {
                 end,
                 elapsed: if delay > 0.0 { -delay } else { 0.0 },
                 duration,
-                h_max,
+                h_max: lift_height,
             };
             if delay <= 0.0 {
                 leg.last_transition_tick = Some(tick);
@@ -1119,7 +1211,15 @@ impl Simulation {
                 ik_foot_world: solution.foot,
                 foot_world: foot,
                 stance: leg.has_contact(),
-                swing_height: leg.mode.swing_height(),
+                swing_height: match leg.mode {
+                    LegMode::Swing { h_max, .. } if self.sequential_recenter && h_max > 0.0 => {
+                        // Normalize by the peak of this swing, not the
+                        // global maximum, so short corrections keep their height.
+                        let h = leg.mode.swing_height();
+                        h * h / h_max
+                    }
+                    _ => leg.mode.swing_height(),
+                },
                 bend: leg.config.bend,
             });
         }
@@ -1322,6 +1422,50 @@ mod tests {
             1.0 / 60.0,
         )
         .expect("configuração de espécie válida")
+    }
+
+    #[test]
+    fn natural_stop_preserves_safe_non_neutral_anchors() {
+        let mut sim = simulation();
+        sim.enable_rest_hold();
+        sim.enable_sequential_recenter();
+        sim.body.pos = Vec2::new(1.0, 0.0);
+        let anchors: Vec<_> = sim.legs.iter().map(Leg::foot_world).collect();
+        assert!(sim.rest_ready());
+        assert!(!sim.turn_entry().settled);
+        for _ in 0..120 {
+            let frame = sim.step(0.0, 0.0).expect("held Stop");
+            assert!(frame.violations.is_empty(), "{:?}", frame.violations);
+            assert!(frame.legs.iter().all(|leg| leg.stance));
+            assert!(sim.rest_ready());
+            for (leg, anchor) in sim.legs.iter().zip(&anchors) {
+                assert!(leg.foot_world().dist(*anchor) < 1e-9);
+            }
+        }
+        // Turning still requires precise preparation, not a false settled flag.
+        let frame = sim.step_precise_turn_prepare(1e-9).expect("prepare turn");
+        assert!(frame.active_group.is_some());
+        assert!(frame.violations.is_empty());
+    }
+
+    #[test]
+    fn sequential_micro_recenter_leaves_time_for_body_relaxation() {
+        let mut sim = simulation();
+        sim.enable_sequential_recenter();
+        // Fedora H4.1-R1: after an early Stop, all eight anchors were
+        // displaced by 0.369 u relative to the new resting body position.
+        sim.body.pos = Vec2::new(0.369, 0.0);
+        assert!(!sim.turn_entry().settled);
+        for _ in 0..90 {
+            let frame = sim.step(0.0, 0.0).expect("micro recenter");
+            assert!(frame.violations.is_empty(), "{:?}", frame.violations);
+            assert!(frame.legs.iter().filter(|leg| leg.stance).count() >= 7);
+            assert!(frame.legs.iter().all(|leg| leg.swing_height <= 0.2));
+            if sim.turn_entry().settled {
+                return;
+            }
+        }
+        panic!("eight micro corrections did not finish within 90 ticks");
     }
 
     // Reproduce the two post-brake states from the Fedora Stage 2.1 probe.

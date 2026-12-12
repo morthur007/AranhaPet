@@ -29,15 +29,82 @@ struct Window {
     startup_lead: f64,
 }
 
+/// Planning policy for a requested pace. The default preserves R2 exactly.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Policy {
+    pub(super) stroke_cap_u: Option<f64>,
+    pub(super) steady_touchdown: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PlanningLimits {
+    pub(super) min_reach: f64,
+    pub(super) policy: Policy,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
     requested: f64,
     stride: f64,
     lift_reserve: f64,
     windows: Vec<Window>,
+    first_aep_reduction: f64,
 }
 
 impl Plan {
+    pub(super) fn stroke_u(&self) -> f64 {
+        self.stride
+    }
+
+    /// Establish the two groups approximately half a stride apart.
+    /// Delay of the second group is bounded by the neutral rear reach.
+    /// No change to steady AEP/PEP or to the physical frame checks.
+    pub(super) fn phase_start(
+        &mut self,
+        sim: &Simulation,
+        speed: f64,
+        touchdown: bool,
+    ) -> Result<(), String> {
+        let first = &sim.gait.groups.first().ok_or("missing gait group")?.name;
+        let initial = (speed * sim.dt).max(0.5);
+        let mut second = (initial + self.stride * 0.5).min(self.stride);
+        for w in &self.windows {
+            if &w.bound.group != first {
+                second = second.min(-w.bound.lower - self.lift_reserve);
+            }
+        }
+        if !second.is_finite() || second < initial {
+            return Err("insufficient posterior reserve for initial phase".into());
+        }
+        for w in &mut self.windows {
+            let distance = if &w.bound.group == first {
+                initial
+            } else {
+                second
+            };
+            w.startup_lead = (-distance - w.pep).clamp(-self.stride, self.stride);
+        }
+        // At startup the opposite group is still at its neutral anchors.
+        // A half-stroke placement avoids launching a full stride into that
+        // group. Touchdown-aware windows compensate nominal swing travel.
+        let duration = (sim.gait.k / speed).clamp(sim.gait.swing_dur_min, sim.gait.swing_dur_max);
+        self.first_aep_reduction = if touchdown {
+            speed * duration
+        } else {
+            self.stride * 0.5
+        };
+        Ok(())
+    }
+
+    fn first_reduction(&self, w: &Window) -> f64 {
+        // The first anchor must retain enough posterior travel for the
+        // following cycle plus the delayed-liftoff reserve. In particular,
+        // do not shorten the rear targets of Phidippus when their PEP is
+        // already at the calculated lower bound.
+        let min_aep = (w.bound.lower + self.stride + self.lift_reserve).max(0.0);
+        self.first_aep_reduction.min((w.aep - min_aep).max(0.0))
+    }
+
     pub(super) fn apply(&self, sim: &mut Simulation) -> Result<(), String> {
         if sim.tick != 0 || sim.legs.len() != self.windows.len() {
             return Err("longitudinal windows require a fresh simulation".into());
@@ -51,6 +118,7 @@ impl Plan {
                 .find(|w| w.bound.name == leg.config.name)
                 .ok_or("missing longitudinal window")?;
             leg.configure_walk_window(w.pep, w.aep, w.startup_lead)?;
+            leg.configure_first_aep_reduction(self.first_reduction(w))?;
         }
         *sim = candidate;
         Ok(())
@@ -58,13 +126,13 @@ impl Plan {
 
     pub(super) fn tsv(&self) -> String {
         let mut text = String::from(
-            "leg\tgroup\trequested_u\tplanned_stroke_u\tlower_u\tupper_u\tPEP_u\tAEP_u\tlift_reserve_u\tstartup_lead_u\tchord_limit_u\n",
+            "leg\tgroup\trequested_u\tplanned_stroke_u\tlower_u\tupper_u\tPEP_u\tAEP_u\tlift_reserve_u\tstartup_lead_u\tchord_limit_u\tfirst_AEP_u\n",
         );
         for w in &self.windows {
             // Writing to String is infallible.
             let _ = writeln!(
                 text,
-                "{}\t{}\t{:.9}\t{:.9}\t{:.9}\t{:.9}\t{:.9}\t{:.9}\t{:.9}\t{:.9}\t{:.9}",
+                "{}\t{}\t{:.9}\t{:.9}\t{:.9}\t{:.9}\t{:.9}\t{:.9}\t{:.9}\t{:.9}\t{:.9}\t{:.9}",
                 w.bound.name,
                 w.bound.group,
                 self.requested,
@@ -76,6 +144,7 @@ impl Plan {
                 self.lift_reserve,
                 w.startup_lead,
                 w.bound.chord,
+                (w.aep - self.first_reduction(w)).max(0.0),
             );
         }
         text
@@ -146,7 +215,10 @@ fn radial_bounds(
     Ok((inner, outer))
 }
 
-fn support_contains(points: &[Vec2], com: Vec2, stroke: f64, pad: f64) -> bool {
+fn support_contains(points: &[Vec2], com: Vec2, start: f64, end: f64, pad: f64) -> bool {
+    if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start {
+        return false;
+    }
     let hull = convex_hull(points);
     if hull.len() < 3 {
         return false;
@@ -155,10 +227,10 @@ fn support_contains(points: &[Vec2], com: Vec2, stroke: f64, pad: f64) -> bool {
     // endpoints implies containment of the intervening center segment.
     // Check the anatomical COM AND the scheduler's conservative center.
     [
-        com,
-        Vec2::ZERO,
-        com + Vec2::new(stroke, 0.0),
-        Vec2::new(stroke, 0.0),
+        com + Vec2::new(start, 0.0),
+        Vec2::new(start, 0.0),
+        com + Vec2::new(end, 0.0),
+        Vec2::new(end, 0.0),
     ]
     .iter()
     .all(|p| {
@@ -168,6 +240,13 @@ fn support_contains(points: &[Vec2], com: Vec2, stroke: f64, pad: f64) -> bool {
                 .enumerate()
                 .all(|(i, a)| point_segment_distance(*p, *a, hull[(i + 1) % hull.len()]) >= pad)
     })
+}
+
+#[derive(Clone, Copy)]
+struct SupportSpan {
+    com: Vec2,
+    start: f64,
+    pad: f64,
 }
 
 // A finite deterministic placement search. For a common stroke S, each
@@ -180,8 +259,7 @@ fn place_group(
     advance: f64,
     lift_reserve: f64,
     trigger: f64,
-    com: Vec2,
-    pad: f64,
+    support: SupportSpan,
 ) -> Option<[f64; 4]> {
     if group.len() != 4 {
         return None;
@@ -210,7 +288,7 @@ fn place_group(
             .zip(aep)
             .map(|(leg, x)| leg.home + Vec2::new(x, 0.0))
             .collect();
-        if !support_contains(&points, com, stroke, pad) {
+        if !support_contains(&points, support.com, support.start, stroke, support.pad) {
             continue;
         }
         let score = aep.iter().map(|x| (x - advance).powi(2)).sum::<f64>();
@@ -228,8 +306,10 @@ pub(super) fn plan(
     gain: f64,
     phase_ticks: u32,
     curve_ratio: f64,
-    min_reach: f64,
+    limits: PlanningLimits,
 ) -> Result<Plan, String> {
+    let min_reach = limits.min_reach;
+    let policy = limits.policy;
     if rig.legs.len() != 8
         || sim.legs.len() != 8
         || sim.gait.groups.len() != 2
@@ -240,6 +320,9 @@ pub(super) fn plan(
         || phase_ticks > 2
         || !min_reach.is_finite()
         || min_reach < 8.0
+        || policy
+            .stroke_cap_u
+            .is_some_and(|cap| !cap.is_finite() || cap <= 0.0)
     {
         return Err("invalid longitudinal planning inputs".into());
     }
@@ -265,16 +348,41 @@ pub(super) fn plan(
             chord: (core.max_reach() / (1.0 + 2.0 * ratio)).min(speed_chord),
         });
     }
-    let advance = speed * sim.gait.foot_lookahead;
+    let nominal_advance = speed * sim.gait.foot_lookahead;
     let threshold = sim
         .legs
         .iter()
         .map(|l| l.config.step_threshold)
         .fold(f64::INFINITY, f64::min);
-    let requested = advance + threshold;
+    // An explicit amplitude is a longitudinal distance, not a time preset.
+    // Keep the nominal forward placement bias but admit the requested stroke.
+    // With no explicit cap retain the original R2 arithmetic exactly.
+    let (advance, requested) = policy.stroke_cap_u.map_or(
+        (nominal_advance, nominal_advance + threshold),
+        |requested| {
+            (
+                nominal_advance.max((requested - threshold).max(0.0)),
+                requested,
+            )
+        },
+    );
     let lift_reserve = speed * sim.dt * (1.0 + 3.0 * f64::from(phase_ticks));
     let trigger = (speed * sim.dt).max(1.0);
     let pad = (speed * sim.dt).max(0.5);
+    let base_duration = (sim.gait.k / speed).clamp(sim.gait.swing_dur_min, sim.gait.swing_dur_max);
+    // A steady-speed planning hypothesis, not a support gate: the new
+    // tetrad cannot support the body until at least the base swing duration
+    // has elapsed. The actual startup, lift delays, braking and every
+    // predicted frame MUST still pass the unchanged anatomical COM gate.
+    let support = SupportSpan {
+        com: rig.com,
+        start: if policy.steady_touchdown {
+            speed * base_duration
+        } else {
+            0.0
+        },
+        pad,
+    };
     let mut stroke = bounds.iter().fold(requested, |s, b| {
         s.min(b.upper - b.lower - lift_reserve)
             .min(b.chord - lift_reserve)
@@ -297,8 +405,7 @@ pub(super) fn plan(
     while stroke > trigger + EPS {
         let mut windows = Vec::with_capacity(8);
         for (group_index, group) in groups.iter().enumerate() {
-            let Some(aep) =
-                place_group(group, stroke, advance, lift_reserve, trigger, rig.com, pad)
+            let Some(aep) = place_group(group, stroke, advance, lift_reserve, trigger, support)
             else {
                 break;
             };
@@ -324,6 +431,7 @@ pub(super) fn plan(
                 stride: stroke,
                 lift_reserve,
                 windows,
+                first_aep_reduction: 0.0,
             });
         }
         stroke -= 0.5;
@@ -355,7 +463,48 @@ mod tests {
             Vec2::new(5.0, -5.0),
             Vec2::new(5.0, 5.0),
         ];
-        assert!(support_contains(&feet, Vec2::ZERO, 4.0, 0.5));
-        assert!(!support_contains(&feet, Vec2::ZERO, 6.0, 0.5));
+        assert!(support_contains(&feet, Vec2::ZERO, 0.0, 4.0, 0.5));
+        assert!(!support_contains(&feet, Vec2::ZERO, 0.0, 6.0, 0.5));
+    }
+
+    #[test]
+    fn first_target_keeps_the_posterior_reserve() {
+        let mut window = Window {
+            bound: Bound {
+                name: "L4".into(),
+                group: "B".into(),
+                pair: 4,
+                home: Vec2::ZERO,
+                lower: -25.935406349,
+                upper: 192.799528225,
+                chord: 98.119658119,
+            },
+            pep: -22.319436738,
+            aep: 22.060320146,
+            startup_lead: 21.415444335,
+        };
+        let plan = Plan {
+            requested: 145.174905980,
+            stride: 44.379756884,
+            lift_reserve: 3.615969611,
+            windows: Vec::new(),
+            first_aep_reduction: 12.655893637,
+        };
+        assert!(plan.first_reduction(&window) < EPS);
+        window.bound.lower = -184.0;
+        assert!((plan.first_reduction(&window) - plan.first_aep_reduction).abs() < EPS);
+    }
+
+    #[test]
+    fn touchdown_span_is_distinct_from_the_precontact_span() {
+        let feet = [
+            Vec2::new(2.0, -5.0),
+            Vec2::new(2.0, 5.0),
+            Vec2::new(12.0, -5.0),
+            Vec2::new(12.0, 5.0),
+        ];
+        assert!(!support_contains(&feet, Vec2::ZERO, 0.0, 10.0, 0.5));
+        assert!(support_contains(&feet, Vec2::ZERO, 3.0, 10.0, 0.5));
+        assert!(!support_contains(&feet, Vec2::ZERO, 3.0, 13.0, 0.5));
     }
 }
