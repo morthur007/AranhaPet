@@ -1,0 +1,13 @@
+species	case	status	speed_bl_s	planned_stroke_u	old_reason
+phidippus_regius	wide-recovery	FAIL	0.27	42.54372649505983	spatial Stop reserve: future tick 79: ik-failure: L4 bounded IK: Constraint
+phidippus_regius	phase-only	FAIL	0.27	32.54372649505983	spatial Stop reserve: future tick 65: ik-failure: L4 bounded IK: Constraint
+phidippus_regius	pull-paced	FAIL	0.3307289277953235	44.379756884497624	spatial Stop reserve: future tick 47: ik-failure: R4 bounded IK: Constraint
+phidippus_regius	run-target	FAIL	0.8999999999999999	44.155726495059824	swing-reserve: future tick 37: ik-failure: R4 bounded IK: Constraint
+phidippus_regius	pull-mid	FAIL	0.30036446389766175	44.71174168977872	spatial Stop reserve: future tick 49: ik-failure: R4 bounded IK: Constraint
+trochosa_ruricola	phase-only	PASS	0.27	92.848	accepted
+trochosa_ruricola	pull-paced	FAIL	0.9435772357723577	92.848	spatial Stop reserve: future tick 60: ik-failure: L4 bounded IK: Constraint
+trochosa_ruricola	run-target	FAIL	1.22	92.848	spatial Stop reserve: future tick 60: ik-failure: L4 bounded IK: Constraint
+trochosa_ruricola	pull-mid	FAIL	0.6067886178861789	92.848	spatial Stop reserve: future tick 64: ik-failure: L4 bounded IK: Constraint
+latrodectus_occidentalis	phase-only	PASS	0.18	92.848	accepted
+latrodectus_occidentalis	pull-paced	FAIL	0.44999999999999996	92.848	spatial Stop reserve: future tick 67: 3d-leg-body: L4:2 body gap -0.243486979
+latrodectus_occidentalis	pull-mid	FAIL	0.315	92.848	spatial Stop reserve: future tick 76: 3d-leg-body: L4:2 body gap -0.089480343

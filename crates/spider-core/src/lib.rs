@@ -5,6 +5,7 @@
 pub mod angle;
 pub mod biomechanics;
 pub mod body;
+pub mod brake_reach;
 pub mod gait;
 pub mod geometry;
 pub mod ik;

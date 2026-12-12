@@ -193,6 +193,7 @@ pub(crate) fn advance_cadence(
     let mut chosen_probe = high;
     let mut chosen_stroke = base_stroke;
     let mut candidates = Vec::new();
+    let fixed_regressions = std::env::var_os("ARANHAPET_H4_A02").is_some();
 
     // Isolate the exact previous max-touchdown failure: keep its old
     // startup and timing, change only the stopped recenter procedure.
@@ -219,7 +220,7 @@ pub(crate) fn advance_cadence(
         if let Some(stroke) = trial
             .case
             .stroke_u
-            .filter(|s| trial.case.passed() && *s > base_stroke)
+            .filter(|s| !fixed_regressions && trial.case.passed() && *s > base_stroke)
         {
             chosen_probe = candidate;
             chosen_stroke = stroke;
@@ -280,7 +281,8 @@ pub(crate) fn advance_cadence(
     }
     // Optional boundary refinement only if the faster pace was rejected.
     // One midpoint, not an exhaustive sweep or an assumption of monotonicity.
-    if (faster >= run_speed - EPS
+    if (fixed_regressions
+        || faster >= run_speed - EPS
         || candidates
             .iter()
             .any(|c| c.label == "pull-paced" && !c.case.passed()))

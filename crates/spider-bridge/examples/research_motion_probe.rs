@@ -1,5 +1,7 @@
 //! H2.4: offline sampled dynamic screening. Never admits a production motor.
 //! H3.1 body pose and H3.2 stride calibration, audited in real and predicted frames.
+#[path = "ground_envelope/a02_metrics.rs"]
+mod a02_metrics;
 mod ground_envelope;
 mod walk_windows;
 
@@ -352,6 +354,27 @@ impl Probe<'_> {
             // action (for example precise yaw preparation) requests it.
             sim.enable_sequential_recenter();
             sim.enable_rest_hold();
+            if std::env::var_os("ARANHAPET_H4_A02").is_some() {
+                let models = self
+                    .rig
+                    .legs
+                    .iter()
+                    .map(|leg| {
+                        let angle = (3.5 * self.body_motion).to_radians();
+                        let root_motion = 2.0 * leg.root.len() * (angle * 0.5).sin();
+                        let bob = self.body_motion * self.rig.body_length_u * 0.01;
+                        spider_core::brake_reach::ReachModel::new(
+                            leg.root,
+                            self.rig.height,
+                            leg.anatomy,
+                            root_motion,
+                            bob,
+                        )
+                        .map(|model| (leg.name.clone(), model))
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                sim.enable_brake_reach(models, self.rig.com, self.limits.min_reach)?;
+            }
         }
         for leg in &mut sim.legs {
             leg.configure_swing_curve(self.stride.curve_ratio)?;
@@ -372,6 +395,7 @@ impl Probe<'_> {
     }
 
     fn sample(&self, planar: &FrameReport, previous: Option<&Frame3D>) -> Result<Sample> {
+        let _timer = a02_metrics::sample();
         let rig = self.rig;
         let body = self.pose(planar, previous);
         let mut out = Sample {
@@ -821,6 +845,7 @@ fn preview_branch(
     first: &Frame3D,
     mode: PreviewMode,
 ) -> TailPreview {
+    let _timer = a02_metrics::preview();
     let mut sim = candidate.clone();
     let mut motor = candidate_motor.clone();
     let swing_members: Vec<_> = candidate
@@ -866,7 +891,11 @@ fn preview_branch(
             break;
         }
         let expected = sim.tick + 1;
-        let planar = match motor.step(&mut sim, mode.intent()) {
+        let result = {
+            let _timer = a02_metrics::motor();
+            motor.step(&mut sim, mode.intent())
+        };
+        let planar = match result {
             Ok(frame) => frame,
             Err(e) => {
                 preview.failure = Some((expected, format!("{}-motor: {e}", mode.name())));
@@ -1996,6 +2025,9 @@ fn main() -> Result<()> {
                 eprintln!("{name}: {e}");
             }
         }
+    }
+    if std::env::var_os("ARANHAPET_H4_A02").is_some() {
+        a02_metrics::report(File::create(out.join("a02-throughput.tsv"))?)?;
     }
     if failed {
         return Err("H2.4 dynamic screening requires review".into());

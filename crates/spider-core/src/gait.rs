@@ -1,5 +1,6 @@
 //! Marcha tetrápode data-driven, com apoio imutável e transições por grupo.
 use crate::body::{Body, BodyError, BodyLimits};
+use crate::brake_reach::{BrakeReach, ReachModel};
 use crate::geometry::convex_hull;
 use crate::ik::two_bone::TwoBoneSolution;
 use crate::invariants::{
@@ -115,6 +116,7 @@ pub struct Simulation {
     trajectory_hash: u64,
     sequential_recenter: bool,
     hold_on_stop: bool,
+    brake_reach: Option<BrakeReach>,
 }
 
 impl GaitConfig {
@@ -311,6 +313,7 @@ impl Simulation {
             trajectory_hash: FNV_OFFSET,
             sequential_recenter: false,
             hold_on_stop: false,
+            brake_reach: None,
         };
         let initial = sim.make_frame(Vec::new())?;
         if !initial.violations.is_empty() {
@@ -707,8 +710,29 @@ impl Simulation {
         }
 
         // A Stop is not a request to move every foot back to home.
-        // Continue braking and finish airborne swings; keep other anchors.
-        // The same reach, contact and support checks run below.
+        // While the body is braking, release only contacts whose radial
+        // deadline would otherwise be violated. At rest keep the anchors.
+        if holding_stop {
+            let step = match &self.brake_reach {
+                Some(planner) => planner.choose(self, next_tick)?,
+                None => None,
+            };
+            if let Some(step) = step {
+                let leg = &mut self.legs[step.index];
+                leg.set_swing_offset(Vec2::ZERO);
+                leg.mode = LegMode::Swing {
+                    start: step.start,
+                    end: step.end,
+                    elapsed: 0.0,
+                    duration: step.duration,
+                    h_max: step.height,
+                };
+                leg.last_transition_tick = Some(next_tick);
+                leg.transition_count += 1;
+                self.last_group_started = Some(leg.config.group.clone());
+            }
+        }
+        // Preserve historical moving and turning scheduler.
         if !holding_stop && self.active_group().is_none() {
             if let Some(group) = preferred_group.filter(|_| strict_first) {
                 if self
@@ -784,6 +808,21 @@ impl Simulation {
     /// Explicit turn preparation remains a separate neutralization action.
     pub fn enable_rest_hold(&mut self) {
         self.hold_on_stop = true;
+    }
+
+    /// Research-only, configured before the first tick. Clones retain the
+    /// same reach models; the ordinary spatial gates remain authoritative.
+    pub fn enable_brake_reach(
+        &mut self,
+        models: Vec<(String, ReachModel)>,
+        com: Vec2,
+        reserve: f64,
+    ) -> Result<(), String> {
+        if self.tick != 0 || !self.hold_on_stop || !self.sequential_recenter {
+            return Err("brake reach requires fresh rest-hold simulation".into());
+        }
+        self.brake_reach = Some(BrakeReach::new(self, models, com, reserve)?);
+        Ok(())
     }
 
     /// Kinematic completion only. Callers must still validate the spatial
@@ -1422,6 +1461,70 @@ mod tests {
             1.0 / 60.0,
         )
         .expect("configuração de espécie válida")
+    }
+
+    #[test]
+    fn brake_reach_lifts_endangered_anchor_without_recenter_at_rest() {
+        use crate::{biomechanics::Anatomy, vec3::Vec3};
+        let mut sim = simulation();
+        sim.neighbor_pairs.clear();
+        sim.enable_sequential_recenter();
+        sim.enable_rest_hold();
+        let anatomy = Anatomy {
+            lengths: [8.0, 6.0, 65.0, 20.0, 45.0, 30.0, 10.0],
+            radii: [2.0; 7],
+            proximal_bend: 0.2,
+            distal_bend: -0.2,
+        };
+        let models = sim
+            .legs
+            .iter()
+            .map(|leg| {
+                (
+                    leg.config.name.clone(),
+                    ReachModel::new(
+                        Vec3::from_xy(leg.config.hip_local, 0.0),
+                        32.0,
+                        anatomy,
+                        0.0,
+                        0.0,
+                    )
+                    .expect("model"),
+                )
+            })
+            .collect();
+        sim.enable_brake_reach(models, Vec2::ZERO, 8.0)
+            .expect("enable");
+        // Start with anchors unchanged, but the body near posterior reach.
+        sim.body.pos = Vec2::new(30.0, 0.0);
+        sim.body.vel = 60.0;
+        let before: Vec<_> = sim.legs.iter().map(Leg::foot_world).collect();
+        let frame = sim.step(0.0, 0.0).expect("brake tick");
+        assert!(frame.violations.is_empty(), "{:?}", frame.violations);
+        assert!(sim.legs.iter().any(|leg| leg.mode.is_swing()));
+        for (leg, foot) in sim.legs.iter().zip(before) {
+            assert!(leg.foot_world().dist(foot) <= 1e-9);
+        }
+        for _ in 0..120 {
+            if sim.rest_ready() {
+                break;
+            }
+            let frame = sim.step(0.0, 0.0).expect("brake tail");
+            assert!(frame.violations.is_empty(), "{:?}", frame.violations);
+        }
+        assert!(sim.rest_ready());
+        let counts: Vec<_> = sim.legs.iter().map(|leg| leg.transition_count).collect();
+        for _ in 0..60 {
+            let frame = sim.step(0.0, 0.0).expect("hold");
+            assert!(frame.violations.is_empty());
+        }
+        assert_eq!(
+            counts,
+            sim.legs
+                .iter()
+                .map(|leg| leg.transition_count)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
