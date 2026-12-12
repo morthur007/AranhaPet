@@ -631,7 +631,7 @@ impl Simulation {
         let previous: Vec<(Vec2, bool)> = self
             .legs
             .iter()
-            .map(|leg| (leg.foot_world(), leg.mode.is_stance()))
+            .map(|leg| (leg.foot_world(), leg.has_contact()))
             .collect();
 
         self.body
@@ -648,7 +648,23 @@ impl Simulation {
                 h_max,
             } = leg.mode
             {
-                let new_elapsed = elapsed + self.dt;
+                let mut new_elapsed = elapsed + self.dt;
+                // Pending contacts remain anchored until the exact lift-off
+                // sample. Do not skip from stance directly into moving swing.
+                if elapsed < 0.0 && new_elapsed >= -self.dt * 1e-9 {
+                    new_elapsed = 0.0;
+                    push_check(
+                        &mut violations,
+                        check_transition_cooldown(
+                            &leg.config.name,
+                            leg.last_transition_tick,
+                            next_tick,
+                            self.gait.cooldown_ticks,
+                        ),
+                    );
+                    leg.last_transition_tick = Some(next_tick);
+                    leg.transition_count += 1;
+                }
                 if new_elapsed + 1e-12 >= duration {
                     push_check(
                         &mut violations,
@@ -760,7 +776,7 @@ impl Simulation {
         TurnEntry {
             active_group: self.active_group(),
             last_group: self.last_group_started.clone(),
-            stance_count: self.legs.iter().filter(|leg| leg.mode.is_stance()).count(),
+            stance_count: self.legs.iter().filter(|leg| leg.has_contact()).count(),
             max_home_error,
             settled: self.body.vel.abs() <= 1e-8
                 && self.body.omega.abs() <= 1e-8
@@ -966,8 +982,26 @@ impl Simulation {
                     "{name}: limitar o passo a {step_len:.3}px deixou o alvo fora do alcance ({end_reach:.3}px)"
                 ));
             }
-            // smoothstep tem derivada máxima 1,5; a duração precisa respeitar v_max do pé.
-            let speed_limited_duration = 1.5 * step_len / max_foot_speed;
+            // A curve is planned only for translation, never recentering or
+            // pure yaw. Its normal is fixed in world coordinates at lift-off.
+            let curve = if vel_world.len() > 1e-8 {
+                leg.planned_curve(start, end, heading)
+            } else {
+                Vec2::ZERO
+            };
+            // Arc length <= chord + 2*offset; max derivative of the bump
+            // 16*t²*(1-t)² is <3.1. Preserve the original speed bound at zero.
+            if curve.len() > 0.0 && step_len + 2.0 * curve.len() > max_reach + INVARIANT_TOL {
+                return Err(format!("{name}: curved step exceeds length reserve"));
+            }
+            // The two derivative components are perpendicular. Their
+            // Euclidean norm gives a tighter conservative speed bound.
+            let speed_numerator = if curve.len() > 0.0 {
+                (1.5 * step_len).hypot(3.1 * curve.len())
+            } else {
+                1.5 * step_len
+            };
+            let speed_limited_duration = speed_numerator / max_foot_speed;
             let duration = base_duration.max(speed_limited_duration);
             if duration > dur_max + 1e-12 {
                 return Err(format!(
@@ -975,29 +1009,34 @@ impl Simulation {
                 ));
             }
             // Verificação conservadora da deslocação por tick no ponto de maior derivada.
-            if 1.5 * step_len / duration * dt > max_foot_speed * dt + INVARIANT_TOL {
+            if speed_numerator / duration * dt > max_foot_speed * dt + INVARIANT_TOL {
                 return Err(format!(
                     "{name}: configuração não consegue respeitar max_foot_speed"
                 ));
             }
-            plans.push((name.clone(), start, end, duration));
+            // Preserve synchronous recentering. Delay only moving groups.
+            let delay = if moving { leg.swing_delay(dt) } else { 0.0 };
+            plans.push((name.clone(), start, end, duration, curve, delay));
         }
 
-        for (name, start, end, duration) in plans {
+        for (name, start, end, duration, curve, delay) in plans {
             let leg = self
                 .legs
                 .iter_mut()
                 .find(|leg| leg.config.name == name)
                 .ok_or_else(|| format!("pata {name} não encontrada"))?;
+            leg.set_swing_offset(curve);
             leg.mode = LegMode::Swing {
                 start,
                 end,
-                elapsed: 0.0,
+                elapsed: if delay > 0.0 { -delay } else { 0.0 },
                 duration,
                 h_max,
             };
-            leg.last_transition_tick = Some(tick);
-            leg.transition_count += 1;
+            if delay <= 0.0 {
+                leg.last_transition_tick = Some(tick);
+                leg.transition_count += 1;
+            }
         }
         self.last_group_started = Some(group_name.to_string());
         Ok(())
@@ -1044,7 +1083,7 @@ impl Simulation {
                 joint_world: solution.joint,
                 ik_foot_world: solution.foot,
                 foot_world: foot,
-                stance: leg.mode.is_stance(),
+                stance: leg.has_contact(),
                 swing_height: leg.mode.swing_height(),
                 bend: leg.config.bend,
             });

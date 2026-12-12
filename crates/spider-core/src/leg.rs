@@ -91,6 +91,10 @@ pub struct Leg {
     pub last_transition_tick: Option<u64>,
     pub transition_count: u64,
     pub last_ik: Option<TwoBoneSolution>,
+    // Opt-in research path. Zero is the historical straight swing.
+    curve_ratio: f64,
+    curve_offset: Vec2,
+    swing_delay_ticks: u32,
 }
 
 impl Leg {
@@ -105,6 +109,9 @@ impl Leg {
             last_transition_tick: None,
             transition_count: 0,
             last_ik: None,
+            curve_ratio: 0.0,
+            curve_offset: Vec2::ZERO,
+            swing_delay_ticks: 0,
         }
     }
 
@@ -118,9 +125,71 @@ impl Leg {
         body_pos.add(self.config.home_local.rotate(heading))
     }
 
+    /// Opt in before walking, with the foot anchored. Ratio is the peak
+    /// perpendicular excursion divided by chord length. Negative is inward.
+    pub fn configure_swing_curve(&mut self, ratio: f64) -> Result<(), String> {
+        if !self.mode.is_stance() || !(-0.25..=0.25).contains(&ratio) {
+            return Err("invalid swing curve configuration".into());
+        }
+        self.curve_ratio = ratio;
+        self.curve_offset = Vec2::ZERO;
+        Ok(())
+    }
+
+    /// Delay lift-off within a reserved group, while the foot remains anchored.
+    /// This is opt-in and must be configured before motion.
+    pub fn configure_swing_delay(&mut self, ticks: u32) -> Result<(), String> {
+        if !self.mode.is_stance() || ticks > 6 {
+            return Err("invalid swing delay".into());
+        }
+        self.swing_delay_ticks = ticks;
+        Ok(())
+    }
+
+    pub(crate) fn swing_delay(&self, dt: f64) -> f64 {
+        f64::from(self.swing_delay_ticks) * dt
+    }
+
+    /// A reserved swing with negative elapsed time still bears weight.
+    /// The group stays reserved until every scheduled swing has landed.
+    #[must_use]
+    pub fn has_contact(&self) -> bool {
+        self.mode.is_stance()
+            || matches!(self.mode, LegMode::Swing { elapsed, .. } if elapsed < 0.0)
+    }
+
+    pub(crate) fn planned_curve(&self, start: Vec2, end: Vec2, heading: f64) -> Vec2 {
+        if self.curve_ratio.abs() <= 0.0 {
+            return Vec2::ZERO;
+        }
+        let chord = end - start;
+        let normal = Vec2::new(-chord.y, chord.x).normalized_or_zero();
+        let outward = Vec2::new(0.0, self.config.hip_local.y.signum()).rotate(heading);
+        let sign = if normal.dot(outward) < 0.0 { -1.0 } else { 1.0 };
+        normal * (sign * chord.len() * self.curve_ratio)
+    }
+
+    pub(crate) fn set_swing_offset(&mut self, offset: Vec2) {
+        self.curve_offset = offset;
+    }
+
     #[must_use]
     pub fn foot_world(&self) -> Vec2 {
-        self.mode.foot_world()
+        let base = self.mode.foot_world();
+        match self.mode {
+            LegMode::Swing {
+                elapsed, duration, ..
+            } if self.curve_offset.len() > 0.0 => {
+                let t = if duration > 0.0 {
+                    (elapsed / duration).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                // 16 t²(1-t)²: zero endpoint velocity, unit midpoint.
+                base + self.curve_offset * (16.0 * t * t * (1.0 - t) * (1.0 - t))
+            }
+            _ => base,
+        }
     }
 
     #[must_use]

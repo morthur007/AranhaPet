@@ -1,5 +1,5 @@
 //! H2.4: offline sampled dynamic screening. Never admits a production motor.
-//! Fixed neutral body height and yaw only; suspension calibration is H3 work.
+//! H3.1 body pose and H3.2a stride calibration, audited in real and predicted frames.
 use spider_bridge::{
     capability_units::{MotionMeasurement, MotionMeter, MotionUnits},
     compact::constraints,
@@ -131,9 +131,28 @@ const TRIALS: [GaitTrial; 9] = [
         first_b: true,
         swing_max: Some(0.18),
         forecast: true,
-        ..BASELINE
     },
 ];
+
+/// H3.2a opt-in; the H3.1 control retains the exact original scheduler.
+#[derive(Clone, Copy)]
+struct StrideTrial {
+    id: &'static str,
+    lookahead: Option<f64>,
+    extra_threshold: f64,
+    curve_ratio: f64,
+    swing_max: Option<f64>,
+    phase_ticks: u32,
+}
+
+const STRIDE_CONTROL: StrideTrial = StrideTrial {
+    id: "control-h31",
+    lookahead: None,
+    extra_threshold: 0.0,
+    curve_ratio: 0.0,
+    swing_max: None,
+    phase_ticks: 0,
+};
 
 #[derive(Clone, Copy)]
 struct Probe<'a> {
@@ -144,6 +163,8 @@ struct Probe<'a> {
     accel: f64,
     yaw: f64,
     trial: GaitTrial,
+    body_motion: f64,
+    stride: StrideTrial,
 }
 
 struct Sample {
@@ -165,7 +186,77 @@ fn divide(p: Vec3, r: Vec3) -> Vec3 {
     Vec3::new(p.x / r.x, p.y / r.y, p.z / r.z)
 }
 
+// H3.1 engineering hypotheses, not species measurements. A first-order
+// response to actual swing lift; no clock-driven decorative oscillation.
+// All state needed for preview is in the previous validated body pose.
+fn relax(old: f64, target: f64) -> f64 {
+    let next = old + (target - old) * (1.0 - (-DT / 0.08).exp());
+    if (next - target).abs() < 1e-8 {
+        target
+    } else {
+        next
+    }
+}
+
+fn inverse_body(body: BodyPose3D, point: Vec3) -> Vec3 {
+    (point - body.origin)
+        .rotate(0.0, 0.0, -body.yaw)
+        .rotate(0.0, -body.pitch, 0.0)
+        .rotate(-body.roll, 0.0, 0.0)
+}
+
+fn body_floor(body: BodyPose3D, center: Vec3, radii: Vec3) -> f64 {
+    let up = inverse_body(body, body.origin + Vec3::UP);
+    let extent = Vec3::new(up.x * radii.x, up.y * radii.y, up.z * radii.z).len();
+    body.transform(center).z - extent
+}
+
 impl Probe<'_> {
+    fn pose(&self, planar: &FrameReport, previous: Option<&Frame3D>) -> BodyPose3D {
+        let mut body = BodyPose3D {
+            origin: Vec3::from_xy(planar.body.pos, self.rig.height),
+            yaw: planar.body.heading,
+            pitch: 0.0,
+            roll: 0.0,
+            abdomen_pitch: 0.0,
+            abdomen_yaw: 0.0,
+        };
+        if self.body_motion <= 0.0 {
+            return body;
+        }
+        let lift = planar
+            .legs
+            .iter()
+            .filter(|leg| !leg.stance)
+            .map(|leg| leg.swing_height)
+            .sum::<f64>();
+        let h_max = self.template.loaded().gait.gait.h_max;
+        let activity = (lift / (4.0 * h_max)).clamp(0.0, 1.0);
+        let group_sign = match planar.active_group.as_deref() {
+            Some("A") => 1.0,
+            Some("B") => -1.0,
+            _ => 0.0,
+        };
+        let gain = self.body_motion * activity;
+        let target_z = self.rig.height + gain * self.rig.body_length_u * 0.01;
+        let target_roll = gain * group_sign * 2.0_f64.to_radians();
+        // Pitch and roll hypotheses are deliberately bounded. Roll reverses
+        // with alternating support groups; pitch follows transfer activity.
+        let target_pitch = gain * 1.5_f64.to_radians();
+        if let Some(prior) = previous {
+            body.origin.z = relax(prior.body.origin.z, target_z);
+            body.roll = relax(prior.body.roll, target_roll);
+            body.pitch = relax(prior.body.pitch, target_pitch);
+        }
+        body
+    }
+
+    fn pose_settled(&self, body: BodyPose3D) -> bool {
+        (body.origin.z - self.rig.height).abs() <= 1e-8
+            && body.pitch.abs() <= 1e-8
+            && body.roll.abs() <= 1e-8
+    }
+
     fn simulation(&self) -> Result<(Simulation, MotorController)> {
         let mut config = self.template.loaded().gait.clone();
         config.legs = self.rig.legs.iter().map(|l| l.planar.clone()).collect();
@@ -183,10 +274,16 @@ impl Probe<'_> {
                 };
             }
         }
+        if let Some(lookahead) = self.stride.lookahead {
+            config.gait.foot_lookahead = lookahead;
+        }
+        for leg in &mut config.legs {
+            leg.step_threshold += self.stride.extra_threshold;
+        }
         if self.trial.first_b {
             config.gait.groups.sort_by_key(|g| g.name != "B");
         }
-        if let Some(max) = self.trial.swing_max {
+        if let Some(max) = self.stride.swing_max.or(self.trial.swing_max) {
             config.gait.swing_dur_max = max;
         }
         config.body_contour = BodyContour {
@@ -196,7 +293,7 @@ impl Probe<'_> {
         // All unlisted scheduler parameters remain unchanged at reference L.
         // Body acceleration and turn cap come from the H2.3 hypotheses.
         let nav = &self.template.loaded().nav;
-        let sim = Simulation::new(
+        let mut sim = Simulation::new(
             Body::new(Vec2::ZERO, 0.0),
             BodyLimits {
                 max_accel: self.accel,
@@ -205,6 +302,18 @@ impl Probe<'_> {
             config,
             DT,
         )?;
+        for leg in &mut sim.legs {
+            leg.configure_swing_curve(self.stride.curve_ratio)?;
+            // One leg of each pair per group; forward wave 4-3-1-2.
+            let rank = match leg.config.name.as_bytes().last() {
+                Some(b'4') => 0,
+                Some(b'3') => 1,
+                Some(b'1') => 2,
+                Some(b'2') => 3,
+                _ => return Err("unknown anatomical leg pair".into()),
+            };
+            leg.configure_swing_delay(rank * self.stride.phase_ticks)?;
+        }
         let mut motor_config = nav.motor.clone().ok_or("missing motor config")?;
         motor_config.max_stationary_omega = self.yaw.min(motor_config.max_stationary_omega);
         let motor = MotorController::new(motor_config, &sim)?;
@@ -213,14 +322,7 @@ impl Probe<'_> {
 
     fn sample(&self, planar: &FrameReport, previous: Option<&Frame3D>) -> Result<Sample> {
         let rig = self.rig;
-        let body = BodyPose3D {
-            origin: Vec3::from_xy(planar.body.pos, rig.height),
-            yaw: planar.body.heading,
-            pitch: 0.0,
-            roll: 0.0,
-            abdomen_pitch: 0.0,
-            abdomen_yaw: 0.0,
-        };
+        let body = self.pose(planar, previous);
         let mut out = Sample {
             frame: Frame3D {
                 tick: planar.tick,
@@ -372,8 +474,8 @@ impl Probe<'_> {
                     .push(format!("3d-joint: {} joint bounds", leg.name));
             }
             for (k, pair) in g.joints.windows(2).enumerate() {
-                let a = (pair[0] - body.origin).rotate(0.0, 0.0, -body.yaw);
-                let b = (pair[1] - body.origin).rotate(0.0, 0.0, -body.yaw);
+                let a = inverse_body(body, pair[0]);
+                let b = inverse_body(body, pair[1]);
                 let r = leg.anatomy.radii[k];
                 let pr = rig.prosoma.radii;
                 let start = divide(a, pr);
@@ -438,7 +540,7 @@ impl Probe<'_> {
             .filter(|p| p.stance)
             .map(|p| p.target.xy())
             .collect::<Vec<_>>();
-        let com = body.origin.xy() + rig.com.rotate(body.yaw);
+        let com = body.transform(Vec3::from_xy(rig.com, 0.0)).xy();
         let hull = convex_hull(&contacts);
         if contacts.len() < 4 || !point_in_convex_polygon(com, &hull, EPS) {
             out.errors
@@ -460,10 +562,23 @@ impl Probe<'_> {
         {
             out.errors.push("planar-domain: body outside world".into());
         }
-        if rig.height - rig.prosoma.radii.z <= EPS
-            || rig.height + rig.abdomen.center.z - rig.abdomen.radii.z <= EPS
-        {
-            out.errors.push("3d-leg-body: body floor".into());
+        for ellipsoid in [rig.prosoma, rig.abdomen] {
+            let floor = body_floor(body, ellipsoid.center, ellipsoid.radii);
+            if !floor.is_finite() || floor <= EPS {
+                out.errors.push(format!("3d-leg-body: body floor {floor}"));
+            }
+            let radius = ellipsoid
+                .radii
+                .x
+                .max(ellipsoid.radii.y)
+                .max(ellipsoid.radii.z);
+            if !self
+                .world
+                .contains_disk(body.transform(ellipsoid.center).xy(), radius)
+            {
+                out.errors
+                    .push("planar-domain: rotated body outside world".into());
+            }
         }
         if out.frame.max_foot_speed > self.template.loaded().gait.gait.max_foot_speed + EPS {
             out.errors
@@ -518,6 +633,8 @@ fn record(
         clean(&format!("{intent:?}")),
         clean(&sample.errors.join(" | "))
     )?;
+    let pose = sample.frame.body;
+    writeln!(out, "T\t{}\t{}\t{}", pose.origin.z, pose.pitch, pose.roll)?;
     for (leg, shown) in rig.legs.iter().zip(&sample.diagnostic) {
         let valid = sample
             .frame
@@ -668,8 +785,14 @@ fn preview_branch(
     };
     for i in 0..=MAX_STOP_TICKS {
         let entry = sim.turn_entry();
+        let body = preview
+            .frames
+            .last()
+            .map_or(first.body, |(_, s, _)| s.frame.body);
         let done = match mode {
-            PreviewMode::Stop => motor.phase() == MotorPhase::Walking && entry.settled,
+            PreviewMode::Stop => {
+                motor.phase() == MotorPhase::Walking && entry.settled && probe.pose_settled(body)
+            }
             PreviewMode::Swing { remaining, .. } => {
                 i as u64 >= remaining
                     || swing_members.iter().all(|(name, count)| {
@@ -779,6 +902,13 @@ struct RunEvidence {
     min_reach: Option<f64>,
     min_l4_reach: Option<f64>,
     min_preview_reach: Option<f64>,
+    max_bob_u: f64,
+    max_pitch_deg: f64,
+    max_roll_deg: f64,
+    // Minimum of the eight per-leg peak lateral deviations, measured only
+    // on accepted translation frames while the requested movement is active.
+    min_curve_bl: f64,
+    max_curve_bl: f64,
 }
 
 fn run(
@@ -805,6 +935,9 @@ fn run(
     }
     let mut meter = MotionMeter::new(probe.rig.body_length_u, DT, &start)?;
     let mut yaw_travel = 0.0;
+    let mut max_bob_u = 0.0_f64;
+    let mut max_pitch_deg = 0.0_f64;
+    let mut max_roll_deg = 0.0_f64;
     let mut min_reach = prior.frame.min_reach_margin;
     let mut min_l4_reach = prior
         .frame
@@ -814,6 +947,7 @@ fn run(
         .and_then(|l| l.geometry.as_ref().ok())
         .map(|g| g.reach_margin);
     let mut min_preview_reach = None;
+    let mut curve_peaks = [0.0_f64; 8];
     // Each scenario is independent. No fallback, no reduced action and no
     // partial commit: the exact requested tick and full Stop tail must pass.
     for i in 0..scenario.ticks + 300 {
@@ -945,6 +1079,22 @@ fn run(
         {
             minimum(&mut min_l4_reach, g.reach_margin);
         }
+        if matches!(intent, MotorIntent::Walk { v, .. } if v > 0.0) {
+            for (peak, leg) in curve_peaks.iter_mut().zip(&candidate.legs) {
+                if let spider_core::LegMode::Swing { start, end, .. } = leg.mode {
+                    let chord = end - start;
+                    let length = chord.len();
+                    if length > EPS {
+                        let deviation = chord.cross(leg.foot_world() - start).abs() / length;
+                        *peak = (*peak).max(deviation / probe.rig.body_length_u);
+                    }
+                }
+            }
+        }
+        let body = next.frame.body;
+        max_bob_u = max_bob_u.max((body.origin.z - probe.rig.height).abs());
+        max_pitch_deg = max_pitch_deg.max(body.pitch.to_degrees().abs());
+        max_roll_deg = max_roll_deg.max(body.roll.to_degrees().abs());
         yaw_travel += planar.body.omega * DT;
         sim = candidate;
         motor = candidate_motor;
@@ -954,6 +1104,7 @@ fn run(
             && sim.body.omega.abs() < 1e-8
             && motor.phase() == MotorPhase::Walking
             && sim.turn_entry().settled
+            && probe.pose_settled(prior.frame.body)
         {
             let m = meter.measurement()?;
             let steps: u64 = m.legs.iter().map(|l| l.touchdowns).sum();
@@ -966,7 +1117,14 @@ fn run(
                     yaw_travel * omega.signum() >= omega.abs() * scenario.ticks as f64 * DT * 0.75
                         && steps > 0
                 }
-                MotorIntent::Stop => m.travel_bl <= EPS && yaw_travel.abs() <= EPS && steps == 0,
+                MotorIntent::Stop => {
+                    m.travel_bl <= EPS
+                        && yaw_travel.abs() <= EPS
+                        && steps == 0
+                        && max_bob_u <= EPS
+                        && max_pitch_deg <= EPS
+                        && max_roll_deg <= EPS
+                }
             };
             println!(
                 "{} {}: {m:?} yaw_rad={yaw_travel} hash={:016x}",
@@ -974,7 +1132,10 @@ fn run(
                 scenario.name,
                 sim.trajectory_hash()
             );
-            if !performed {
+            let active_pose = probe.body_motion <= 0.0
+                || !matches!(scenario.intent, MotorIntent::Walk { .. })
+                || (max_bob_u > EPS && max_roll_deg > EPS && max_pitch_deg > EPS);
+            if !performed || !active_pose {
                 return Err(
                     format!("insufficient intended motion: {m:?}, yaw_rad={yaw_travel}").into(),
                 );
@@ -984,6 +1145,11 @@ fn run(
                 min_reach,
                 min_l4_reach,
                 min_preview_reach,
+                max_bob_u,
+                max_pitch_deg,
+                max_roll_deg,
+                min_curve_bl: curve_peaks.iter().copied().fold(f64::INFINITY, f64::min),
+                max_curve_bl: curve_peaks.iter().copied().fold(0.0, f64::max),
             });
         }
     }
@@ -1014,7 +1180,7 @@ fn rig_metadata(out: &Path, rig: &ResearchRig) -> Result<()> {
     Ok(())
 }
 
-fn species(root: &Path, out: &Path, name: &str) -> Result<bool> {
+fn species(root: &Path, out: &Path, name: &str, h3: bool, h32: bool, wave: bool) -> Result<bool> {
     let out = out.join(name);
     fs::create_dir_all(&out)?;
     let morph = Morphology::load(&root.join(format!("species/morphology/{name}.ron")))?;
@@ -1043,6 +1209,8 @@ fn species(root: &Path, out: &Path, name: &str) -> Result<bool> {
         accel: walk.acceleration.min(walk.braking),
         yaw: ground.stationary_yaw_rad_s,
         trial: BASELINE,
+        body_motion: 0.0,
+        stride: STRIDE_CONTROL,
     };
     let scenarios = [
         Scenario {
@@ -1077,6 +1245,20 @@ fn species(root: &Path, out: &Path, name: &str) -> Result<bool> {
             ticks: 360,
         },
     ];
+    if h3 {
+        let mut scenarios = scenarios;
+        scenarios[0].ticks = 1800;
+        let trial = if name == SPECIES[0] {
+            TRIALS[3]
+        } else {
+            BASELINE
+        };
+        let probe = Probe { trial, ..probe };
+        if h32 {
+            return stride_trials(&probe, &out, &scenarios, name, wave);
+        }
+        return body_motion_trials(&probe, &out, &scenarios);
+    }
     if name != SPECIES[0] {
         return Ok(run_trial(&probe, &out, &scenarios)?.passed == scenarios.len());
     }
@@ -1148,6 +1330,370 @@ fn species(root: &Path, out: &Path, name: &str) -> Result<bool> {
     Ok(best.is_some())
 }
 
+// Preserve the R3 gait while comparing only body pose amplitude. All trials
+// have the same requested speed; no silent fallback inside a run.
+fn body_motion_trials(probe: &Probe<'_>, out: &Path, scenarios: &[Scenario]) -> Result<bool> {
+    let directory = out.join("motion-calibration");
+    fs::create_dir_all(&directory)?;
+    let mut table = BufWriter::new(File::create(directory.join("summary.tsv"))?);
+    writeln!(table, "variant\tgain\tpassed\ttotal\twalk_stride_bl\twalk_peak_bl_s\twalk_min_reach_u\twalk_bob_u\twalk_pitch_deg\twalk_roll_deg")?;
+    let mut control = false;
+    let mut selected = None;
+    for (name, gain) in [("rigid", 0.0), ("soft", 0.5), ("expressive", 1.0)] {
+        let path = directory.join(name);
+        fs::create_dir_all(&path)?;
+        let variant = Probe {
+            body_motion: gain,
+            ..*probe
+        };
+        let evidence = run_trial(&variant, &path, scenarios)?;
+        let passed = evidence.passed == scenarios.len();
+        if gain <= 0.0 {
+            control = passed;
+        } else if passed && selected.is_none() {
+            // Prefer the lower amplitude among passing candidates; visual
+            // preference is not inferred from the numerical safety gate.
+            selected = Some(name);
+        }
+        writeln!(
+            table,
+            "{name}\t{gain}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            evidence.passed,
+            scenarios.len(),
+            opt(evidence.walk_stride),
+            opt(evidence.walk_peak),
+            opt(evidence.walk_reach),
+            opt(evidence.walk_bob),
+            opt(evidence.walk_pitch),
+            opt(evidence.walk_roll)
+        )?;
+        table.flush()?;
+    }
+    let accepted = control && selected.is_some();
+    let shown = selected.filter(|_| accepted).unwrap_or("rigid");
+    fs::write(
+        directory.join("selected.txt"),
+        if accepted { shown } else { "NONE" },
+    )?;
+    for entry in fs::read_dir(directory.join(shown))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), out.join(entry.file_name()))?;
+        }
+    }
+    println!(
+        "{} H3.1 control={control} selected={selected:?}",
+        probe.rig.scientific_name
+    );
+    Ok(accepted)
+}
+
+// All parameters below are engineering candidates, not biological joint data.
+// The curve-only and straight-long ablations isolate the two mechanisms.
+fn stride_trials(
+    probe: &Probe<'_>,
+    out: &Path,
+    scenarios: &[Scenario],
+    name: &str,
+    wave: bool,
+) -> Result<bool> {
+    let directory = out.join("stride-calibration");
+    fs::create_dir_all(&directory)?;
+    let target: f64 = match name {
+        "phidippus_regius" => 0.20,
+        "trochosa_ruricola" => 0.18,
+        "latrodectus_occidentalis" => 0.16,
+        _ => return Err("unknown stride calibration species".into()),
+    };
+    let extra = if name == SPECIES[0] { 0.0 } else { 4.0 };
+    let quick = if name == SPECIES[0] { 0.18 } else { 0.20 };
+    let original_trials = [
+        STRIDE_CONTROL,
+        StrideTrial {
+            id: "curve-only",
+            curve_ratio: 0.10,
+            ..STRIDE_CONTROL
+        },
+        StrideTrial {
+            id: "long-straight",
+            lookahead: Some(0.32),
+            extra_threshold: extra,
+            ..STRIDE_CONTROL
+        },
+        StrideTrial {
+            id: "long-curve",
+            lookahead: Some(0.32),
+            extra_threshold: extra,
+            curve_ratio: 0.10,
+            ..STRIDE_CONTROL
+        },
+        StrideTrial {
+            id: "longer-curve",
+            lookahead: Some(0.44),
+            extra_threshold: extra,
+            curve_ratio: 0.15,
+            ..STRIDE_CONTROL
+        },
+        StrideTrial {
+            id: "long-curve-quick",
+            lookahead: Some(0.32),
+            extra_threshold: extra,
+            curve_ratio: 0.10,
+            swing_max: Some(quick),
+            phase_ticks: 0,
+        },
+        StrideTrial {
+            id: "longer-curve-quick",
+            lookahead: Some(0.44),
+            extra_threshold: extra,
+            curve_ratio: 0.15,
+            swing_max: Some(quick),
+            phase_ticks: 0,
+        },
+    ];
+    let control = match name {
+        "phidippus_regius" => StrideTrial {
+            id: "control-h32a",
+            ..original_trials[3]
+        },
+        "trochosa_ruricola" => StrideTrial {
+            id: "control-h32a",
+            ..original_trials[4]
+        },
+        "latrodectus_occidentalis" => StrideTrial {
+            id: "control-h32a",
+            ..original_trials[6]
+        },
+        _ => return Err("unknown wave species".into()),
+    };
+    // Isolate inward swing and timing; then explore a wider workspace.
+    // Longitudinal lookahead is not a prescribed stride length. Measure it.
+    let wave_trials = [
+        control,
+        StrideTrial {
+            id: "inward-control",
+            curve_ratio: -0.15,
+            ..control
+        },
+        StrideTrial {
+            id: "wave-control",
+            phase_ticks: 1,
+            ..control
+        },
+        StrideTrial {
+            id: "inward-wave",
+            curve_ratio: -0.15,
+            phase_ticks: 1,
+            ..control
+        },
+        StrideTrial {
+            id: "wide-52",
+            lookahead: Some(0.52),
+            curve_ratio: -0.18,
+            phase_ticks: 1,
+            ..control
+        },
+        StrideTrial {
+            id: "wide-68",
+            lookahead: Some(0.68),
+            curve_ratio: -0.20,
+            phase_ticks: 1,
+            swing_max: Some(0.20),
+            ..control
+        },
+        StrideTrial {
+            id: "wide-85",
+            lookahead: Some(0.85),
+            extra_threshold: extra + 3.0,
+            curve_ratio: -0.22,
+            phase_ticks: 1,
+            swing_max: Some(0.20),
+        },
+        StrideTrial {
+            id: "wide-100",
+            lookahead: Some(1.0),
+            extra_threshold: extra + 6.0,
+            curve_ratio: -0.25,
+            phase_ticks: 2,
+            swing_max: Some(0.28),
+        },
+        StrideTrial {
+            id: "wide-120",
+            lookahead: Some(1.2),
+            extra_threshold: extra + 6.0,
+            curve_ratio: -0.25,
+            phase_ticks: 1,
+            swing_max: Some(0.30),
+        },
+        // Expanded longitudinal workspace; do not infer actual stride from lookahead.
+        StrideTrial {
+            id: "wide-140",
+            lookahead: Some(1.4),
+            extra_threshold: extra,
+            curve_ratio: -0.25,
+            phase_ticks: 1,
+            swing_max: Some(0.38),
+        },
+        StrideTrial {
+            id: "wide-160",
+            lookahead: Some(1.6),
+            extra_threshold: extra,
+            curve_ratio: -0.25,
+            phase_ticks: 1,
+            swing_max: Some(0.38),
+        },
+        StrideTrial {
+            id: "wide-180",
+            lookahead: Some(1.8),
+            extra_threshold: extra,
+            curve_ratio: -0.25,
+            phase_ticks: 1,
+            swing_max: Some(0.38),
+        },
+        StrideTrial {
+            id: "wide-200",
+            lookahead: Some(2.0),
+            extra_threshold: extra,
+            curve_ratio: -0.25,
+            phase_ticks: 1,
+            swing_max: Some(0.38),
+        },
+        StrideTrial {
+            id: "wide-220",
+            lookahead: Some(2.2),
+            extra_threshold: extra,
+            curve_ratio: -0.25,
+            phase_ticks: 1,
+            swing_max: Some(0.38),
+        },
+        StrideTrial {
+            id: "wide-240",
+            lookahead: Some(2.4),
+            extra_threshold: extra,
+            curve_ratio: -0.25,
+            phase_ticks: 1,
+            swing_max: Some(0.38),
+        },
+        StrideTrial {
+            id: "wide-52-early",
+            lookahead: Some(0.52),
+            extra_threshold: extra - 3.0,
+            curve_ratio: -0.18,
+            phase_ticks: 1,
+            swing_max: Some(0.20),
+        },
+        StrideTrial {
+            id: "wide-85-early",
+            lookahead: Some(0.85),
+            extra_threshold: extra - 3.0,
+            curve_ratio: -0.25,
+            phase_ticks: 1,
+            swing_max: Some(0.20),
+        },
+        StrideTrial {
+            id: "wide-240-early",
+            lookahead: Some(2.4),
+            extra_threshold: extra - 3.0,
+            curve_ratio: -0.25,
+            phase_ticks: 1,
+            swing_max: Some(0.38),
+        },
+    ];
+    let trials = if wave {
+        &wave_trials[..]
+    } else {
+        &original_trials[..]
+    };
+    let control_id = if wave { control.id } else { STRIDE_CONTROL.id };
+    let mut table = BufWriter::new(File::create(directory.join("summary.tsv"))?);
+    writeln!(table, "variant\tlookahead_s\textra_threshold_u\tcurve_ratio\tswing_max_s\tpassed\ttotal\twalk_stride_bl\twalk_peak_bl_s\twalk_min_reach_u\twalk_min_preview_reach_u\tmin_per_leg_peak_curve_bl\tmax_curve_bl\ttarget_bl\tqualified\tphase_ticks")?;
+    let mut control_stride = None;
+    let mut selected: Option<(&str, f64)> = None;
+    for &stride in trials {
+        let path = directory.join(stride.id);
+        fs::create_dir_all(&path)?;
+        let is_control = stride.id == control_id;
+        let mut trial = probe.trial;
+        if wave || !is_control {
+            trial.forecast = true;
+        }
+        let variant = Probe {
+            stride,
+            trial,
+            body_motion: 0.5,
+            ..*probe
+        };
+        // Pure yaw has a separate, already admissible H3.2a configuration.
+        // No runtime fallback: each scenario starts with its declared profile.
+        let evidence =
+            run_trial_with_turn_control(&variant, &path, scenarios, wave.then_some(control))?;
+        let passed = evidence.passed == scenarios.len();
+        if is_control && passed {
+            control_stride = evidence.walk_stride;
+        }
+        let target: f64 = if wave {
+            control_stride.map_or(target, |base: f64| target.max(1.2 * base))
+        } else {
+            target
+        };
+        let qualified = !is_control
+            && (if wave {
+                stride.curve_ratio < 0.0 && stride.phase_ticks > 0
+            } else {
+                stride.curve_ratio > 0.0
+            })
+            && passed
+            && evidence.walk_curve_min.is_some_and(|v| v >= 0.003)
+            && control_stride
+                .zip(evidence.walk_stride)
+                .is_some_and(|(base, actual)| actual >= target && actual >= 1.10 * base);
+        if let Some(score) = evidence
+            .walk_stride
+            .filter(|score| qualified && selected.is_none_or(|(_, best)| *score > best))
+        {
+            selected = Some((stride.id, score));
+        }
+        let gait = &probe.template.loaded().gait.gait;
+        writeln!(
+            table,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            stride.id,
+            stride.lookahead.unwrap_or(gait.foot_lookahead),
+            stride.extra_threshold,
+            stride.curve_ratio,
+            stride
+                .swing_max
+                .or(trial.swing_max)
+                .unwrap_or(gait.swing_dur_max),
+            evidence.passed,
+            scenarios.len(),
+            opt(evidence.walk_stride),
+            opt(evidence.walk_peak),
+            opt(evidence.walk_reach),
+            opt(evidence.walk_preview_reach),
+            opt(evidence.walk_curve_min),
+            opt(evidence.walk_curve_max),
+            target,
+            qualified,
+            stride.phase_ticks
+        )?;
+        table.flush()?;
+    }
+    let shown = selected.map_or(control_id, |(id, _)| id);
+    fs::write(
+        directory.join("selected.txt"),
+        selected.map_or("NONE", |(id, _)| id),
+    )?;
+    for entry in fs::read_dir(directory.join(shown))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), out.join(entry.file_name()))?;
+        }
+    }
+    println!("{name} stride wave={wave} control={control_stride:?} target={target} selected={selected:?}");
+    Ok(selected.is_some())
+}
+
 #[derive(Default)]
 struct TrialEvidence {
     passed: usize,
@@ -1156,9 +1702,23 @@ struct TrialEvidence {
     walk_reach: Option<f64>,
     walk_l4_reach: Option<f64>,
     walk_preview_reach: Option<f64>,
+    walk_bob: Option<f64>,
+    walk_pitch: Option<f64>,
+    walk_roll: Option<f64>,
+    walk_curve_min: Option<f64>,
+    walk_curve_max: Option<f64>,
 }
 
 fn run_trial(probe: &Probe<'_>, out: &Path, scenarios: &[Scenario]) -> Result<TrialEvidence> {
+    run_trial_with_turn_control(probe, out, scenarios, None)
+}
+
+fn run_trial_with_turn_control(
+    probe: &Probe<'_>,
+    out: &Path,
+    scenarios: &[Scenario],
+    turn_control: Option<StrideTrial>,
+) -> Result<TrialEvidence> {
     rig_metadata(out, probe.rig)?;
     fs::write(
         out.join("gait-trial.txt"),
@@ -1172,14 +1732,50 @@ fn run_trial(probe: &Probe<'_>, out: &Path, scenarios: &[Scenario]) -> Result<Tr
             probe.trial.forecast,
         ),
     )?;
+    fs::write(
+        out.join("body-motion.txt"),
+        format!("gain={}\n", probe.body_motion),
+    )?;
+    fs::write(
+        out.join("stride-trial.txt"),
+        format!(
+            "{}\nlookahead={:?}\nextra_threshold={}\ncurve_ratio={}\nswing_max={:?}\nphase_ticks={}\n",
+            probe.stride.id,
+            probe.stride.lookahead,
+            probe.stride.extra_threshold,
+            probe.stride.curve_ratio,
+            probe.stride.swing_max,
+            probe.stride.phase_ticks
+        ),
+    )?;
+    if let Some(control) = turn_control {
+        fs::write(
+            out.join("turn-stride-trial.txt"),
+            format!(
+                "{}\nlookahead={:?}\nextra_threshold={}\ncurve_ratio={}\nswing_max={:?}\nphase_ticks={}\n",
+                control.id,
+                control.lookahead,
+                control.extra_threshold,
+                control.curve_ratio,
+                control.swing_max,
+                control.phase_ticks
+            ),
+        )?;
+    }
     let mut evidence = TrialEvidence::default();
     for &scenario in scenarios {
+        let scenario_probe = Probe {
+            stride: turn_control
+                .filter(|_| matches!(scenario.intent, MotorIntent::Turn { .. }))
+                .unwrap_or(probe.stride),
+            ..*probe
+        };
         let mut trace = BufWriter::new(File::create(out.join(format!("{}.tsv", scenario.name)))?);
         let tail_path = out.join(format!("{}-stop-tail.tsv", scenario.name));
         let swing_path = out.join(format!("{}-swing-tail.tsv", scenario.name));
         let mut tail = BufWriter::new(File::create(&tail_path)?);
         let mut swing = BufWriter::new(File::create(&swing_path)?);
-        let result = run(probe, scenario, &mut trace, &mut tail, &mut swing);
+        let result = run(&scenario_probe, scenario, &mut trace, &mut tail, &mut swing);
         tail.flush()?;
         swing.flush()?;
         drop(tail);
@@ -1203,6 +1799,28 @@ fn run_trial(probe: &Probe<'_>, out: &Path, scenarios: &[Scenario]) -> Result<Tr
                     evidence.walk_reach = result.min_reach;
                     evidence.walk_l4_reach = result.min_l4_reach;
                     evidence.walk_preview_reach = result.min_preview_reach;
+                    evidence.walk_bob = Some(result.max_bob_u);
+                    evidence.walk_pitch = Some(result.max_pitch_deg);
+                    evidence.walk_roll = Some(result.max_roll_deg);
+                    evidence.walk_curve_min = Some(result.min_curve_bl);
+                    evidence.walk_curve_max = Some(result.max_curve_bl);
+                    let mut per_leg = BufWriter::new(File::create(out.join("walk-strides.tsv"))?);
+                    writeln!(
+                        per_leg,
+                        "leg\ttouchdowns\tmean_stride_bl\tcadence_hz\tstance_fraction"
+                    )?;
+                    for leg in &m.legs {
+                        writeln!(
+                            per_leg,
+                            "{}\t{}\t{}\t{}\t{}",
+                            leg.name,
+                            leg.touchdowns,
+                            opt(leg.mean_stride_bl),
+                            leg.cadence_hz,
+                            leg.stance_fraction
+                        )?;
+                    }
+                    per_leg.flush()?;
                 }
                 ("PASS", String::new())
             }
@@ -1222,12 +1840,16 @@ fn main() -> Result<()> {
     let out = std::env::args_os()
         .nth(1)
         .ok_or("usage: research_motion_probe OUT")?;
+    let mode = std::env::args_os().nth(2);
+    let wave = mode.as_ref().is_some_and(|arg| arg == "--h32b");
+    let h32 = wave || mode.as_ref().is_some_and(|arg| arg == "--h32");
+    let h3 = h32 || mode.as_ref().is_some_and(|arg| arg == "--h3");
     let out = Path::new(&out);
     fs::create_dir_all(out)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut failed = false;
     for name in SPECIES {
-        match species(&root, out, name) {
+        match species(&root, out, name, h3, h32, wave) {
             Ok(pass) => failed |= !pass,
             Err(e) => {
                 failed = true;
@@ -1264,6 +1886,8 @@ mod tests {
             accel: 147.6,
             yaw: 0.3,
             trial: BASELINE,
+            body_motion: 0.0,
+            stride: STRIDE_CONTROL,
             world: ContinuousWorld::new(
                 Rect::new(Vec2::new(-3000.0, -3000.0), Vec2::new(3000.0, 3000.0))?,
                 ScreenEnvelope::new(rig.r_max, rig.body_extent, 10.0)?,
@@ -1274,6 +1898,144 @@ mod tests {
         let good = probe.sample(&initial, None)?;
         assert!(good.errors.is_empty(), "{:?}", good.errors);
         assert_eq!(good.frame.legs.len(), 8);
+        // Independent scheduler exercise: the curved trajectory is the actual
+        // foot target, not an offset added by the renderer or the spatial IK.
+        let curved = Probe {
+            stride: StrideTrial {
+                curve_ratio: 0.10,
+                ..STRIDE_CONTROL
+            },
+            trial: TRIALS[3],
+            ..probe
+        };
+        let (mut curve_sim, mut curve_motor) = curved.simulation()?;
+        let (mut straight_sim, mut straight_motor) = Probe {
+            trial: TRIALS[3],
+            ..probe
+        }
+        .simulation()?;
+        let request = MotorIntent::Walk {
+            v: 44.28,
+            omega: 0.0,
+        };
+        let mut observed = false;
+        for _ in 0..80 {
+            let frame = curve_motor.step(&mut curve_sim, request)?;
+            let straight = straight_motor.step(&mut straight_sim, request)?;
+            assert_eq!(frame.tick, straight.tick);
+            for leg in &curve_sim.legs {
+                let report = frame
+                    .legs
+                    .iter()
+                    .find(|p| p.name == leg.config.name)
+                    .ok_or("missing curved foot")?;
+                assert!(report.foot_world.dist(leg.foot_world()) < EPS);
+                if let spider_core::LegMode::Swing {
+                    start,
+                    end,
+                    elapsed,
+                    duration,
+                    ..
+                } = leg.mode
+                {
+                    let chord = end - start;
+                    if chord.len() > EPS && elapsed > 0.0 && elapsed < duration {
+                        let t = elapsed / duration;
+                        let expected = 0.10 * chord.len() * 16.0 * t * t * (1.0 - t) * (1.0 - t);
+                        let deviation = chord.cross(report.foot_world - start).abs() / chord.len();
+                        assert!((deviation - expected).abs() < EPS);
+                        let straight_leg = straight
+                            .legs
+                            .iter()
+                            .find(|p| p.name == leg.config.name)
+                            .ok_or("missing straight foot")?;
+                        assert!(straight_leg.foot_world.dist(leg.mode.foot_world()) < EPS);
+                        observed |= deviation > 0.1;
+                    }
+                } else {
+                    assert!(report.foot_world.dist(leg.mode.foot_world()) < EPS);
+                }
+            }
+            if observed {
+                break;
+            }
+        }
+        assert!(observed, "no real curved swing sampled");
+        let staggered = Probe {
+            stride: StrideTrial {
+                curve_ratio: -0.15,
+                phase_ticks: 1,
+                ..STRIDE_CONTROL
+            },
+            trial: TRIALS[3],
+            ..probe
+        };
+        let (mut wave_sim, mut wave_motor) = staggered.simulation()?;
+        let mut last = wave_sim.initial_frame()?;
+        let mut lift = Vec::new();
+        let mut pending_seen = false;
+        let mut inward_seen = false;
+        for _ in 0..80 {
+            let frame = wave_motor.step(&mut wave_sim, request)?;
+            for (old, leg) in last.legs.iter().zip(&frame.legs) {
+                if old.stance {
+                    assert!(old.foot_world.dist(leg.foot_world) < EPS);
+                    if !leg.stance {
+                        lift.push((leg.name.clone(), frame.tick));
+                    }
+                }
+            }
+            assert!(frame.legs.iter().filter(|l| l.stance).count() >= 4);
+            for (leg, pose) in wave_sim.legs.iter().zip(&frame.legs) {
+                assert_eq!(leg.has_contact(), pose.stance);
+                if let spider_core::LegMode::Swing { elapsed, .. } = leg.mode {
+                    if elapsed < 0.0 {
+                        assert!(pose.stance && pose.swing_height.abs() < EPS);
+                        pending_seen = true;
+                    } else {
+                        let outward = Vec2::new(0.0, leg.config.hip_local.y.signum());
+                        let deviation = leg.foot_world() - leg.mode.foot_world();
+                        inward_seen |= deviation.dot(outward) < -EPS;
+                    }
+                }
+            }
+            last = frame;
+            if lift.len() >= 4 {
+                break;
+            }
+        }
+        assert_eq!(lift.len(), 4);
+        assert!(pending_seen && inward_seen);
+        let expected = [b'4', b'3', b'1', b'2'];
+        for (i, (name, tick)) in lift.iter().enumerate() {
+            assert_eq!(name.as_bytes().last(), Some(&expected[i]));
+            assert_eq!(*tick, lift[0].1 + i as u64);
+        }
+        let dynamic = Probe {
+            body_motion: 1.0,
+            ..probe
+        };
+        let mut idle_pose = good.frame.clone();
+        for _ in 0..1800 {
+            idle_pose.body = dynamic.pose(&initial, Some(&idle_pose));
+            assert_eq!(idle_pose.body, good.frame.body);
+        }
+        let mut synthetic = initial.clone();
+        synthetic.active_group = Some("A".into());
+        for l in synthetic.legs.iter_mut().take(4) {
+            l.stance = false;
+            l.swing_height = 9.0;
+        }
+        let active = dynamic.pose(&synthetic, Some(&idle_pose));
+        assert!(active.origin.z > rig.height && active.roll > 0.0 && active.pitch > 0.0);
+        assert_eq!(active, dynamic.pose(&synthetic, Some(&idle_pose)));
+        let transformed = active.transform(Vec3::new(4.0, -7.0, 3.0));
+        assert!(inverse_body(active, transformed).dist(Vec3::new(4.0, -7.0, 3.0)) < EPS);
+        idle_pose.body = active;
+        for _ in 0..240 {
+            idle_pose.body = dynamic.pose(&initial, Some(&idle_pose));
+        }
+        assert!(dynamic.pose_settled(idle_pose.body));
         let mut bad = initial.clone();
         bad.tick += 1;
         bad.legs[0].foot_world = Vec2::new(2000.0, 2000.0);
@@ -1318,6 +2080,8 @@ mod tests {
             accel: 147.6,
             yaw: 0.3,
             trial: BASELINE,
+            body_motion: 0.0,
+            stride: STRIDE_CONTROL,
             world: ContinuousWorld::new(
                 Rect::new(Vec2::new(-3000.0, -3000.0), Vec2::new(3000.0, 3000.0))?,
                 ScreenEnvelope::new(rig.r_max, rig.body_extent, 10.0)?,
