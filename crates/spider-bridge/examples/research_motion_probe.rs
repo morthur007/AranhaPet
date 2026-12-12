@@ -181,7 +181,7 @@ struct Probe<'a> {
 
 /// Explicit research-only timing/rate hypothesis. Never set by production
 /// or the historical A5 runner. Geometry and angle bounds stay unchanged.
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct A5SpeedProfile {
     rate_factor: f64,
     swing_min_s: f64,

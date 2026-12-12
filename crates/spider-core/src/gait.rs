@@ -920,6 +920,76 @@ impl Simulation {
         Ok(())
     }
 
+    /// A6: interpolate a fresh, validated preset into future walk events.
+    /// The caller must audit the speculative next tick, its full swing and
+    /// Stop before committing this configuration to a moving simulation.
+    /// Existing contacts, pending/airborne paths and the distance clock's
+    /// traveled distance are untouched. A new cycle length rescales only
+    /// the remaining distance to the next (not yet reserved) group slot.
+    pub fn blend_walk_from(&mut self, target: &Self, alpha: f64) -> Result<(), String> {
+        if !(0.0..=1.0).contains(&alpha)
+            || target.tick != 0
+            || self.legs.len() != target.legs.len()
+            || self.body_limits != target.body_limits
+            || self.body_contour != target.body_contour
+            || self.dt.to_bits() != target.dt.to_bits()
+            || self.gait.groups != target.gait.groups
+            || self.group_order != target.group_order
+            || self.neighbor_pairs != target.neighbor_pairs
+            || self.brake_reach.is_none()
+            || self.brake_reach != target.brake_reach
+            || !self.hold_on_stop
+            || !target.hold_on_stop
+            || self.sequential_recenter != target.sequential_recenter
+            || self.gait.swing_dur_min.to_bits() != target.gait.swing_dur_min.to_bits()
+            || self.gait.h_max.to_bits() != target.gait.h_max.to_bits()
+            || self.gait.max_foot_speed.to_bits() != target.gait.max_foot_speed.to_bits()
+            || self.gait.emergency_margin.to_bits() != target.gait.emergency_margin.to_bits()
+            || self.gait.settle_threshold.to_bits() != target.gait.settle_threshold.to_bits()
+            || self.gait.cooldown_ticks != target.gait.cooldown_ticks
+            || self.brake_choice.is_some()
+            || self.resume_choice.is_some()
+            || self.resume_contact
+            || self.body.omega.abs() > 1e-8
+            || self.body.vel < -1e-8
+        {
+            return Err("incompatible A6 walk presets/state".into());
+        }
+        if alpha <= 0.0 {
+            return Ok(());
+        }
+        let mut candidate = self.clone();
+        let phase = candidate
+            .walk_phase
+            .as_mut()
+            .ok_or("missing live distance phase")?;
+        let end = target
+            .walk_phase
+            .ok_or("missing preset distance phase")?
+            .config;
+        let old = phase.config;
+        let mix = |a: f64, b: f64| if alpha >= 1.0 { b } else { a + (b - a) * alpha };
+        let config = WalkPhaseConfig {
+            cycle_u: mix(old.cycle_u, end.cycle_u),
+            duty_factor: mix(old.duty_factor, end.duty_factor),
+            lift_offsets: std::array::from_fn(|i| mix(old.lift_offsets[i], end.lift_offsets[i])),
+        };
+        config.validate()?;
+        phase.next_at =
+            phase.travel + (phase.next_at - phase.travel) * config.cycle_u / old.cycle_u;
+        phase.config = config;
+        for (leg, preset) in candidate.legs.iter_mut().zip(&target.legs) {
+            leg.blend_walk_tuning(preset, alpha)?;
+        }
+        candidate.gait.k = mix(candidate.gait.k, target.gait.k);
+        candidate.gait.foot_lookahead =
+            mix(candidate.gait.foot_lookahead, target.gait.foot_lookahead);
+        candidate.gait.swing_dur_max = mix(candidate.gait.swing_dur_max, target.gait.swing_dur_max);
+        candidate.gait.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+
     /// Continuous body distance in cycles, including braking travel.
     #[must_use]
     pub fn walk_phase_cycles(&self) -> Option<f64> {
@@ -1702,6 +1772,36 @@ mod tests {
         assert_eq!(stopped.legs[delayed].transition_count, 0);
 
         let lift_at = sim.walk_phase.expect("clock").pending[delayed].expect("pending");
+        // A6 tuning must preserve even a reserved, not-yet-airborne foot.
+        let mut blend = sim.clone();
+        let mut target = initial.clone();
+        target
+            .walk_phase
+            .as_mut()
+            .expect("target phase")
+            .config
+            .cycle_u = 60.0;
+        target.legs[delayed].config.home_local.x += 1.0;
+        blend.blend_walk_from(&target, 0.5).expect("blend");
+        assert_eq!(blend.tick, sim.tick);
+        assert_eq!(blend.body, sim.body);
+        for (before, after) in sim.legs.iter().zip(&blend.legs) {
+            assert_eq!(before.mode, after.mode);
+            assert_eq!(before.foot_world(), after.foot_world());
+            assert_eq!(before.transition_count, after.transition_count);
+            assert_eq!(before.last_transition_tick, after.last_transition_tick);
+        }
+        let phase = blend.walk_phase.expect("blended phase");
+        assert_eq!(phase.pending, sim.walk_phase.expect("phase").pending);
+        assert!((phase.config.cycle_u - 50.0).abs() <= 1e-12);
+        assert!((phase.travel - sim.walk_phase.expect("phase").travel).abs() <= 1e-12);
+        let unchanged = blend.clone();
+        assert!(blend.blend_walk_from(&target, f64::NAN).is_err());
+        assert_eq!(blend, unchanged);
+        target.body_limits.max_accel *= 2.0;
+        assert!(blend.blend_walk_from(&target, 0.5).is_err());
+        assert_eq!(blend, unchanged);
+
         let mut replay = initial;
         replay.step(30.0, 0.0).expect("replay launch");
         while sim.legs[delayed].has_contact() {

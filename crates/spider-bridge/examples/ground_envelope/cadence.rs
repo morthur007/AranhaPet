@@ -340,6 +340,9 @@ pub(crate) fn advance_cadence(
     scenarios: &[Scenario],
     run_speed: f64,
 ) -> Result<bool> {
+    if std::env::var_os("ARANHAPET_H4_A6").is_some() {
+        return a5::advance_library(probe, out, name);
+    }
     if std::env::var_os("ARANHAPET_H4_A5").is_some() {
         return a5::advance(probe, out, name, scenarios, run_speed);
     }

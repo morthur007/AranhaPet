@@ -8,6 +8,21 @@ use spider_core::{
     LegMode,
 };
 
+#[path = "a6_transitions.rs"]
+mod a6_transitions;
+
+pub(super) struct A6Point<'a> {
+    pub(super) probe: Probe<'a>,
+    pub(super) sim: Simulation,
+    pub(super) motor: MotorController,
+    pub(super) speed: f64,
+    pub(super) cycle_u: f64,
+}
+
+pub(super) fn run_a6(points: &[A6Point<'_>; 3], directory: &Path) -> Result<()> {
+    a6_transitions::run(points, directory)
+}
+
 const PLANNING_RESERVE: f64 = 10.0;
 const MIN_TRACKING: f64 = 0.85;
 const MAX_UNREQUESTED_STOP_TICKS: u64 = 3;

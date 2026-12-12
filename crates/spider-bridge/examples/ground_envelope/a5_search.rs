@@ -2,7 +2,9 @@
 //! The radial/planar search is a ranking heuristic, never a certificate.
 //! The unchanged A2b/A4 auditor certifies the shortlisted exact trajectories.
 use super::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+#[path = "a6_library.rs"]
+mod a6;
 use spider_core::brake_reach::{BodyPath, ReachModel};
 use spider_core::speed_governor::screen_contacts;
 use std::time::Instant;
@@ -252,7 +254,7 @@ struct Endpoint {
     before: CycleFrame,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Metrics {
     steady_ticks: u64,
     min_complete_cycles: u64,
@@ -1195,7 +1197,7 @@ fn spatial_metrics(path: &Path, warmup: u64, ticks: u64, speed: f64, bl: f64) ->
         .ok_or_else(|| "no complete spatial cycles".into())
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Preset {
     schema: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1236,7 +1238,7 @@ struct Preset {
     walk_ticks: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Certified {
     preset: Preset,
     metrics: Metrics,
@@ -1904,4 +1906,9 @@ mod tests {
         tracker.travel[0] = 0.2;
         assert!(tracker.finish().is_none());
     }
+}
+
+/// A6 deliberately loads the frozen A5 winners instead of running evolution again.
+pub(super) fn advance_library(probe: &Probe<'_>, out: &Path, name: &str) -> Result<bool> {
+    a6::advance(probe, out, name)
 }

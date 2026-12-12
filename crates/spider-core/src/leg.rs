@@ -246,6 +246,60 @@ impl Leg {
         self.walk_swing_scales
     }
 
+    /// Blend only future placement parameters. Never change an existing
+    /// anchor, swing clock, curve offset, IK cache or transition counter.
+    pub(crate) fn blend_walk_tuning(&mut self, target: &Self, alpha: f64) -> Result<(), String> {
+        if self.config.name != target.config.name
+            || self.config.group != target.config.group
+            || self.config.hip_local != target.config.hip_local
+            || self.config.l1.to_bits() != target.config.l1.to_bits()
+            || self.config.l2.to_bits() != target.config.l2.to_bits()
+            || self.config.bend != target.config.bend
+            || !(0.0..=1.0).contains(&alpha)
+        {
+            return Err("incompatible walk leg tuning".into());
+        }
+        let mix = |a: f64, b: f64| if alpha >= 1.0 { b } else { a + (b - a) * alpha };
+        let window = match (self.walk_window, target.walk_window) {
+            (Some((p, a, l)), Some((q, b, m))) => {
+                let result = (mix(p, q), mix(a, b), mix(l, m));
+                if result.0 >= -1e-8
+                    || result.1 < 0.0
+                    || result.2.abs() > result.1 - result.0 + 1e-9
+                {
+                    return Err("invalid blended longitudinal window".into());
+                }
+                Some(result)
+            }
+            (None, None) => None,
+            _ => return Err("incompatible walk windows".into()),
+        };
+        let (h0, d0) = self.walk_swing_scales.unwrap_or((1.0, 1.0));
+        let (h1, d1) = target.walk_swing_scales.unwrap_or((1.0, 1.0));
+        self.config.home_local = if alpha >= 1.0 {
+            target.config.home_local
+        } else {
+            self.config.home_local.lerp(target.config.home_local, alpha)
+        };
+        self.config.step_threshold = mix(self.config.step_threshold, target.config.step_threshold);
+        self.walk_window = window;
+        self.first_aep_reduction = mix(self.first_aep_reduction, target.first_aep_reduction);
+        self.curve_ratio = mix(self.curve_ratio, target.curve_ratio);
+        // None has special legacy speed-bound semantics: restore it exactly
+        // at the endpoint, not Some((1,1)).
+        self.walk_swing_scales = if alpha >= 1.0 {
+            target.walk_swing_scales
+        } else if self.walk_swing_scales.is_none() && target.walk_swing_scales.is_none() {
+            None
+        } else {
+            Some((mix(h0, h1), mix(d0, d1)))
+        };
+        if alpha >= 1.0 {
+            self.swing_delay_ticks = target.swing_delay_ticks;
+        }
+        Ok(())
+    }
+
     /// Delay lift-off within a reserved group, while the foot remains anchored.
     /// This is opt-in and must be configured before motion.
     pub fn configure_swing_delay(&mut self, ticks: u32) -> Result<(), String> {
