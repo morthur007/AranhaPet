@@ -1,6 +1,10 @@
 //! Offline residual locomotion experiment. No runtime admission.
 #![forbid(unsafe_code)]
 
+pub mod audit;
+pub mod es_r2;
+pub mod es_r3;
+
 use spider_bridge::{
     functional_profile::FunctionalProfile,
     morphology::Morphology,
@@ -13,6 +17,8 @@ use spider_core::{
     LegMode, Simulation, SpeciesConfig, Vec2,
 };
 use std::{collections::BTreeMap, f64::consts::TAU, path::Path};
+
+pub mod es_r4;
 
 pub const SPECIES: [&str; 3] = [
     "phidippus_regius",
@@ -301,6 +307,14 @@ impl<'a> Env<'a> {
         self.advance(Some(action))
     }
     fn advance(&mut self, action: Option<&[f64; ACTION]>) -> Step {
+        self.advance_observed(action, |_| {})
+    }
+
+    fn advance_observed(
+        &mut self,
+        action: Option<&[f64; ACTION]>,
+        mut observe: impl FnMut(Result<&spider_core::FrameReport, &str>),
+    ) -> Step {
         if self.done {
             return Step {
                 observation: self.observation(),
@@ -350,6 +364,7 @@ impl<'a> Env<'a> {
         if fault.is_empty() {
             match self.sim.step(self.command.v, self.command.omega) {
                 Ok(frame) => {
+                    observe(Ok(&frame));
                     fault.extend(frame.violations.iter().map(|v| v.name.to_owned()));
                     if (0..8).any(|i| {
                         let m = self.margin(i);
@@ -358,7 +373,10 @@ impl<'a> Env<'a> {
                         fault.push("reach_reserve".into());
                     }
                 }
-                Err(_) => fault.push("scheduler_error".into()),
+                Err(error) => {
+                    observe(Err(&error));
+                    fault.push("scheduler_error".into());
+                }
             }
         }
         fault.sort();

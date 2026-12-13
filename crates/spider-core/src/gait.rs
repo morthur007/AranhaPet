@@ -639,6 +639,50 @@ impl Simulation {
         Ok(())
     }
 
+    /// Experimental one-tick policy input for ALL named legs, including those
+    /// of the next tetrad while another tetrad is landing. Only start_group
+    /// consumes offsets; its existing contact/cooldown and clamps still apply.
+    /// Neither existing requests nor the legacy step are changed.
+    pub fn step_with_residuals(
+        &mut self,
+        desired_v: f64,
+        desired_omega: f64,
+        plan: PlanOverride,
+        early: Option<&str>,
+    ) -> Result<FrameReport, String> {
+        let mut names = BTreeSet::new();
+        if self.plan_override.is_some()
+            || self.early_start.is_some()
+            || plan.per_leg.iter().any(|(name, end, dur, h)| {
+                !names.insert(name.clone())
+                    || !end.is_finite()
+                    || !end.len().is_finite()
+                    || !dur.is_finite()
+                    || !h.is_finite()
+                    || !self.legs.iter().any(|leg| leg.config.name == *name)
+            })
+            || early.is_some_and(|group| {
+                !self.group_order.iter().any(|name| name == group)
+                    || self
+                        .walk_phase
+                        .is_some_and(|p| self.group_order[p.group] != group)
+            })
+        {
+            return Err("invalid next-tick residual plan".into());
+        }
+        // A zero residual must not enter the altered duration/height branch.
+        let per_leg = plan
+            .per_leg
+            .into_iter()
+            .filter(|(_, end, dur, h)| end.len() > 0.0 || dur.abs() > 0.0 || h.abs() > 0.0)
+            .collect::<Vec<_>>();
+        if !per_leg.is_empty() {
+            self.plan_override = Some(PlanOverride { per_leg });
+        }
+        self.early_start = early.map(str::to_owned);
+        self.step(desired_v, desired_omega)
+    }
+
     /// Um tick de corpo + marcha + IK + invariantes.
     pub fn step(&mut self, desired_v: f64, desired_omega: f64) -> Result<FrameReport, String> {
         let result = self.step_internal(desired_v, desired_omega, None, false);
@@ -1948,6 +1992,78 @@ mod tests {
             let expected = arc.pos + (target - straight.pos).rotate(8.0 * omega * dt);
             assert!(curved_contact_target(body, target, speed, horizon, dt).dist(expected) < 1e-9);
         }
+    }
+
+    #[test]
+    fn next_tick_zero_residual_preserves_every_frame_and_hash() {
+        let mut plain = simulation();
+        let mut policy = plain.clone();
+        for _ in 0..180 {
+            let per_leg = policy
+                .legs
+                .iter()
+                .map(|leg| (leg.config.name.clone(), Vec2::ZERO, 0.0, 0.0))
+                .collect();
+            assert_eq!(
+                plain.step(20.0, 0.0),
+                policy.step_with_residuals(20.0, 0.0, PlanOverride { per_leg }, None)
+            );
+            assert_eq!(plain.trajectory_hash(), policy.trajectory_hash());
+            assert_eq!(plain, policy);
+        }
+    }
+
+    #[test]
+    fn next_tick_residual_reaches_the_landing_handoff() {
+        let mut sim = simulation();
+        let first = sim.residual_candidate_group().expect("eligible").to_owned();
+        let second = sim
+            .gait
+            .groups
+            .iter()
+            .find(|g| g.name != first)
+            .expect("other tetrad")
+            .name
+            .clone();
+        sim.request_early_start(&first).expect("first launch");
+        sim.step(10.0, 0.0).expect("first step");
+        for _ in 0..120 {
+            let had_active = sim.active_group().is_some();
+            let mut control = sim.clone();
+            let plain = control
+                .step_with_residuals(
+                    10.0,
+                    0.0,
+                    PlanOverride {
+                        per_leg: Vec::new(),
+                    },
+                    Some(&second),
+                )
+                .expect("control handoff");
+            let per_leg = sim
+                .legs
+                .iter()
+                .filter(|leg| leg.config.group == second)
+                .map(|leg| (leg.config.name.clone(), Vec2::new(1.0, 0.0), 0.0, 0.0))
+                .collect();
+            let frame = sim
+                .step_with_residuals(10.0, 0.0, PlanOverride { per_leg }, Some(&second))
+                .expect("residual handoff");
+            if frame.active_group.as_deref() == Some(second.as_str()) {
+                assert_eq!(plain.active_group, frame.active_group);
+                assert!(had_active, "expected same-tick landing handoff");
+                assert!(sim.legs.iter().zip(&control.legs).any(|(a, b)| {
+                    match (a.mode, b.mode) {
+                        (LegMode::Swing { end: x, .. }, LegMode::Swing { end: y, .. }) => {
+                            x.dist(y) > 1e-9
+                        }
+                        _ => false,
+                    }
+                }));
+                return;
+            }
+        }
+        panic!("next tetrad did not launch");
     }
 
     #[test]
