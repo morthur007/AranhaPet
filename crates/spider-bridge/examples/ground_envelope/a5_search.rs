@@ -102,12 +102,21 @@ fn decode(genes: &[f64; N], stroke: f64, beta: f64, curve: f64) -> A5Tuning {
     }
 }
 
-// This experiment is deliberately restricted to the expanded wolf
-// Walk/Run points. Reproduce all other A5 searches unchanged.
+// Keep the historical wolf search; enable the same anatomical ranking,
+// lane seeds and diverse shortlist for all species in the sprint experiment.
 fn wolf_spatial(probe: &Probe<'_>, speed: f64) -> bool {
     probe.a5_speed.is_some()
+        && (probe.rig.scientific_name.starts_with("Trochosa ")
+            || std::env::var_os("ARANHAPET_H4_A5_SPRINT").is_some()
+            || std::env::var_os("ARANHAPET_H4_A6_R3").is_some())
+        && (speed / probe.rig.body_length_u > 0.1
+            || std::env::var_os("ARANHAPET_H4_A6_R3").is_some())
+}
+
+fn fast_wolf_sprint(probe: &Probe<'_>, speed: f64) -> bool {
+    std::env::var_os("ARANHAPET_H4_A5_SPRINT").is_some()
         && probe.rig.scientific_name.starts_with("Trochosa ")
-        && speed / probe.rig.body_length_u > 0.1
+        && speed / probe.rig.body_length_u > 10.0 + EPS
 }
 
 fn decode_trial(
@@ -117,7 +126,18 @@ fn decode_trial(
     beta: f64,
     speed: f64,
 ) -> A5Tuning {
-    let mut tune = decode(genes, stroke, beta, base.stride.curve_ratio);
+    let fast_wolf = fast_wolf_sprint(base, speed);
+    let curve = if fast_wolf {
+        0.0
+    } else {
+        base.stride.curve_ratio
+    };
+    let mut tune = decode(genes, stroke, beta, curve);
+    if fast_wolf {
+        // At the top rung, search shorter as well as longer distance clocks.
+        // Keep the existing [0.5, 0.86] duty and non-overlap contract.
+        tune.cycle_scale = around(genes[1], 1.0, 0.65, 1.40);
+    }
     if wolf_spatial(base, speed) {
         // Adjacent feet need independent lanes. These are neutral contact
         // offsets, NOT changes to roots, segment lengths or capsule radii.
@@ -150,7 +170,13 @@ fn wolf_seed(index: usize) -> [f64; N] {
     genes
 }
 
-fn tuned<'a>(base: Probe<'a>, tune: A5Tuning, speed: f64) -> Probe<'a> {
+fn tuned<'a>(mut base: Probe<'a>, tune: A5Tuning, speed: f64) -> Probe<'a> {
+    if fast_wolf_sprint(&base, speed) {
+        // At 13.8 BL/s the extra three-tick lift reserve consumes 28.29 u.
+        // Launch synchronously and plan support at touchdown instead.
+        base.stride.phase_ticks = 0;
+        base.window_policy.steady_touchdown = true;
+    }
     let mut variant = paced(
         Probe {
             window_policy: walk_windows::Policy {
@@ -531,7 +557,17 @@ fn horizons(probe: &Probe<'_>, speed: f64, cycle: f64) -> (u64, u64) {
     // Two cycles of warmup, then enough for >=5 measured complete
     // cycles, including the first touchdown used as the origin.
     let warmup = acceleration + 2 * cycle_ticks;
-    let ticks = (warmup + 8 * cycle_ticks + 20).clamp(480, MAX_TICKS);
+    let clock_scale = u64::from(CLOCK_HZ / 60);
+    let measured = warmup + 8 * cycle_ticks + 20 * clock_scale;
+    // From rest, a linear ramp loses at most half its ramp duration in
+    // commanded travel. Two ramp durations guarantee the existing 75%
+    // motion gate without relying on extra travel during braking.
+    let minimum = if std::env::var_os("ARANHAPET_H4_A5_SPRINT").is_some() {
+        480_u64.max(2 * acceleration + 2)
+    } else {
+        480
+    };
+    let ticks = measured.max(minimum).min(MAX_TICKS * clock_scale);
     (warmup, ticks)
 }
 
@@ -603,7 +639,9 @@ fn sample_nominal_stop(
     // zero body speed, not just the five braking intervals.
     let brake_ticks = (sim.body.vel.abs() / (sim.body_limits.deceleration() * DT)).ceil();
     let swing_ticks = (sim.gait.swing_dur_max / DT).ceil();
-    let horizon = (brake_ticks + 2.0 * swing_ticks + 4.0).clamp(1.0, 90.0) as usize;
+    let clock_scale = f64::from(CLOCK_HZ / 60);
+    let horizon = (brake_ticks + 2.0 * swing_ticks + 4.0 * clock_scale)
+        .clamp(1.0, 90.0 * clock_scale) as usize;
     for _ in 0..horizon {
         if sim.rest_ready() {
             break;
@@ -956,7 +994,19 @@ fn search(
                 let genes = if generation == 0 && j == 0 {
                     [0.0; N]
                 } else if wolf && generation == 0 && j <= 16 {
-                    wolf_seed(j - 1)
+                    let mut genes = wolf_seed(j - 1);
+                    if fast_wolf_sprint(&base, speed) {
+                        // Preserve the structured contact lanes; vary the
+                        // distance clock while probing synchronous low arcs.
+                        genes[0] = [-0.35, 0.0, 0.35, 0.65][(j - 1) / 4];
+                        genes[1] = [-0.45, -0.15, 0.15, 0.45][(j - 1) % 4];
+                        genes[2] = -1.0;
+                        genes[11..15].fill(0.0);
+                        genes[15..19].fill(-0.75);
+                        genes[19..23].fill(0.0);
+                        genes[23..27].fill(-0.5);
+                    }
+                    genes
                 } else if generation == 0 && j <= 12 {
                     // Axis probes first: timing, stroke, and bilateral offsets.
                     // Do not begin by disturbing all 27 coordinates at once.
@@ -1258,8 +1308,9 @@ fn write_ron<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 fn runway(probe: Probe<'_>, speed: f64, ticks: u64) -> Result<Probe<'_>> {
     let screen = probe.world.screen();
     let envelope = probe.world.envelope();
-    let end =
-        speed * DT * (ticks + MAX_STOP_TICKS as u64 + 300) as f64 + 2.0 * envelope.margin() + 100.0;
+    let end = speed * DT * (ticks + MAX_STOP_TICKS as u64 + RECOVERY_TICKS) as f64
+        + 2.0 * envelope.margin()
+        + 100.0;
     let world = ContinuousWorld::new(
         Rect::new(screen.min, Vec2::new(screen.max.x.max(end), screen.max.y))?,
         envelope,
@@ -1290,7 +1341,15 @@ fn certify(
     }
     let cadence = variant.cadence.ok_or("A5 requires cadence")?;
     let preset = Preset {
-        schema: if variant.a5_speed.is_some() { 2 } else { 1 },
+        // Schema 3 is isolated from the legacy 60 Hz A6 library.
+        // Its clock/rate provenance is recorded by the experiment runner.
+        schema: if CLOCK_HZ != 60 {
+            3
+        } else if variant.a5_speed.is_some() {
+            2
+        } else {
+            1
+        },
         speed_profile: variant.a5_speed,
         source_commit: std::env::var("ARANHAPET_H4_A5_REVISION")
             .unwrap_or_else(|_| "UNRECORDED".into()),
@@ -1348,9 +1407,21 @@ fn certify(
     if !case.stroke_u.is_some_and(|s| (s - stroke).abs() <= 1e-6) {
         return Err("A5 planned/audited stroke mismatch".into());
     }
-    let body_path = BodyPath::command(sim.body, sim.body_limits, DT, speed, 0.0, ticks as usize)?;
-    let stop_path = BodyPath::stop(body_path.last(), sim.body_limits, DT)?;
-    let expected_bl = (body_path.travel_u() + stop_path.travel_u()) / variant.rig.body_length_u;
+    // BodyPath bounds a single allocation to 4096 ticks. Long, low-speed
+    // high-rate certifications can exceed that without any physical fault.
+    // Integrate consecutive blocks without resetting velocity or position.
+    let mut body = sim.body;
+    let mut travel_u = 0.0;
+    let mut remaining = ticks;
+    while remaining > 0 {
+        let count = remaining.min(4096);
+        let path = BodyPath::command(body, sim.body_limits, DT, speed, 0.0, count as usize)?;
+        travel_u += path.travel_u();
+        body = path.last();
+        remaining -= count;
+    }
+    let stop_path = BodyPath::stop(body, sim.body_limits, DT)?;
+    let expected_bl = (travel_u + stop_path.travel_u()) / variant.rig.body_length_u;
     if (evidence.motion.travel_bl - expected_bl).abs() > 1e-6 {
         fs::write(
             directory.join("rejected.txt"),
@@ -1400,6 +1471,82 @@ fn certify(
     };
     write_ron(&directory.join("certified.ron"), &certified)?;
     Ok(Some(certified))
+}
+
+fn certify_logged(
+    variant: Probe<'_>,
+    directory: &Path,
+    pace: &str,
+    label: &str,
+    speed: f64,
+    seed: u64,
+) -> Result<Option<Certified>> {
+    let started = Instant::now();
+    eprintln!("A5 audit START {} {label}", directory.display());
+    let result = certify(variant, directory, pace, label, speed, seed);
+    let elapsed = started.elapsed().as_secs_f64();
+    let status = match &result {
+        Ok(Some(_)) => "PASS",
+        Ok(None) => "FAIL",
+        Err(_) => "ERROR",
+    };
+    eprintln!(
+        "A5 audit END {} {label} {status} elapsed_s={elapsed:.3}",
+        directory.display()
+    );
+    fs::write(
+        directory.join("audit-time.txt"),
+        format!("status={status}\nelapsed_s={elapsed}\n"),
+    )?;
+    result
+}
+
+#[allow(clippy::too_many_arguments)] // immutable coordinates of independent audits
+fn certify_shortlist(
+    base: Probe<'_>,
+    directory: &Path,
+    pace: &str,
+    speed: f64,
+    seed: u64,
+    shortlist: &[Trial],
+    threads: usize,
+) -> Result<Vec<Option<Certified>>> {
+    let started = Instant::now();
+    let workers = threads.min(shortlist.len()).max(1);
+    let chunk_size = shortlist.len().div_ceil(workers).max(1);
+    let results = std::thread::scope(|scope| -> Result<Vec<Option<Certified>>> {
+        let mut handles = Vec::new();
+        for chunk in shortlist.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|candidate| {
+                        let label = format!("candidate-{:06}", candidate.id);
+                        let variant = tuned(base, candidate.tune, speed);
+                        certify_logged(variant, &directory.join(&label), pace, &label, speed, seed)
+                            .map_err(|error| error.to_string())
+                    })
+                    .collect::<std::result::Result<Vec<_>, String>>()
+            }));
+        }
+        let mut results = Vec::with_capacity(shortlist.len());
+        // Join in submission order; the original deterministic selection
+        // loop still resolves ties exactly as before.
+        for handle in handles {
+            results.extend(handle.join().map_err(|_| "A5 audit worker panicked")??);
+        }
+        Ok(results)
+    })?;
+    fs::write(
+        directory.join("audit-throughput.txt"),
+        format!(
+            "candidates={}\nworkers={}\nwall_s={}\n",
+            shortlist.len(),
+            shortlist.len().div_ceil(chunk_size),
+            started.elapsed().as_secs_f64()
+        ),
+    )?;
+    Ok(results)
 }
 
 fn better(candidate: &Certified, baseline: &Certified, retention: f64) -> bool {
@@ -1456,27 +1603,63 @@ fn optimize_pace(
     let nominal = baseline_profile(probe, name, reference_stroke, speed, false, fast);
     let mut base = nominal;
     let mut baseline = None;
+    let mut first_plannable = None;
+    let mut base_label = "reference";
     // Requalify rather than assume the old A4 sample is valid at Creep,
-    // a longer horizon, or a changed braking setting.
-    for short in [false, true] {
+    // a longer horizon, or a changed braking setting. At the fastest wolf
+    // point, try the zero-delay touchdown-aware variant first.
+    let variants = if fast_wolf_sprint(&probe, speed) {
+        [true, false]
+    } else {
+        [false, true]
+    };
+    for short in variants {
         let label = if short {
             "reference-short"
         } else {
             "reference"
         };
         let variant = baseline_profile(probe, name, reference_stroke, speed, short, fast);
-        if let Some(certified) = certify(variant, &directory.join(label), pace, label, speed, seed)?
+        if let Some(certified) =
+            certify_logged(variant, &directory.join(label), pace, label, speed, seed)?
         {
             base = variant;
+            base_label = label;
             baseline = Some(certified);
             break;
         }
+        if first_plannable.is_none() && planned(&variant, speed).is_ok() {
+            first_plannable = Some((variant, label));
+        }
     }
+    let base_reason = if baseline.is_some() {
+        "certified"
+    } else if let Some((variant, label)) = first_plannable {
+        base = variant;
+        base_label = label;
+        "plannable"
+    } else {
+        // Keep the nominal search as a last resort when neither can plan.
+        "nominal_unplannable"
+    };
+    fs::write(
+        directory.join("search-base.txt"),
+        format!(
+            "reference={base_label}\nreason={base_reason}\nphase_ticks={}\n",
+            base.stride.phase_ticks,
+        ),
+    )?;
     let stroke = match planned(&base, speed) {
         Ok(plan) => plan.stroke_u(),
         Err(_) => reference_stroke,
     };
-    let beta = if name == SPECIES[2] { 0.70 } else { 0.60 };
+    let beta = if fast_wolf_sprint(&base, speed) {
+        0.55
+    } else if name == SPECIES[2] {
+        0.70
+    } else {
+        0.60
+    };
     // Faster cadence can require a shorter stroke. This is a separate
     // speed-calibration experiment, never a changed historical A5 gate.
     let retention = if probe.a5_speed.is_some() && pace != "creep" {
@@ -1505,10 +1688,10 @@ fn optimize_pace(
         "candidate\tproxy_rank\tspatial_score\tspatial_status\tselection_eligible"
     )?;
     let mut best = baseline.clone();
-    for candidate in shortlist {
+    let threads = if CLOCK_HZ != 60 { settings.threads } else { 1 };
+    let results = certify_shortlist(base, directory, pace, speed, seed, &shortlist, threads)?;
+    for (candidate, result) in shortlist.into_iter().zip(results) {
         let label = format!("candidate-{:06}", candidate.id);
-        let variant = tuned(base, candidate.tune, speed);
-        let result = certify(variant, &directory.join(&label), pace, &label, speed, seed)?;
         let eligible = result.as_ref().is_some_and(|c| {
             c.metrics.min_leg_cycle_bl + EPS >= stride_floor
                 && baseline
@@ -1665,6 +1848,11 @@ fn optimize_speed_ladder(
     Err("empty speed ladder".into())
 }
 
+#[path = "a5_ascending.rs"]
+mod ascending;
+#[path = "a5_sprint.rs"]
+mod sprint;
+
 pub(super) fn advance(
     probe: &Probe<'_>,
     out: &Path,
@@ -1677,6 +1865,15 @@ pub(super) fn advance(
         || std::env::var_os("ARANHAPET_H4_A02").is_none()
     {
         return Err("A5 requires A02, A2B and A4".into());
+    }
+    if std::env::var_os("ARANHAPET_H4_A5_SPRINT").is_some() {
+        return sprint::run(probe, out, name, scenarios);
+    }
+    if std::env::var_os("ARANHAPET_H4_A5_ASCENDING").is_some() {
+        if name != SPECIES[0] {
+            return Ok(true);
+        }
+        return ascending::ascending_run(probe, out, name, scenarios);
     }
     // The targeted runner copies and verifies previous certificates for
     // the other two species; no optimizer or changed profile runs there.

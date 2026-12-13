@@ -19,6 +19,27 @@ const MINIMUM_STANCE: usize = 4;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+// Carry the original straight foot target to the same relative pose on an
+// arc. Translation uses heading at the beginning of each tick, as Body::update.
+// This is a placement hypothesis only; the full spatial auditor is authoritative.
+fn curved_contact_target(body: Body, target: Vec2, speed: f64, horizon: f64, dt: f64) -> Vec2 {
+    if body.omega.abs() <= 1e-8 || horizon <= 0.0 {
+        return target;
+    }
+    let ticks = (horizon / dt).ceil();
+    let half_step = 0.5 * body.omega * dt;
+    let half_turn = ticks * half_step;
+    let sum = if half_step.abs() < 1e-8 {
+        // Stable limit, including near-zero angular velocity.
+        ticks
+    } else {
+        half_turn.sin() / half_step.sin()
+    };
+    let arc = Vec2::from_angle(body.heading + (ticks - 1.0) * half_step).scale(speed * dt * sum);
+    let straight = Vec2::from_angle(body.heading).scale(speed * dt * ticks);
+    body.pos + arc + (target - body.pos - straight).rotate(2.0 * half_turn)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GaitGroup {
     pub name: String,
@@ -122,6 +143,8 @@ pub struct Simulation {
     resume_choice: Option<BrakeChoice>,
     resume_contact: bool,
     pub(crate) walk_phase: Option<WalkPhase>,
+    // Opt-in A7: retain the distance scheduler through translating arcs.
+    curve_walk_lead: Option<f64>,
 }
 
 impl GaitConfig {
@@ -325,6 +348,7 @@ impl Simulation {
             resume_choice: None,
             resume_contact: false,
             walk_phase: None,
+            curve_walk_lead: None,
         };
         let initial = sim.make_frame(Vec::new())?;
         if !initial.violations.is_empty() {
@@ -808,10 +832,9 @@ impl Simulation {
                 self.group_needs_step(group) && self.group_can_start(group, next_tick)
             }) {
                 self.start_group(group, next_tick, false, None)?;
-            } else if let Some(phase) = self
-                .walk_phase
-                .filter(|_| desired_v > 1e-8 && desired_omega.abs() <= 1e-8)
-            {
+            } else if let Some(phase) = self.walk_phase.filter(|_| {
+                desired_v > 1e-8 && (desired_omega.abs() <= 1e-8 || self.curve_walk_lead.is_some())
+            }) {
                 let group = self.group_order[phase.group].clone();
                 if phase.travel + 1e-9 >= phase.next_at && self.group_can_start(&group, next_tick) {
                     self.start_group(&group, next_tick, true, Some(desired_v))?;
@@ -920,6 +943,17 @@ impl Simulation {
         Ok(())
     }
 
+    /// A7 research-only: preserve distance-phase timing on forward arcs.
+    /// Zero lead is a phase-only control; one predicts the pose at nominal
+    /// mid-stance. Does not alter anchors, existing paths or hard limits.
+    pub fn enable_curved_walk_phase(&mut self, lead: f64) -> Result<(), String> {
+        if self.tick != 0 || self.walk_phase.is_none() || !(0.0..=1.0).contains(&lead) {
+            return Err("curved walk requires a fresh distance phase and lead in [0, 1]".into());
+        }
+        self.curve_walk_lead = Some(lead);
+        Ok(())
+    }
+
     /// A6: interpolate a fresh, validated preset into future walk events.
     /// The caller must audit the speculative next tick, its full swing and
     /// Stop before committing this configuration to a moving simulation.
@@ -987,6 +1021,25 @@ impl Simulation {
         candidate.gait.swing_dur_max = mix(candidate.gait.swing_dur_max, target.gait.swing_dur_max);
         candidate.gait.validate()?;
         *self = candidate;
+        Ok(())
+    }
+
+    /// A6 research transaction: bring forward ONLY the next unreserved
+    /// group slot, preserving anchors, active/pending paths, phase order,
+    /// and traveled distance. A fraction of one leaves the slot unchanged;
+    /// zero makes it due, but cannot bypass group_can_start or spatial proof.
+    /// The caller must certify the cloned state before it can be committed.
+    pub fn shorten_next_walk_slot(&mut self, fraction: f64) -> Result<(), String> {
+        if !(0.0..=1.0).contains(&fraction) {
+            return Err("invalid walk slot fraction".into());
+        }
+        let phase = self
+            .walk_phase
+            .as_mut()
+            .ok_or("missing live distance phase")?;
+        if phase.next_at > phase.travel && fraction < 1.0 {
+            phase.next_at = phase.travel + (phase.next_at - phase.travel) * fraction;
+        }
         Ok(())
     }
 
@@ -1307,10 +1360,28 @@ impl Simulation {
             let start = leg.foot_world();
             let hip = leg.hip_world(body_pos, heading);
             let home = leg.home_world(body_pos, heading);
-            let forward = self.body.vel > 1e-8 && self.body.omega.abs() <= 1e-8;
+            let curved_phase =
+                phased.is_some() && self.curve_walk_lead.is_some() && self.body.omega.abs() > 1e-8;
+            let forward = self.body.vel > 1e-8 && (self.body.omega.abs() <= 1e-8 || curved_phase);
             let mut end = if forward && leg.has_walk_window() {
-                leg.walk_target(home, heading, forward_command)
-                    .ok_or("missing longitudinal window")?
+                let target = leg
+                    .walk_target(home, heading, forward_command)
+                    .ok_or("missing longitudinal window")?;
+                if let (Some((phase, command)), Some(lead)) = (phased, self.curve_walk_lead) {
+                    if curved_phase && lead > 0.0 {
+                        // Map the straight target through the predicted body
+                        // pose at nominal mid-stance. Use the same distance
+                        // phase and the same AEP, not the legacy lookahead.
+                        let horizon =
+                            lead * (1.0 - 0.5 * phase.config.duty_factor) * phase.config.cycle_u
+                                / command;
+                        curved_contact_target(self.body, target, command, horizon, dt)
+                    } else {
+                        target
+                    }
+                } else {
+                    target
+                }
             } else if moving {
                 home.add(vel_world.scale(foot_lookahead))
             } else {
@@ -1722,6 +1793,38 @@ mod tests {
     }
 
     #[test]
+    fn a7_curved_target_matches_discrete_body_path() {
+        let mut sim = simulation();
+        assert!(sim.enable_curved_walk_phase(1.0).is_err());
+        let dt = 1.0 / 120.0;
+        let speed = 80.0;
+        let horizon = 7.5 * dt;
+        let target = Vec2::new(33.0, -22.0);
+        let mut body = Body::new(Vec2::new(5.0, 8.0), 0.3);
+        body.vel = speed;
+        let limits = BodyLimits {
+            max_accel: 100.0,
+            max_decel: Some(500.0),
+            max_omega: 2.0,
+        };
+        assert_eq!(
+            curved_contact_target(body, target, speed, horizon, dt),
+            target
+        );
+        for omega in [-1.2, 1.2] {
+            body.omega = omega;
+            let mut arc = body;
+            let mut straight = body;
+            for _ in 0..8 {
+                arc.update(speed, omega, dt, limits).expect("arc");
+                straight.update(speed, 0.0, dt, limits).expect("straight");
+            }
+            let expected = arc.pos + (target - straight.pos).rotate(8.0 * omega * dt);
+            assert!(curved_contact_target(body, target, speed, horizon, dt).dist(expected) < 1e-9);
+        }
+    }
+
+    #[test]
     fn distance_phase_delays_liftoff_and_cancels_it_on_async_stop() {
         use crate::{biomechanics::Anatomy, vec3::Vec3};
 
@@ -1761,7 +1864,14 @@ mod tests {
         .expect("phase");
         let anchor = sim.legs[delayed].foot_world();
         let initial = sim.clone();
-        sim.step(30.0, 0.0).expect("launch");
+        let mut curved = initial.clone();
+        assert!(curved.enable_curved_walk_phase(f64::NAN).is_err());
+        curved.enable_curved_walk_phase(1.0).expect("A7 opt-in");
+        let curved_straight = curved.step(30.0, 0.0).expect("straight with A7 enabled");
+        let straight = sim.step(30.0, 0.0).expect("launch");
+        assert_eq!(curved_straight, straight);
+        assert_eq!(curved.trajectory_hash(), sim.trajectory_hash());
+        assert_eq!(curved.walk_phase, sim.walk_phase);
         assert!(sim.legs[delayed].has_contact());
         assert_eq!(sim.legs[delayed].transition_count, 0);
         assert!(sim.walk_phase_cycles().expect("clock") > 0.0);
@@ -1795,6 +1905,20 @@ mod tests {
         assert_eq!(phase.pending, sim.walk_phase.expect("phase").pending);
         assert!((phase.config.cycle_u - 50.0).abs() <= 1e-12);
         assert!((phase.travel - sim.walk_phase.expect("phase").travel).abs() <= 1e-12);
+        let mut earlier = blend.clone();
+        earlier.shorten_next_walk_slot(0.0).expect("earlier slot");
+        let advanced = earlier.walk_phase.expect("advanced phase");
+        assert_eq!(advanced.travel, phase.travel);
+        assert_eq!(advanced.group, phase.group);
+        assert_eq!(advanced.config, phase.config);
+        assert_eq!(advanced.pending, phase.pending);
+        assert!(advanced.next_at <= phase.next_at);
+        assert_eq!(earlier.legs, blend.legs);
+        assert_eq!(earlier.body, blend.body);
+        assert_eq!(earlier.tick, blend.tick);
+        let prior_slot = earlier.clone();
+        assert!(earlier.shorten_next_walk_slot(f64::NAN).is_err());
+        assert_eq!(earlier, prior_slot);
         let unchanged = blend.clone();
         assert!(blend.blend_walk_from(&target, f64::NAN).is_err());
         assert_eq!(blend, unchanged);

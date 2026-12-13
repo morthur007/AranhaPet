@@ -37,9 +37,19 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const DT: f64 = 1.0 / 60.0;
+// Research example only. Normal builds remain exactly 60 Hz.
+const CLOCK_HZ: u32 = if option_env!("ARANHAPET_A5_CLOCK_240").is_some() {
+    240
+} else if option_env!("ARANHAPET_A5_CLOCK_120").is_some() {
+    120
+} else {
+    60
+};
+const DT: f64 = 1.0 / CLOCK_HZ as f64;
 const EPS: f64 = 1e-7;
-const MAX_STOP_TICKS: usize = 240;
+const MAX_STOP_TICKS: usize = 240 * (CLOCK_HZ as usize / 60);
+// Preserve the original five-second recovery window at every research clock.
+const RECOVERY_TICKS: u64 = 300 * (CLOCK_HZ as u64 / 60);
 const SPECIES: [&str; 3] = [
     "phidippus_regius",
     "trochosa_ruricola",
@@ -212,6 +222,7 @@ struct CadencePolicy {
     planning_reach: Option<f64>,
 }
 
+#[derive(Clone)]
 struct Sample {
     frame: Frame3D,
     errors: Vec<String>,
@@ -913,6 +924,7 @@ impl PreviewMode {
     }
 }
 
+#[derive(Clone)]
 struct TailPreview {
     mode: PreviewMode,
     frames: Vec<(FrameReport, Sample, MotorPhase)>,
@@ -1168,7 +1180,7 @@ fn run(
     let mut certified_swing: Option<TailPreview> = None;
     // Each scenario is independent. No fallback, no reduced action and no
     // partial commit: the exact requested tick and full Stop tail must pass.
-    for i in 0..scenario.ticks + 300 {
+    for i in 0..scenario.ticks + RECOVERY_TICKS {
         let intent = if i < scenario.ticks {
             scenario.intent
         } else {
@@ -1421,7 +1433,11 @@ fn run(
             });
         }
     }
-    Err("settling timeout after 300 recovery ticks".into())
+    Err(format!(
+        "settling timeout after {RECOVERY_TICKS} recovery ticks ({:.3}s)",
+        RECOVERY_TICKS as f64 * DT
+    )
+    .into())
 }
 
 fn rig_metadata(out: &Path, rig: &ResearchRig) -> Result<()> {
@@ -2198,6 +2214,31 @@ fn main() -> Result<()> {
     let h32 = wave || mode.as_ref().is_some_and(|arg| arg == "--h32");
     let h3 = h33.is_some() || h32 || mode.as_ref().is_some_and(|arg| arg == "--h3");
     let out = Path::new(&out);
+    let sprint = std::env::var_os("ARANHAPET_H4_A5_SPRINT");
+    let a6_r3 = std::env::var_os("ARANHAPET_H4_A6_R3");
+    let isolated = sprint.as_ref().or(a6_r3.as_ref());
+    if CLOCK_HZ != 60 && (isolated.is_none() || h33 != Some(true)) {
+        return Err("high-rate clock requires isolated A5 sprint or A6 R3 audit".into());
+    }
+    if let Some(name) = &sprint {
+        if !name.to_str().is_some_and(|s| SPECIES.contains(&s))
+            || std::env::var_os("ARANHAPET_H4_A5").is_none()
+            || std::env::var_os("ARANHAPET_H4_A6").is_some()
+            || a6_r3.is_some()
+        {
+            return Err("invalid isolated sprint species or mode".into());
+        }
+    }
+    if let Some(name) = &a6_r3 {
+        if !name.to_str().is_some_and(|s| SPECIES.contains(&s))
+            || std::env::var_os("ARANHAPET_H4_A6").is_none()
+            || std::env::var_os("ARANHAPET_H4_A5").is_some()
+            || CLOCK_HZ == 60
+            || h33 != Some(true)
+        {
+            return Err("invalid isolated A6 R3 species or mode".into());
+        }
+    }
     fs::create_dir_all(out)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut failed = false;
@@ -2209,6 +2250,9 @@ fn main() -> Result<()> {
         .into_iter()
         .take(if boundary { 1 } else { SPECIES.len() })
     {
+        if isolated.is_some_and(|target| target.as_os_str() != std::ffi::OsStr::new(name)) {
+            continue;
+        }
         match species(&root, out, name, h3, h32, wave, h33) {
             Ok(pass) => failed |= !pass,
             Err(e) => {

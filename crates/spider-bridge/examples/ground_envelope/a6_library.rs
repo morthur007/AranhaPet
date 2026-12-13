@@ -2,6 +2,8 @@
 //! Certificates are sampled evidence, never authorization to skip a 3D check.
 use super::super::a3b::{run_a6, A6Point};
 use super::*;
+#[path = "a6_r3.rs"]
+mod r3;
 
 const SOURCE: &str = "362659707a0cf33f04bc930ced78a7efa84a29df";
 const PACES: [&str; 3] = ["creep", "walk", "run"];
@@ -26,7 +28,7 @@ fn validate(p: &Certified, base: &Probe<'_>, pace: &str, speed_bl: f64) -> Resul
         || !equal(s.hard_reach_u, base.limits.min_reach)
         || !equal(s.hard_gap_u, base.limits.min_gap)
         || !equal(profile.rate_factor, 2.0)
-        || !equal(profile.swing_min_s, 4.0 * DT)
+        || !equal(profile.swing_min_s, 4.0 / 60.0)
         || !equal(profile.max_foot_speed_u_s, 1800.0)
         || !equal(profile.max_segment_rate_deg_s, 1440.0)
         || !equal(s.body_motion, 0.5)
@@ -45,6 +47,10 @@ fn validate(p: &Certified, base: &Probe<'_>, pace: &str, speed_bl: f64) -> Resul
     {
         return Err(format!("invalid or incompatible A5 certificate: {pace}").into());
     }
+    validate_tuning(s, pace)
+}
+
+fn validate_tuning(s: &Preset, pace: &str) -> Result<()> {
     if let Some(tune) = s.tuning {
         if !tune.stroke_cap_u.is_finite()
             || tune.stroke_cap_u <= 0.0
@@ -70,8 +76,7 @@ fn validate(p: &Certified, base: &Probe<'_>, pace: &str, speed_bl: f64) -> Resul
     Ok(())
 }
 
-fn reconstruct<'a>(base: Probe<'a>, point: &Certified) -> Result<A6Point<'a>> {
-    let p = &point.preset;
+fn variant_from_preset<'a>(base: Probe<'a>, p: &Preset) -> Result<Probe<'a>> {
     let profile = p.speed_profile.ok_or("missing rate profile")?;
     let stride_id = match p.stride_id.as_str() {
         "inward-wave" => "inward-wave",
@@ -111,9 +116,16 @@ fn reconstruct<'a>(base: Probe<'a>, point: &Certified) -> Result<A6Point<'a>> {
         ..base
     };
     variant.limits.max_segment_rate_deg_s = profile.max_segment_rate_deg_s;
-    // All points share a long straight course. This enlarges the test
-    // runway only, not the allowed relative body/foot envelope.
-    variant = runway(variant, 3.0 * base.rig.body_length_u, 30_000)?;
+    Ok(variant)
+}
+
+fn reconstruct<'a>(base: Probe<'a>, point: &Certified) -> Result<A6Point<'a>> {
+    let p = &point.preset;
+    let mut variant = variant_from_preset(base, p)?;
+    // Identical course for all endpoints, including the fastest R3 Run.
+    // Only the test runway grows; the relative physical envelope does not.
+    let top = if CLOCK_HZ == 60 { 3.0 } else { 13.8 };
+    variant = runway(variant, top * base.rig.body_length_u, 30_000)?;
     let (sim, motor, stroke, phase) = windows_and_clock(&variant, p.speed_u_s)?;
     if !equal(stroke, p.planned_stroke_u)
         || !equal(phase.cycle_u, p.cycle_u)
@@ -149,6 +161,9 @@ pub(super) fn advance(base: &Probe<'_>, out: &Path, name: &str) -> Result<bool> 
         .all(|key| std::env::var_os(key).is_some())
     {
         return Err("A6 requires A02, A2B and A4".into());
+    }
+    if std::env::var_os("ARANHAPET_H4_A6_R3").is_some() {
+        return r3::advance(base, out, name);
     }
     let targets = match name {
         "phidippus_regius" => [0.09, 0.54, 2.4],

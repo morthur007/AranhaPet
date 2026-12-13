@@ -205,7 +205,9 @@ $('scenario').onchange=choose;$('play').onclick=()=>{if(playing)setPlay(false);e
 </script></html>'''
 
 
-def render_replay(directory, errors, back="../index.html"):
+def render_replay(directory, errors, back="../index.html", hz=60):
+    if hz not in (60, 120, 240):
+        raise ValueError("unsupported replay clock")
     directory.mkdir(parents=True, exist_ok=True)
     try:
         rig = read_rig(directory / "rig.tsv")
@@ -230,6 +232,9 @@ def render_replay(directory, errors, back="../index.html"):
         write_swing_metrics(directory, data)
     payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
     page = PAGE.replace('href="../index.html"', f'href="{back}"', 1)
+    page = page.replace("Amostragem: 60 Hz", f"Amostragem: {hz} Hz")
+    page = page.replace("(f.tick/60)", f"(f.tick/{hz})")
+    page = page.replace("(t-last)*0.06", f"(t-last)*{hz / 1000}")
     if stride.exists():
         links = '<p><a href="walk-swing-curvature.tsv">Trajetórias completas: corda, arco e curvatura (TSV)</a>'
         if (directory / "walk-strides.tsv").exists():

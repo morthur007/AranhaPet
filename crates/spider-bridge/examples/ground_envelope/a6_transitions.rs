@@ -1,12 +1,20 @@
 //! A6 reference executor. All blend trials are speculative; a failed one
 //! leaves the prior configuration AND its certified Stop intact.
 use super::*;
+#[path = "a6_restart.rs"]
+mod restart;
 
 const PACES: [&str; 3] = ["creep", "walk", "run"];
 const STAGES: u32 = 4;
-const MAX_ZERO_GAP: u64 = 3;
+const CLOCK_SCALE: u64 = CLOCK_HZ as u64 / 60;
+const MAX_ZERO_GAP: u64 = 3 * CLOCK_SCALE;
 
-#[derive(Default)]
+fn tracks(actual: f64, request: f64) -> bool {
+    let tolerance = if CLOCK_HZ == 60 { 0.05 * request } else { 0.0 };
+    (actual - request).abs() <= tolerance + EPS
+}
+
+#[derive(Clone, Default)]
 struct Stats {
     ticks: u64,
     zero_ticks: u64,
@@ -17,17 +25,32 @@ struct Stats {
     min_reach: Option<f64>,
 }
 
-struct Executor<'a, 'p> {
+// File-backed for the live trace; byte buffers for speculative stages.
+struct Executor<'a, 'p, W: Write> {
     state: State,
     probe: &'p Probe<'a>,
     models: Vec<ReachModel>,
-    trace: BufWriter<File>,
-    log: BufWriter<File>,
-    rejected: BufWriter<File>,
-    report: BufWriter<File>,
+    trace: W,
+    log: W,
+    rejected: W,
+    report: W,
+    proofs: W,
 }
 
-impl Executor<'_, '_> {
+#[derive(Clone, Copy)]
+struct StagePolicy {
+    slot_fraction: f64,
+    hold: StageHold,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StageHold {
+    Immediate,
+    OldSwing,
+    RenewContacts,
+}
+
+impl<'a, 'p, W: Write> Executor<'a, 'p, W> {
     fn record_tick(
         &mut self,
         old: Body,
@@ -58,7 +81,7 @@ impl Executor<'_, '_> {
                 stats.zero_gap = 0;
             }
             stats.reserve_stops += u64::from(decision.reason == "RESERVE_STOP");
-            stats.tracked += u64::from((body.vel - request).abs() <= 0.05 * request + EPS);
+            stats.tracked += u64::from(tracks(body.vel, request));
         }
         if let Some(reach) = self.state.prior.frame.min_reach_margin {
             minimum(&mut stats.min_reach, reach);
@@ -188,6 +211,243 @@ impl Executor<'_, '_> {
         }
     }
 
+    // No governor derating inside a speculative handoff. Every committed
+    // tick still carries the exact physical, swing and Stop proof.
+    fn tick_exact(&mut self, request: f64, reason: &'static str, stats: &mut Stats) -> Result<()> {
+        let old = self.state.sim.body;
+        let trial = self
+            .state
+            .try_walk(self.probe, request, None)
+            .map_err(|error| format!("tick {}: {error}", self.state.sim.tick + 1))?;
+        let screen = screen_contacts(
+            &self.state.sim,
+            &self.models,
+            request,
+            PLANNING_RESERVE,
+            self.probe.limits.min_reach,
+        )?;
+        let decision = self.state.accept(trial, request, reason, screen, 0);
+        self.record_tick(old, request, decision, stats)
+    }
+
+    // A valid next tick is not a viable transition. Prove the first two
+    // group handoffs and actual contact renewal at the intermediate speed
+    // before committing ANY frame of a blend. The rejected branch never
+    // touches live anchors, clocks, state or its previous Stop certificate.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_trial(
+        &self,
+        target: &Simulation,
+        alpha: f64,
+        current: f64,
+        request: f64,
+        period: u64,
+        stats: &Stats,
+        policy: StagePolicy,
+    ) -> Result<(Executor<'a, 'p, Vec<u8>>, Stats, u64)> {
+        let mut branch = Executor {
+            state: self.state.clone(),
+            probe: self.probe,
+            models: self.models.clone(),
+            trace: Vec::new(),
+            log: Vec::new(),
+            rejected: Vec::new(),
+            report: Vec::new(),
+            proofs: Vec::new(),
+        };
+        let mut measured = stats.clone();
+        // Include pending lifts in the old group, not just airborne feet.
+        let handoff_counts = branch
+            .state
+            .sim
+            .legs
+            .iter()
+            .map(|leg| {
+                let old = if !leg.mode.is_swing() {
+                    0
+                } else if leg.has_contact() {
+                    2
+                } else {
+                    1
+                };
+                match policy.hold {
+                    StageHold::Immediate => None,
+                    StageHold::OldSwing => (old > 0).then_some(leg.transition_count + old),
+                    StageHold::RenewContacts => Some(leg.transition_count + old + 2),
+                }
+            })
+            .collect::<Vec<_>>();
+        branch.state.sim.blend_walk_from(target, alpha)?;
+        branch
+            .state
+            .sim
+            .shorten_next_walk_slot(policy.slot_fraction)?;
+        branch.state.swing = None;
+        let limits = branch.state.sim.body_limits;
+        let rate = if request >= current {
+            limits.max_accel
+        } else {
+            limits.deceleration()
+        };
+        let ramp = ((request - current).abs() / (rate * DT)).ceil() as u64;
+        let budget = 6 * period + ramp + 60 * CLOCK_SCALE;
+        let mut consecutive = 0;
+        let mut steady_counts = Vec::new();
+        let mut first_launch = false;
+        for i in 0..budget {
+            let holding = branch
+                .state
+                .sim
+                .legs
+                .iter()
+                .zip(&handoff_counts)
+                .any(|(leg, count)| count.is_some_and(|n| leg.transition_count < n));
+            let command = if holding { current } else { request };
+            let before = branch
+                .state
+                .sim
+                .legs
+                .iter()
+                .map(|leg| leg.mode.is_swing())
+                .collect::<Vec<_>>();
+            branch.tick_exact(
+                command,
+                if i == 0 {
+                    "BLEND"
+                } else if holding {
+                    "HANDOFF"
+                } else {
+                    "TRACK"
+                },
+                &mut measured,
+            )?;
+            // The next opposite group still has contacts inherited from the
+            // source. Give it an earlier slot too, once only. Its scheduler
+            // and all safety gates remain mandatory. Requalify the future
+            // swing and Stop on the next tick before committing the branch.
+            if !first_launch
+                && branch
+                    .state
+                    .sim
+                    .legs
+                    .iter()
+                    .zip(before)
+                    .any(|(leg, was_swing)| !was_swing && leg.mode.is_swing())
+            {
+                first_launch = true;
+                if policy.slot_fraction < 1.0 {
+                    branch
+                        .state
+                        .sim
+                        .shorten_next_walk_slot(policy.slot_fraction)?;
+                    branch.state.swing = None;
+                    consecutive = 0;
+                    continue;
+                }
+            }
+            if !holding && tracks(branch.state.sim.body.vel, request) {
+                if consecutive == 0 {
+                    steady_counts = branch
+                        .state
+                        .sim
+                        .legs
+                        .iter()
+                        .map(|leg| leg.transition_count)
+                        .collect();
+                }
+                consecutive += 1;
+            } else {
+                consecutive = 0;
+            }
+            // Require contact renewal at the new speed itself, not just
+            // during the old-speed handoff or acceleration ramp.
+            if consecutive >= 6 * CLOCK_SCALE
+                && branch
+                    .state
+                    .sim
+                    .legs
+                    .iter()
+                    .zip(&steady_counts)
+                    .all(|(leg, count)| leg.transition_count.saturating_sub(*count) >= 4)
+            {
+                let steady_start = branch.state.sim.tick - consecutive + 1;
+                return Ok((branch, measured, steady_start));
+            }
+        }
+        Err(format!("stage contact renewal timed out after {budget} ticks").into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_stage(
+        &mut self,
+        target: &Simulation,
+        alpha: f64,
+        current: f64,
+        request: f64,
+        period: u64,
+        stats: &mut Stats,
+        attempts: &mut u64,
+    ) -> Result<bool> {
+        let increasing = request > current;
+        let fractions = if increasing {
+            [0.5, 0.0, 1.0]
+        } else {
+            [1.0, 0.5, 0.0]
+        };
+        let holds = if increasing {
+            [
+                StageHold::OldSwing,
+                StageHold::RenewContacts,
+                StageHold::Immediate,
+            ]
+        } else {
+            [
+                StageHold::Immediate,
+                StageHold::OldSwing,
+                StageHold::RenewContacts,
+            ]
+        };
+        for hold in holds {
+            for slot_fraction in fractions {
+                let policy = StagePolicy {
+                    slot_fraction,
+                    hold,
+                };
+                *attempts += 1;
+                eprintln!("A6 STAGE TRY tick={} alpha={alpha} request={request} slot={slot_fraction} hold={hold:?}", self.state.sim.tick);
+                match self.stage_trial(target, alpha, current, request, period, stats, policy) {
+                    Ok((branch, measured, steady_start)) => {
+                        // Only certified actual frames enter the live replay.
+                        // They were generated from the original live state,
+                        // not from a new neutral simulation.
+                        let start = self.state.sim.tick;
+                        let end = branch.state.sim.tick;
+                        self.trace.write_all(&branch.trace)?;
+                        self.log.write_all(&branch.log)?;
+                        self.trace.flush()?;
+                        self.log.flush()?;
+                        self.state = branch.state;
+                        *stats = measured;
+                        writeln!(self.proofs, "{start}\t{steady_start}\t{end}\t{alpha}\t{request}\t{slot_fraction}\t{hold:?}")?;
+                        self.proofs.flush()?;
+                        eprintln!("A6 STAGE PASS {start}->{end} alpha={alpha} request={request} slot={slot_fraction} hold={hold:?}");
+                        return Ok(true);
+                    }
+                    Err(error) => {
+                        writeln!(
+                            self.rejected,
+                            "STAGE_REJECT\t{}\t{alpha}\t{request}\t{slot_fraction}\t{hold:?}\t{}",
+                            self.state.sim.tick,
+                            clean(&error.to_string())
+                        )?;
+                        self.rejected.flush()?;
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn airborne(&self) -> bool {
         self.state.sim.legs.iter().any(|leg| !leg.has_contact())
     }
@@ -200,13 +460,13 @@ impl Executor<'_, '_> {
         } else {
             limits.deceleration()
         };
-        let budget = (delta.abs() / (rate * DT)).ceil() as u64 + 2 * period + 60;
+        let budget = (delta.abs() / (rate * DT)).ceil() as u64 + 2 * period + 60 * CLOCK_SCALE;
         let mut consecutive = 0;
         for _ in 0..budget {
             self.tick(request, stats)?;
-            if (self.state.sim.body.vel - request).abs() <= 0.05 * request + EPS {
+            if tracks(self.state.sim.body.vel, request) {
                 consecutive += 1;
-                if consecutive >= 6 {
+                if consecutive >= 6 * CLOCK_SCALE {
                     return Ok(());
                 }
             } else {
@@ -227,7 +487,7 @@ impl Executor<'_, '_> {
             .map(|l| l.transition_count)
             .collect::<Vec<_>>();
         let mut steady = Stats::default();
-        let count = (3 * period + 12).max(120);
+        let count = (3 * period + 12 * CLOCK_SCALE).max(120 * CLOCK_SCALE);
         for _ in 0..count {
             self.tick(point.speed, &mut steady)?;
         }
@@ -280,17 +540,49 @@ impl Executor<'_, '_> {
             let request = points[from].speed
                 + (target.speed - points[from].speed) * f64::from(stage) / f64::from(STAGES);
             let mut switched = false;
-            for _ in 0..=(2 * period).clamp(60, 360) {
-                attempts += 1;
-                if self.try_blend(&target.sim, alpha, request, &mut stats)? {
+            let budget = (2 * period).clamp(60 * CLOCK_SCALE, 360 * CLOCK_SCALE);
+            // Sample distinct contact phases instead of repeating the same
+            // expensive speculative multi-cycle proof at every single tick.
+            let wait = if CLOCK_HZ == 60 {
+                1
+            } else {
+                (period / 16).max(1)
+            };
+            for elapsed in (0..=budget).step_by(wait as usize) {
+                let admitted = if CLOCK_HZ == 60 {
+                    attempts += 1;
+                    self.try_blend(&target.sim, alpha, request, &mut stats)?
+                } else {
+                    self.try_stage(
+                        &target.sim,
+                        alpha,
+                        current,
+                        request,
+                        period,
+                        &mut stats,
+                        &mut attempts,
+                    )?
+                };
+                if admitted {
                     accepted += 1;
                     switched = true;
                     current = request;
                     break;
                 }
-                // Stay on the last certified tuning/command until another
-                // contact configuration permits the next interpolation.
-                self.tick(current, &mut stats)?;
+                // Keep the previous certified tuning on failure. Never use
+                // a reserve Stop to force an intermediate geometry through.
+                let advance = if CLOCK_HZ == 60 {
+                    1
+                } else {
+                    wait.min(budget - elapsed)
+                };
+                for _ in 0..advance {
+                    if CLOCK_HZ == 60 {
+                        self.tick(current, &mut stats)?;
+                    } else {
+                        self.tick_exact(current, "TRACK", &mut stats)?;
+                    }
+                }
             }
             if !switched {
                 return Err(format!(
@@ -299,7 +591,13 @@ impl Executor<'_, '_> {
                 )
                 .into());
             }
-            self.settle_speed(current, period, &mut stats)?;
+            if CLOCK_HZ == 60 {
+                self.settle_speed(current, period, &mut stats)?;
+            }
+            eprintln!(
+                "A6 {}->{} blend {stage}/{STAGES} tick={}",
+                PACES[from], PACES[to], self.state.sim.tick
+            );
         }
         if stats.reserve_stops * 100 > stats.ticks * 5 || stats.max_zero_gap > MAX_ZERO_GAP {
             return Err("A6 transition relied on repeated reserve stops".into());
@@ -316,7 +614,12 @@ impl Executor<'_, '_> {
         Ok(())
     }
 
-    fn stop_restart(&mut self, point: &A6Point<'_>, pace: usize) -> Result<()> {
+    fn stop_restart(
+        &mut self,
+        point: &A6Point<'_>,
+        pace: usize,
+        restart_proofs: &mut impl Write,
+    ) -> Result<()> {
         if !self.airborne() || self.state.sim.body.vel <= EPS {
             return Err("A6 Stop was not asynchronous".into());
         }
@@ -351,7 +654,7 @@ impl Executor<'_, '_> {
             .iter()
             .map(|l| (l.foot_world(), l.transition_count))
             .collect::<Vec<_>>();
-        for _ in 0..12 {
+        for _ in 0..12 * CLOCK_SCALE {
             self.tick(0.0, &mut stats)?;
             if self.state.sim.body != body
                 || self
@@ -367,8 +670,13 @@ impl Executor<'_, '_> {
                 return Err("A6 rest moved an anchor".into());
             }
         }
-        let mut resumed = Stats::default();
-        self.dwell(point, &mut resumed)?;
+        let resumed = if CLOCK_HZ == 60 {
+            let mut stats = Stats::default();
+            self.dwell(point, &mut stats)?;
+            stats
+        } else {
+            restart::certify(self, point, PACES[pace], restart_proofs)?
+        };
         if resumed.reserve_stops * 100 > resumed.ticks * 5 {
             return Err("A6 restart relied on repeated reserve stops".into());
         }
@@ -419,6 +727,11 @@ pub(super) fn run(points: &[A6Point<'_>; 3], directory: &Path) -> Result<()> {
     writeln!(log, "tick\trequested_u_s\tcommand_u_s\tactual_u_s\treason\tstop_preview_ticks\trejected\tminimum_reach_u")?;
     let mut report = BufWriter::new(File::create(directory.join("a6-transitions.tsv"))?);
     writeln!(report, "kind\tfrom\tto\tstart_tick\tend_tick\taccepted_blends\tattempts\ttarget_u_s\tend_speed_u_s\tmax_zero_gap\treserve_stops\tbraking_ticks\tstatus")?;
+    let mut proofs = BufWriter::new(File::create(directory.join("a6-stage-proofs.tsv"))?);
+    writeln!(
+        proofs,
+        "start_tick\tsteady_start_tick\tend_tick\talpha\ttarget_u_s\tslot_fraction\thold"
+    )?;
     let mut executor = Executor {
         state: State {
             sim,
@@ -433,19 +746,22 @@ pub(super) fn run(points: &[A6Point<'_>; 3], directory: &Path) -> Result<()> {
         trace,
         log,
         report,
+        proofs,
         rejected: BufWriter::new(File::create(directory.join("governor-rejections.tsv"))?),
     };
+    let mut restart_proofs = BufWriter::new(File::create(directory.join("a6-restart-proofs.tsv"))?);
+    writeln!(restart_proofs, "pace\tstart_tick\tsteady_start_tick\tend_tick\tgroup\tslot_fraction\tramp_steps\ttarget_u_s")?;
     // Eulerian path covers all six directed edges in a single live state.
     // No construction of a new body, neutral pose, or fresh tick at a switch.
     let result: Result<()> = (|| {
         let mut startup = Stats::default();
         executor.dwell(&points[0], &mut startup)?;
-        executor.stop_restart(&points[0], 0)?;
+        executor.stop_restart(&points[0], 0, &mut restart_proofs)?;
         let mut visited = [true, false, false];
         for (from, to) in [(0, 1), (1, 2), (2, 0), (0, 2), (2, 1), (1, 0)] {
             executor.transition(points, from, to)?;
             if !visited[to] {
-                executor.stop_restart(&points[to], to)?;
+                executor.stop_restart(&points[to], to, &mut restart_proofs)?;
                 visited[to] = true;
             }
         }

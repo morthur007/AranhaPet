@@ -28,6 +28,7 @@ const MIN_TRACKING: f64 = 0.85;
 const MAX_UNREQUESTED_STOP_TICKS: u64 = 3;
 const MAX_RESERVE_STOP_FRACTION: f64 = 0.05;
 
+#[derive(Clone)]
 struct State {
     sim: Simulation,
     motor: MotorController,
