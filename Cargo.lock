@@ -811,6 +811,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "spider-train"
+version = "0.1.0"
+dependencies = [
+ "spider-bridge",
+ "spider-core",
+]
+
+[[package]]
 name = "spider-world"
 version = "0.1.0"
 dependencies = [

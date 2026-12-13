@@ -1,0 +1,9 @@
+[package]
+name = "spider-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+spider-core = { path = "../spider-core" }
+spider-bridge = { path = "../spider-bridge" }

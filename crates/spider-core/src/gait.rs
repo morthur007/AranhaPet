@@ -123,6 +123,13 @@ pub struct TurnEntry {
     pub settled: bool,
 }
 
+/// One-shot residuals, indexed by anatomical name. End offsets are world u,
+/// duration offsets seconds, and height offsets u. Existing paths are untouched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanOverride {
+    pub per_leg: Vec<(String, Vec2, f64, f64)>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Simulation {
     pub body: Body,
@@ -142,6 +149,8 @@ pub struct Simulation {
     brake_choice: Option<BrakeChoice>,
     resume_choice: Option<BrakeChoice>,
     resume_contact: bool,
+    plan_override: Option<PlanOverride>,
+    early_start: Option<String>,
     pub(crate) walk_phase: Option<WalkPhase>,
     // Opt-in A7: retain the distance scheduler through translating arcs.
     curve_walk_lead: Option<f64>,
@@ -347,6 +356,8 @@ impl Simulation {
             brake_choice: None,
             resume_choice: None,
             resume_contact: false,
+            plan_override: None,
+            early_start: None,
             walk_phase: None,
             curve_walk_lead: None,
         };
@@ -562,9 +573,78 @@ impl Simulation {
         Ok(frame)
     }
 
+    /// Candidate group for the next policy tick, without changing the state.
+    /// A current reserved/airborne group blocks all new tetrads.
+    #[must_use]
+    pub fn residual_candidate_group(&self) -> Option<&str> {
+        if self.active_group().is_some() {
+            return None;
+        }
+        let tick = self.tick + 1;
+        if let Some(phase) = self.walk_phase {
+            let name = self.group_order.get(phase.group)?;
+            return self.group_can_start(name, tick).then_some(name.as_str());
+        }
+        let first = self
+            .last_group_started
+            .as_ref()
+            .and_then(|last| self.group_order.iter().position(|name| name == last))
+            .map_or(0, |i| (i + 1) % self.group_order.len());
+        let mut eligible = (0..self.group_order.len())
+            .map(|i| self.group_order[(first + i) % self.group_order.len()].as_str())
+            .filter(|name| self.group_can_start(name, tick));
+        eligible
+            .clone()
+            .find(|name| self.group_needs_step(name))
+            .or_else(|| eligible.next())
+    }
+
+    /// Install only a finite named residual for a single eligible tetrad.
+    /// Unused requests expire at the end of the ordinary step, even on error.
+    pub fn set_plan_override(&mut self, plan: PlanOverride) -> Result<(), String> {
+        let group = self
+            .residual_candidate_group()
+            .ok_or("no eligible residual tetrad")?;
+        let mut names = BTreeSet::new();
+        if plan.per_leg.iter().any(|(name, end, dur, h)| {
+            !names.insert(name.clone())
+                || !end.is_finite()
+                || !end.len().is_finite()
+                || !dur.is_finite()
+                || !h.is_finite()
+                || !self
+                    .legs
+                    .iter()
+                    .any(|leg| leg.config.name == *name && leg.config.group == group)
+        }) {
+            return Err("invalid residual plan".into());
+        }
+        self.plan_override = Some(plan);
+        Ok(())
+    }
+
+    /// Request an early launch on the NEXT ordinary motion tick. The group
+    /// is checked again after body integration and contact updates. This does
+    /// not bypass cooldown, support, stance, reach or the ordinary planner.
+    pub fn request_early_start(&mut self, group: &str) -> Result<(), String> {
+        if self.active_group().is_some()
+            || !self.group_can_start(group, self.tick + 1)
+            || self
+                .walk_phase
+                .is_some_and(|p| self.group_order[p.group] != group)
+        {
+            return Err("early start requires eligible tetrad".into());
+        }
+        self.early_start = Some(group.to_owned());
+        Ok(())
+    }
+
     /// Um tick de corpo + marcha + IK + invariantes.
     pub fn step(&mut self, desired_v: f64, desired_omega: f64) -> Result<FrameReport, String> {
-        self.step_internal(desired_v, desired_omega, None, false)
+        let result = self.step_internal(desired_v, desired_omega, None, false);
+        self.plan_override = None;
+        self.early_start = None;
+        result
     }
 
     /// Experimental: advance one stationary recentering tick with a tighter
@@ -807,6 +887,7 @@ impl Simulation {
             self.resume_contact = false;
         }
         // Preserve historical moving and turning scheduler.
+        let early = self.early_start.take();
         if !holding_stop && resume.is_none() && !resume_active && self.active_group().is_none() {
             if let Some(group) = preferred_group.filter(|_| strict_first) {
                 if self
@@ -832,6 +913,25 @@ impl Simulation {
                 self.group_needs_step(group) && self.group_can_start(group, next_tick)
             }) {
                 self.start_group(group, next_tick, false, None)?;
+            } else if let Some(group) = early.as_deref().filter(|group| {
+                (desired_v.abs() > 1e-8 || desired_omega.abs() > 1e-8)
+                    && self.group_can_start(group, next_tick)
+            }) {
+                let phased = self.walk_phase.is_some()
+                    && desired_v > 1e-8
+                    && (desired_omega.abs() <= 1e-8 || self.curve_walk_lead.is_some());
+                self.start_group(
+                    group,
+                    next_tick,
+                    phased || (desired_v > 1e-8 && desired_omega.abs() <= 1e-8),
+                    phased.then_some(desired_v),
+                )?;
+                if phased {
+                    if let Some(phase) = &mut self.walk_phase {
+                        phase.next_at = phase.travel;
+                        phase.launched();
+                    }
+                }
             } else if let Some(phase) = self.walk_phase.filter(|_| {
                 desired_v > 1e-8 && (desired_omega.abs() <= 1e-8 || self.curve_walk_lead.is_some())
             }) {
@@ -1349,6 +1449,7 @@ impl Simulation {
             }
         }
 
+        let plan_override = self.plan_override.take();
         let mut plans = Vec::with_capacity(names.len());
         for name in &names {
             let (index, leg) = self
@@ -1387,6 +1488,16 @@ impl Simulation {
             } else {
                 home
             };
+            let residual = plan_override.as_ref().and_then(|plan| {
+                plan.per_leg
+                    .iter()
+                    .find(|(name, _, _, _)| *name == leg.config.name)
+            });
+            if let Some((_, offset, _, _)) = residual {
+                if offset.len() > 0.0 {
+                    end = end + *offset;
+                }
+            }
             let delta = end.sub(hip);
             let distance = delta.len();
             let min_reach = (leg.config.l1 - leg.config.l2).abs() + 1e-9;
@@ -1453,12 +1564,12 @@ impl Simulation {
             // Scale its lift and duration with the actual contact displacement.
             // Keep the legacy moving gait, maximum height and hard speed gate.
             let scales = phased.and(leg.walk_swing_scales());
-            let lift_height = if recenter {
+            let mut lift_height = if recenter {
                 h_max.min(0.5 * step_len)
             } else {
                 scales.map_or(h_max, |(height, _)| h_max * height)
             };
-            let requested_duration = if recenter {
+            let mut requested_duration = if recenter {
                 let fraction = (step_len / (2.0 * h_max)).clamp(0.0, 1.0);
                 self.gait.swing_dur_min + (base_duration - self.gait.swing_dur_min) * fraction
             } else {
@@ -1466,9 +1577,24 @@ impl Simulation {
                     (base_duration * duration).clamp(self.gait.swing_dur_min, dur_max)
                 })
             };
+            // Add only nonzero residuals; preserve the exact legacy arithmetic
+            // for the absent/zero case. Clamp BEFORE the speed-limited duration.
+            let mut adjusted = false;
+            if let Some((_, end_delta, duration_delta, height_delta)) = residual {
+                if duration_delta.abs() > 0.0 {
+                    requested_duration = (requested_duration + duration_delta)
+                        .clamp(self.gait.swing_dur_min, dur_max);
+                    adjusted = true;
+                }
+                if height_delta.abs() > 0.0 {
+                    lift_height = (lift_height + height_delta).clamp(0.0, h_max);
+                    adjusted = true;
+                }
+                adjusted |= end_delta.len() > 0.0;
+            }
             // The squared parabolic bump has derivative bounded by 3.1.
             // Include its vertical component for A5 and stationary correction.
-            let speed_bound = if recenter || scales.is_some() {
+            let speed_bound = if recenter || scales.is_some() || adjusted {
                 speed_numerator.hypot(3.1 * lift_height)
             } else {
                 speed_numerator
@@ -1822,6 +1948,80 @@ mod tests {
             let expected = arc.pos + (target - straight.pos).rotate(8.0 * omega * dt);
             assert!(curved_contact_target(body, target, speed, horizon, dt).dist(expected) < 1e-9);
         }
+    }
+
+    #[test]
+    fn zero_residual_preserves_every_frame_and_hash() {
+        let mut plain = simulation();
+        let mut residual = plain.clone();
+        for _ in 0..180 {
+            if let Some(group) = residual.residual_candidate_group().map(str::to_owned) {
+                let per_leg = residual
+                    .legs
+                    .iter()
+                    .filter(|l| l.config.group == group)
+                    .map(|l| (l.config.name.clone(), Vec2::ZERO, 0.0, 0.0))
+                    .collect();
+                residual
+                    .set_plan_override(PlanOverride { per_leg })
+                    .expect("zero residual");
+            }
+            assert_eq!(plain.step(20.0, 0.0), residual.step(20.0, 0.0));
+            assert_eq!(plain.trajectory_hash(), residual.trajectory_hash());
+            assert_eq!(plain, residual);
+        }
+    }
+
+    #[test]
+    fn early_start_is_one_shot_and_cannot_overlap() {
+        let mut sim = simulation();
+        let group = sim.residual_candidate_group().expect("eligible").to_owned();
+        let anchors: Vec<_> = sim.legs.iter().map(Leg::foot_world).collect();
+        sim.request_early_start(&group)
+            .expect("eligible early request");
+        let frame = sim.step(10.0, 0.0).expect("early step");
+        assert_eq!(frame.active_group.as_deref(), Some(group.as_str()));
+        assert!(sim.early_start.is_none() && sim.plan_override.is_none());
+        for (leg, before) in sim.legs.iter().zip(anchors) {
+            assert!(leg.foot_world().dist(before) < 1e-9);
+        }
+        assert!(sim.request_early_start(&group).is_err());
+        assert!(sim.residual_candidate_group().is_none());
+    }
+
+    #[test]
+    fn residual_is_clamped_and_only_changes_future_swing() {
+        let mut sim = simulation();
+        let group = sim.residual_candidate_group().expect("eligible").to_owned();
+        let per_leg = sim
+            .legs
+            .iter()
+            .filter(|l| l.config.group == group)
+            .map(|l| (l.config.name.clone(), Vec2::new(1.0, 0.0), -10.0, -10.0))
+            .collect();
+        sim.set_plan_override(PlanOverride { per_leg })
+            .expect("valid residual");
+        sim.request_early_start(&group).expect("early");
+        let anchors: Vec<_> = sim.legs.iter().map(Leg::foot_world).collect();
+        sim.step(10.0, 0.0).expect("launch");
+        for (leg, before) in sim.legs.iter().zip(anchors) {
+            assert!(leg.foot_world().dist(before) < 1e-9);
+            if let LegMode::Swing {
+                duration,
+                h_max,
+                end,
+                ..
+            } = leg.mode
+            {
+                assert!(duration >= sim.gait.swing_dur_min && duration <= sim.gait.swing_dur_max);
+                assert!((0.0..=sim.gait.h_max).contains(&h_max));
+                assert!(
+                    end.dist(leg.hip_world(sim.body.pos, sim.body.heading))
+                        <= leg.max_reach() + 1e-8
+                );
+            }
+        }
+        assert!(sim.plan_override.is_none());
     }
 
     #[test]
