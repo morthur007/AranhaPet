@@ -1,0 +1,22 @@
+<style>
+    #play, #prev, #next, #seek, #speed { display: none }
+    #live-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center }
+    #live-controls input { vertical-align: middle; accent-color: #69c9a4 }
+    #live-controls label { display: flex; align-items: center; gap: 6px }
+    #live-controls :focus-visible { outline: 2px solid #69c9a4; outline-offset: 3px }
+    #live-controls button[aria-pressed="true"] { background: #26634e }
+    footer kbd { background: #303845; color: #e9edf2; padding: 2px 4px; border-radius: 3px }
+</style>
+<div id="live-controls">
+    <label>Espécie
+        <select id="species">
+            <option value="phidippus_regius">Phidippus regius</option>
+            <option value="trochosa_ruricola">Trochosa ruricola</option>
+            <option value="latrodectus_occidentalis">Latrodectus occidentalis</option>
+        </select>
+    </label>
+    <label>Velocidade <input id="throttle" type="range" min="5" max="100" value="75"> <output id="percent">75%</output></label>
+    <button id="stop-motion">Parar</button>
+    <button id="restart-motion">Reiniciar</button>
+    <button id="demo-motion" aria-pressed="false">Trajetória automática</button>
+</div>

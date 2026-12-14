@@ -12,6 +12,27 @@ def finite_vector(value, n):
     )
 
 
+RIG_IDS = {"phidippus_regius", "trochosa_ruricola", "latrodectus_occidentalis"}
+
+
+def read_rig(frame):
+    rig = frame["rig"]
+    if (not isinstance(rig, dict) or rig.get("id") not in RIG_IDS
+            or not finite_vector([rig.get("extent"), frame.get("speed"), frame.get("yawRate")], 3)
+            or rig["extent"] <= 0 or frame["speed"] < 0 or type(frame.get("limited")) is not bool):
+        raise ValueError("invalid rig or ground telemetry")
+    for key in ("prosoma", "abdomen"):
+        ellipsoid = rig.get(key)
+        if (not isinstance(ellipsoid, list) or len(ellipsoid) != 2
+                or not all(finite_vector(v, 3) for v in ellipsoid)
+                or any(r <= 0 for r in ellipsoid[1])):
+            raise ValueError(f"invalid body ellipsoid {key}")
+    return {
+        "rig": {key: rig[key] for key in ("id", "extent", "prosoma", "abdomen")},
+        **{key: frame[key] for key in ("speed", "yawRate", "limited")},
+    }
+
+
 def read_frames(path):
     frames = []
     with path.open(encoding="utf-8") as stream:
@@ -36,10 +57,19 @@ def read_frames(path):
                     raise ValueError(f"invalid leg at line {line_no}")
                 # Whitelist numeric fields; never inject input strings into HTML.
                 legs.append({key: leg[key] for key in ("stance", "target", "radii", "joints")})
-            frames.append({**{key: f[key] for key in ("tick", "body", "angles", "issues")}, "legs": legs})
+            frame = {**{key: f[key] for key in ("tick", "body", "angles", "issues")}, "legs": legs}
+            if "rig" in f:
+                frame.update(read_rig(f))
+            frames.append(frame)
     if not frames:
         raise ValueError("empty pose trace")
     return frames
+
+
+def render_viewer(frames):
+    template = Path(__file__).with_name("viewer.html").read_text(encoding="utf-8")
+    payload = json.dumps(frames, separators=(",", ":"), allow_nan=False)
+    return template.replace("__POSE_DATA__", payload, 1)
 
 
 def main():
@@ -48,10 +78,8 @@ def main():
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     frames = read_frames(args.trace)
-    template = Path(__file__).with_name("viewer.html").read_text(encoding="utf-8")
-    payload = json.dumps(frames, separators=(",", ":"), allow_nan=False)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(template.replace("__POSE_DATA__", payload, 1), encoding="utf-8")
+    args.output.write_text(render_viewer(frames), encoding="utf-8")
     print(f"{args.output}: {len(frames)} frames, {args.output.stat().st_size} bytes")
 
 

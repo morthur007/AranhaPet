@@ -23,6 +23,7 @@ pub mod jump_world;
 pub mod morphology;
 pub mod motor_model;
 pub mod preview;
+pub mod procedural_gait;
 pub mod research_rig;
 pub mod scale;
 pub mod spatial_audit;
