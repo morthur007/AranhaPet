@@ -6,6 +6,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
 };
 
+pub mod r51;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub seed: u64,

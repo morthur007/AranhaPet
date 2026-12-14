@@ -13,6 +13,7 @@ use spider_core::{
 use std::{collections::BTreeSet, path::Path};
 mod optimizer;
 mod spatial;
+pub use optimizer::r51;
 pub use optimizer::{evaluate, generation, Cell, Generation, Settings, SuiteScore, Trainer};
 pub const OBS: usize = 196;
 const WEIGHTS: usize = HIDDEN * (OBS + 1) + ACTION * (HIDDEN + 1);
