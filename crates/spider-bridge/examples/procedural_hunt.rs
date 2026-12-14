@@ -12,6 +12,8 @@ use std::{
     path::Path,
 };
 
+#[path = "common/procedural_perception.rs"]
+mod procedural_perception;
 #[path = "common/procedural_pose.rs"]
 mod procedural_pose;
 
@@ -55,7 +57,8 @@ fn write(
             }
             write!(out, "{:?}", [xy(rect.min), xy(rect.max)])?;
         }
-        write!(out, "]}}")
+        write!(out, "]}}")?;
+        procedural_perception::write_senses(out, hunt.perception(), Some(0), None)
     })
 }
 

@@ -25,6 +25,7 @@ pub mod motor_model;
 pub mod preview;
 pub mod procedural_gait;
 pub mod procedural_hunt;
+mod procedural_senses;
 pub mod procedural_web;
 pub mod research_rig;
 pub mod scale;

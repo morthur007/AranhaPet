@@ -90,6 +90,13 @@ elements.clear();
 const webStages = ['Weave', 'Watch', 'Repair', 'Done'];
 for (const pose of poses) {
     delete pose.hunt;
+    pose.senses = {
+        focus: pose.tick === 0 ? null : {
+            position: [4, -12], channel: 'silk', current: pose.tick === 1,
+            uncertainty: 21, confidence: .6,
+        },
+        places: [{position: [0, 0], kind: 'anchor'}],
+    };
     pose.web = {
         phase: webStages[pose.tick], silk: 3500,
         events: pose.tick === 1 ? ['Crossed', 'Broken'] : [],
@@ -100,6 +107,7 @@ for (const pose of poses) {
             radius: 5, lane: [[-20, 0, 30], [20, 0, -30]], visible: pose.tick === 1, nutrition: 0}],
     };
 }
+element('senses').checked = true;
 const webCues = element('hunt-cues');
 webCues.children = [];
 webCues.appendChild = button => webCues.children.push(button);
@@ -110,8 +118,15 @@ tick(2500, 0);
 assert.deepEqual(webCues.children.map(button => button.textContent), ['Tecer', 'Esperar na teia', 'Reparar fio']);
 webCues.children[1].onclick();
 tick(2510, 1);
-assert.match(element('status').textContent, /Z -18 u.*Fio rompeu/);
-assert.equal(webCues.children[1].attrs['aria-current'], 'step');
+assert.match(element('status').textContent, /Z -18 u.*Fio rompeu.*Vibração da teia · ±21 u/);
+webCues.children[2].onclick();
+tick(2520, 2);
+assert.match(element('status').textContent, /Posição lembrada/);
+element('senses').checked = false;
+element('senses').onchange();
+tick(2530, 2);
+assert.doesNotMatch(element('status').textContent, /Posição lembrada/);
+assert.equal(webCues.children[2].attrs['aria-current'], 'step');
 element('play').onclick();
 tick(2610, 3);
 assert.equal(element('play').textContent, 'Repetir');

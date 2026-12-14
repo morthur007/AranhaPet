@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod config;
 mod policy;
+pub mod senses;
 mod types;
 pub use config::*;
 pub use policy::*;

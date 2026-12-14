@@ -1,5 +1,7 @@
 //! Autonomous planar cobweb construction, signal-driven response and repair.
 use crate::procedural_gait::{GroundCommand, ProceduralGait, Species};
+use crate::procedural_senses;
+use spider_brain::senses::{LandmarkKind, Observer, Perception, Visual, WebCue};
 use spider_core::{biomechanics::Frame3D, Vec2};
 use spider_eco::{
     cross_plane::{Visitor, VisitorState},
@@ -95,6 +97,13 @@ struct Signal {
     due: f64,
     crossing: Crossing,
     prey: usize,
+    strength: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Response {
+    cue: WebCue,
+    prey: usize,
 }
 
 pub struct WebSession {
@@ -111,7 +120,8 @@ pub struct WebSession {
     events: Vec<WebEvent>,
     visitors: Vec<Visitor>,
     signals: Vec<Signal>,
-    active: Option<Signal>,
+    active: Option<Response>,
+    perception: Perception,
     repair_end: bool,
     clock: f64,
     first_watch: Option<f64>,
@@ -131,6 +141,10 @@ impl WebSession {
             vec![Vec2::ZERO, Vec2::new(1100.0, 0.0)],
         )?;
         let radius = motor.rig().r_max;
+        let perception = Perception::new(
+            procedural_senses::profile(Species::Latrodectus),
+            motor.rig().body_length_u,
+        )?;
         let site = arena
             .interests()
             .iter()
@@ -169,6 +183,7 @@ impl WebSession {
             visitors: Vec::new(),
             signals: Vec::new(),
             active: None,
+            perception,
             repair_end: false,
             clock: 0.0,
             first_watch: None,
@@ -179,6 +194,13 @@ impl WebSession {
 
     pub fn frame(&self) -> &Frame3D {
         self.motor.frame()
+    }
+    pub fn perception(&self) -> &Perception {
+        &self.perception
+    }
+    pub fn active_cue(&self) -> Option<WebCue> {
+        self.active
+            .and_then(|response| self.perception.web_cue(response.cue.edge))
     }
     pub fn motor(&self) -> &ProceduralGait {
         &self.motor
@@ -223,7 +245,7 @@ impl WebSession {
                 visit?.material?,
             )),
             WebPhase::Repair if self.repair_end => {
-                let edge = self.active?.crossing.edge();
+                let edge = self.active?.cue.edge;
                 let thread = self.web.threads()[edge];
                 Some((
                     self.web.nodes()[thread.ends[0]],
@@ -281,6 +303,8 @@ impl WebSession {
                 let to = self.web.anchor(at)?;
                 self.web.connect(from, to, material)?;
                 self.nodes[visit.node] = Some(to);
+                self.perception
+                    .remember_place(LandmarkKind::SilkAnchor, to, at);
                 self.events.push(WebEvent::Laid);
             }
             self.last_node = visit.node;
@@ -334,11 +358,13 @@ impl WebSession {
             if let Some(distance) =
                 self.nodes[0].and_then(|hub| self.web.signal_distance(crossing.edge(), hub, point))
             {
-                if prey.impact / (1.0 + distance / 420.0) > 0.09 {
+                let strength = prey.impact / (1.0 + distance / 420.0);
+                if strength > 0.09 {
                     self.signals.push(Signal {
                         due: self.clock + 0.025 + distance / 1400.0,
                         crossing,
                         prey: prey_id,
+                        strength,
                     });
                 }
             }
@@ -353,10 +379,40 @@ impl WebSession {
         let dt = self.motor.lab_tick_seconds();
         self.clock += dt;
         self.environment(dt);
+        let body = self.frame().body;
+        let visual = self
+            .visitors
+            .iter()
+            .enumerate()
+            .filter_map(|(id, visitor)| {
+                (visitor.position.z >= 0.0
+                    && visitor.state != VisitorState::Consumed
+                    && !visitor.finished())
+                .then_some(Visual {
+                    id: id as u64,
+                    position: visitor.position,
+                    velocity: Vec2::ZERO,
+                    class: procedural_senses::prey_class(visitor.kind),
+                })
+            })
+            .collect::<Vec<_>>();
+        self.perception.sample(
+            self.clock,
+            Observer {
+                center: body.origin.xy(),
+                heading: body.yaw,
+            },
+            &visual,
+            &[],
+            |a, b| self.arena.clear(a, b, 0.0),
+        )?;
         match self.phase {
             WebPhase::Survey => {
                 if self.walk(self.site - self.motor.rig().spinneret, 0.42)? {
-                    self.nodes[0] = Some(self.web.anchor(self.site)?);
+                    let hub = self.web.anchor(self.site)?;
+                    self.nodes[0] = Some(hub);
+                    self.perception
+                        .remember_place(LandmarkKind::SilkAnchor, hub, self.site);
                     self.phase = WebPhase::Weave;
                 }
             }
@@ -370,19 +426,31 @@ impl WebSession {
                 {
                     if settled {
                         let signal = self.signals.remove(i);
-                        self.events.push(WebEvent::Vibration);
-                        self.active = Some(signal);
-                        self.repair_end = false;
-                        self.phase = match signal.crossing {
-                            Crossing::Broken { .. } => WebPhase::Repair,
-                            Crossing::Caught { .. } => WebPhase::Respond,
-                            Crossing::Slipped { .. } => WebPhase::Watch,
+                        let edge = signal.crossing.edge();
+                        let ends = self.web.threads()[edge]
+                            .ends
+                            .map(|node| self.web.nodes()[node]);
+                        let (point, next) = match signal.crossing {
+                            Crossing::Broken { point, .. } => (point, WebPhase::Repair),
+                            Crossing::Caught { point, .. } => (point, WebPhase::Respond),
+                            Crossing::Slipped { .. } => return Ok(()),
                         };
+                        if let Some(cue) =
+                            self.perception.hear_web(edge, ends, point, signal.strength)
+                        {
+                            self.events.push(WebEvent::Vibration);
+                            self.active = Some(Response {
+                                cue,
+                                prey: signal.prey,
+                            });
+                            self.repair_end = false;
+                            self.phase = next;
+                        }
                     }
                 }
             }
             WebPhase::Repair => {
-                let edge = self.active.ok_or("missing repair signal")?.crossing.edge();
+                let edge = self.active.ok_or("missing repair signal")?.cue.edge;
                 let strand = self.web.threads()[edge];
                 let endpoint = strand.ends[usize::from(self.repair_end)];
                 if self.walk(
@@ -401,16 +469,22 @@ impl WebSession {
                 }
             }
             WebPhase::Respond => {
-                let id = self.active.ok_or("missing capture signal")?.prey;
-                let goal = self.visitors[id].position.xy() - self.motor.rig().mouth;
+                let response = self.active.ok_or("missing capture signal")?;
+                let goal = response.cue.position - self.motor.rig().mouth;
                 if self.walk(goal, 0.42)? {
                     self.phase = WebPhase::Wrap;
                 }
             }
             WebPhase::Wrap | WebPhase::Feed => {
-                let id = self.active.ok_or("missing feeding signal")?.prey;
-                let goal = self.visitors[id].position.xy() - self.motor.rig().mouth;
-                if self.walk(goal, 0.12)? {
+                let response = self.active.ok_or("missing feeding signal")?;
+                let id = response.prey;
+                let goal = response.cue.position - self.motor.rig().mouth;
+                let reached = self.walk(goal, 0.12)?;
+                let mouth = self.frame().body.origin.xy() + self.motor.rig().mouth;
+                if reached
+                    && mouth.dist(self.visitors[id].position.xy())
+                        < 0.15 * self.motor.rig().body_length_u
+                {
                     self.visitors[id].handle(dt);
                     match (self.phase, self.visitors[id].state) {
                         (WebPhase::Wrap, VisitorState::Immobilized) => {

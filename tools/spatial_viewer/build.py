@@ -121,6 +121,28 @@ def read_web(web):
             "visitors": visitors, "drawing": None if drawing is None else strand(drawing)}
 
 
+def read_senses(senses):
+    if not isinstance(senses, dict) or not isinstance(senses.get("places"), list):
+        raise ValueError("invalid perception frame")
+    focus = senses.get("focus")
+    if focus is not None:
+        if (not isinstance(focus, dict) or focus.get("channel") not in (
+                    "peripheral", "inspection", "ground", "silk")
+                or not finite_vector(focus.get("position"), 2)
+                or not finite_vector([focus.get("uncertainty"), focus.get("confidence")], 2)
+                or focus["uncertainty"] < 0 or not 0 <= focus["confidence"] <= 1
+                or type(focus.get("current")) is not bool):
+            raise ValueError("invalid prey estimate")
+        focus = {key: focus[key] for key in ("position", "uncertainty", "channel", "current", "confidence")}
+    places = []
+    for place in senses["places"]:
+        if (not isinstance(place, dict) or place.get("kind") not in ("anchor", "interest")
+                or not finite_vector(place.get("position"), 2)):
+            raise ValueError("invalid remembered landmark")
+        places.append({"kind": place["kind"], "position": place["position"]})
+    return {"focus": focus, "places": places}
+
+
 def read_frames(path):
     frames = []
     with path.open(encoding="utf-8") as stream:
@@ -152,6 +174,8 @@ def read_frames(path):
                 frame["hunt"] = read_hunt(f["hunt"])
             if "web" in f:
                 frame["web"] = read_web(f["web"])
+            if "senses" in f:
+                frame["senses"] = read_senses(f["senses"])
             frames.append(frame)
     if not frames:
         raise ValueError("empty pose trace")

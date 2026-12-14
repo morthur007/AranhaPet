@@ -11,6 +11,8 @@ use std::{
     path::Path,
 };
 
+#[path = "common/procedural_perception.rs"]
+mod procedural_perception;
 #[path = "common/procedural_pose.rs"]
 mod procedural_pose;
 
@@ -83,7 +85,15 @@ fn pose(
                 visitor.kind.id(), visitor.state, procedural_pose::point(visitor.position), visitor.radius,
                 visitor.nutrition, visitor.lane.map(procedural_pose::point))?;
             }
-            write!(out, "]}}")
+            write!(out, "]}}")?;
+            let sense = session.perception();
+            let ids = 0..session.visitors().len() as u64;
+            let target = ids
+                .clone()
+                .rev()
+                .find(|&id| sense.live(id).is_some())
+                .or_else(|| ids.rev().find(|&id| sense.track(id).is_some()));
+            procedural_perception::write_senses(out, sense, target, session.active_cue())
         },
     )
 }

@@ -1,5 +1,9 @@
 //! Deterministic skill controller for the flat-world hunt laboratory.
-use crate::procedural_gait::{GroundCommand, ProceduralGait, Species};
+use crate::{
+    procedural_gait::{GroundCommand, ProceduralGait, Species},
+    procedural_senses,
+};
+use spider_brain::senses::{Evidence, GroundPulse, LandmarkKind, Observer, Perception, Visual};
 use spider_core::{
     biomechanics::{solve_leg, Frame3D},
     vec3::Vec3,
@@ -55,8 +59,7 @@ pub struct Hunt {
     tick: u64,
     frame: Frame3D,
     leap: Option<Leap>,
-    vibration_age: f64,
-    observed: Vec2,
+    perception: Perception,
     lunge_direction: Vec2,
     ground_trim: Vec2,
 }
@@ -89,8 +92,7 @@ impl Hunt {
             phase_time: 0.0,
             tick: 0,
             leap: None,
-            vibration_age: f64::INFINITY,
-            observed: position,
+            perception: Perception::new(procedural_senses::profile(species), l)?,
             lunge_direction: Vec2::ZERO,
             ground_trim: Vec2::ZERO,
         })
@@ -110,6 +112,9 @@ impl Hunt {
     }
     pub fn arena(&self) -> &Arena {
         &self.arena
+    }
+    pub fn perception(&self) -> &Perception {
+        &self.perception
     }
     pub fn motor(&self) -> &ProceduralGait {
         &self.motor
@@ -275,15 +280,14 @@ impl Hunt {
         }
     }
 
-    fn begin_leap(&mut self, l: f64) -> Result<bool, String> {
+    fn begin_leap(&mut self, l: f64, target: Evidence) -> Result<bool, String> {
         let base = self.motor.frame().clone();
         let from = base.body.origin.xy();
-        let prey = &self.prey[0];
         // Gravity is physical. The rig's mm-to-u conversion keeps all
         // trajectory samples in the same canonical coordinates as the feet.
         let gravity = self.motor.rig().units.mm_to_u(9806.65)?;
         let duration = 0.075;
-        let goal = prey.position.xy() + prey.velocity * (duration + 0.06);
+        let goal = target.position + target.velocity.unwrap_or_default() * (duration + 0.06);
         let heading = Vec2::from_angle(base.body.yaw);
         let offset = goal - from - heading * self.motor.rig().mouth.x;
         if offset.len() > 2.5 * l
@@ -312,32 +316,75 @@ impl Hunt {
         self.tick += 1;
         self.phase_time += dt;
         self.events.clear();
-        self.vibration_age += dt;
-        let hunter = self.frame.body.origin.xy();
-        for prey in &mut self.prey {
+        let body = self.frame.body;
+        let hunter = body.origin.xy();
+        let mut pulses = Vec::new();
+        let mut visual = Vec::new();
+        for (id, prey) in self.prey.iter_mut().enumerate() {
             let margin = prey.radius();
             let event = prey.advance(dt, hunter, |a, b| self.arena.clear(a, b, margin));
             if event == Some(Event::Vibration) {
-                self.vibration_age = 0.0;
+                pulses.push(GroundPulse {
+                    id: id as u64,
+                    position: prey.position.xy(),
+                    amplitude: 1.0,
+                });
             }
             self.events.extend(event);
+            if matches!(
+                prey.state,
+                PreyState::Free | PreyState::Detected | PreyState::Attacked | PreyState::Escaped
+            ) {
+                visual.push(Visual {
+                    id: id as u64,
+                    position: prey.position,
+                    velocity: prey.velocity,
+                    class: procedural_senses::prey_class(prey.kind),
+                });
+            }
         }
+        let observer = Observer {
+            center: hunter,
+            heading: body.yaw,
+        };
+        self.perception
+            .sample(self.tick as f64 * dt, observer, &visual, &pulses, |a, b| {
+                self.arena.clear(a, b, 0.0)
+            })?;
+
         let l = self.motor.rig().body_length_u;
-        let prey = &self.prey[0];
-        let distance = prey.position.xy().dist(hunter);
-        let visible = self.arena.clear(hunter, prey.position.xy(), 0.0);
-        let sensed = visible && distance <= l * 4.8
-            || self.species == Species::Trochosa && self.vibration_age < 0.22 && distance < 4.0 * l;
-        if sensed {
-            self.observed = prey.position.xy();
+        for (id, &place) in self.arena.interests().iter().enumerate() {
+            if hunter.dist(place) < 0.75 * l && self.arena.clear(hunter, place, 0.0) {
+                self.perception
+                    .remember_place(LandmarkKind::Interest, id, place);
+            }
         }
         let halted = GroundCommand::default();
+        let live = self.perception.live(0);
+        let target = self.perception.track(0);
+        let observed = target.map_or(hunter, |estimate| estimate.position);
+        let velocity = target
+            .and_then(|estimate| estimate.velocity)
+            .unwrap_or_default();
+        let distance = target.map_or(f64::INFINITY, |estimate| estimate.position.dist(hunter));
+        if target.is_none()
+            && matches!(
+                self.phase,
+                HuntPhase::Orient
+                    | HuntPhase::Approach
+                    | HuntPhase::Pursue
+                    | HuntPhase::Intercept
+                    | HuntPhase::Stalk
+            )
+        {
+            self.enter(HuntPhase::Observe);
+        }
         let reach = 0.32 * l;
 
         match self.phase {
             HuntPhase::Observe => {
                 self.ground(halted)?;
-                if sensed && self.phase_time >= 0.08 {
+                if live.is_some() && self.phase_time >= 0.08 {
                     self.events.extend(self.prey[0].detect());
                     self.enter(if self.species == Species::Phidippus {
                         HuntPhase::Orient
@@ -347,41 +394,46 @@ impl Hunt {
                 }
             }
             HuntPhase::Orient => {
-                self.drive(self.observed, 0.0, 0.0)?;
+                self.drive(observed, 0.0, 0.0)?;
                 let heading = Vec2::from_angle(self.frame.body.yaw);
-                if heading.dot((self.observed - hunter).normalized_or_zero()) > 0.97 {
+                if heading.dot((observed - hunter).normalized_or_zero()) > 0.97 {
                     self.enter(HuntPhase::Approach);
                 }
             }
             HuntPhase::Approach => {
-                let ready = sensed && distance < 1.95 * l && self.prey[0].position.z < 0.08 * l;
-                self.drive(self.observed, if ready { 0.0 } else { 0.32 }, 1.65 * l)?;
-                if ready && self.settled() {
-                    self.begin_leap(l)?;
+                let ready = live.filter(|estimate| {
+                    distance < 1.95 * l && estimate.height.is_some_and(|z| z < 0.08 * l)
+                });
+                self.drive(observed, if ready.is_some() { 0.0 } else { 0.32 }, 1.65 * l)?;
+                if self.settled() {
+                    if let Some(estimate) = ready {
+                        self.begin_leap(l, estimate)?;
+                    }
                 }
             }
             HuntPhase::Pursue => {
-                self.drive(self.observed, 0.52, 0.78 * l)?;
-                if sensed && distance < 1.8 * l {
+                self.drive(observed, 0.52, 0.78 * l)?;
+                if live.is_some() && distance < 1.8 * l {
                     self.enter(HuntPhase::Intercept);
                 }
             }
             HuntPhase::Intercept => {
-                let predicted = self.observed + self.prey[0].velocity * 0.12;
+                let predicted = observed + velocity * 0.12;
                 self.drive(predicted, 0.29, 1.07 * l)?;
-                if sensed && distance < 1.34 * l {
+                if live.is_some() && distance < 1.34 * l {
                     self.enter(HuntPhase::Stalk);
                 }
             }
             HuntPhase::Stalk => {
-                let predicted = self.observed + self.prey[0].velocity * 0.07;
+                let predicted = observed + velocity * 0.07;
                 self.drive(predicted, 0.13, 0.96 * l)?;
                 if distance > 1.52 * l {
                     self.enter(HuntPhase::Intercept);
-                } else if sensed
+                } else if live
+                    .and_then(|estimate| estimate.height)
+                    .is_some_and(|z| z <= 0.08 * l)
                     && distance < 1.24 * l
                     && self.phase_time >= STALK_TIME
-                    && self.prey[0].position.z <= 0.08 * l
                 {
                     self.lunge_direction = (predicted - hunter).normalized_or_zero();
                     self.events.extend(self.prey[0].attack());
