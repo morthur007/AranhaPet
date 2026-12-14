@@ -200,3 +200,39 @@ fn refined_actions_have_distinct_distance_and_timing() {
         assert_eq!(hunt.prey()[0].state, PreyState::Held);
     }
 }
+
+#[test]
+fn needs_change_the_choice_to_wait_rest_or_hunt() {
+    let mut hunt = run(Species::Trochosa, Kind::Cricket);
+    let sated = spider_brain::physiology::Needs {
+        hunger: 0.05,
+        ..hunt.needs()
+    };
+    hunt = hunt.with_initial_needs(sated).unwrap();
+    for _ in 0..200 {
+        hunt.step().unwrap();
+        assert_eq!(hunt.phase(), HuntPhase::Observe);
+    }
+
+    let initial = spider_brain::physiology::Needs {
+        energy: 0.24,
+        fatigue: 0.76,
+        ..run(Species::Trochosa, Kind::Cricket).needs()
+    };
+    let mut hunt = run(Species::Trochosa, Kind::Cricket)
+        .with_initial_needs(initial)
+        .unwrap();
+    hunt.step().unwrap();
+    assert_eq!(hunt.phase(), HuntPhase::Rest);
+    assert_eq!(hunt.prey()[0].state, PreyState::Free);
+    for _ in 0..4000 {
+        hunt.step().unwrap();
+        if hunt.phase() == HuntPhase::Done {
+            break;
+        }
+    }
+    assert_eq!(hunt.phase(), HuntPhase::Done);
+    assert!(hunt.needs().energy > initial.energy);
+    assert!(hunt.needs().hunger < initial.hunger);
+    assert_eq!(hunt.needs().silk, None);
+}

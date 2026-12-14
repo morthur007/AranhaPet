@@ -44,3 +44,17 @@ pub fn write_senses(
     }
     write!(out, "]}}")
 }
+
+pub fn write_needs(mut out: impl Write, needs: spider_brain::physiology::Needs) -> io::Result<()> {
+    write!(
+        out,
+        ",\"needs\":{{\"hunger\":{},\"energy\":{},\"fatigue\":{},\"hydration\":{},\"curiosity\":{},\"fear\":{},\"silk\":",
+        needs.hunger, needs.energy, needs.fatigue, needs.hydration, needs.curiosity, needs.fear,
+    )?;
+    if let Some(silk) = needs.silk {
+        write!(out, "{silk}")?;
+    } else {
+        write!(out, "null")?;
+    }
+    write!(out, "}}")
+}

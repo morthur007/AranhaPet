@@ -99,3 +99,28 @@ fn widow_builds_captures_repairs_and_feeds() {
     assert!(session.events().is_empty());
     assert_eq!(session.feeds(), 1);
 }
+
+#[test]
+fn widow_rests_before_building_when_depleted() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let session = WebSession::load(&root).unwrap();
+    let initial = spider_brain::physiology::Needs {
+        energy: 0.24,
+        fatigue: 0.76,
+        silk: Some(0.0),
+        ..session.needs()
+    };
+    let mut session = session.with_initial_needs(initial).unwrap();
+    session.step().unwrap();
+    assert_eq!(session.phase(), WebPhase::Rest);
+    assert!(session.web().threads().is_empty());
+    for _ in 0..6000 {
+        session.step().unwrap();
+        if !session.web().threads().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(session.web().threads().len(), 1);
+    assert!(session.needs().energy > initial.energy);
+    assert!(session.silk_remaining() > 0.0);
+}

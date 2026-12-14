@@ -58,14 +58,21 @@ fn write(
             write!(out, "{:?}", [xy(rect.min), xy(rect.max)])?;
         }
         write!(out, "]}}")?;
-        procedural_perception::write_senses(out, hunt.perception(), Some(0), None)
+        procedural_perception::write_senses(&mut *out, hunt.perception(), Some(0), None)?;
+        procedural_perception::write_needs(out, hunt.needs())
     })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = env::args_os()
-        .nth(1)
-        .ok_or("usage: procedural_hunt OUTPUT")?;
+    let mut args = env::args_os().skip(1);
+    let dir = args
+        .next()
+        .ok_or("usage: procedural_hunt OUTPUT [--rest-demo]")?;
+    let rest_demo = match args.next() {
+        None => false,
+        Some(flag) if flag == "--rest-demo" && args.next().is_none() => true,
+        _ => return Err("usage: procedural_hunt OUTPUT [--rest-demo]".into()),
+    };
     let dir = Path::new(&dir);
     fs::create_dir_all(dir)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -74,13 +81,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         summary,
         "species\tprey\tseconds\tattacks\tescapes\tterminal"
     )?;
-    for (species, kind) in [
-        (Species::Phidippus, Kind::Fly),
-        (Species::Phidippus, Kind::Ant),
-        (Species::Trochosa, Kind::Cricket),
-        (Species::Trochosa, Kind::Caterpillar),
-    ] {
+    let scenarios: &[_] = if rest_demo {
+        &[(Species::Trochosa, Kind::Cricket)]
+    } else {
+        &[
+            (Species::Phidippus, Kind::Fly),
+            (Species::Phidippus, Kind::Ant),
+            (Species::Trochosa, Kind::Cricket),
+            (Species::Trochosa, Kind::Caterpillar),
+        ]
+    };
+    for &(species, kind) in scenarios {
         let mut hunt = Hunt::load(&root, species, kind)?;
+        if rest_demo {
+            let initial = spider_brain::physiology::Needs {
+                energy: 0.24,
+                fatigue: 0.76,
+                ..hunt.needs()
+            };
+            hunt = hunt.with_initial_needs(initial)?;
+        }
         let mut trace = BufWriter::new(File::create(dir.join(format!(
             "{}-{}.jsonl",
             species.id(),

@@ -1,6 +1,7 @@
 //! Pure deterministic canonical behavioural policy. No motor or world dependencies.
 #![forbid(unsafe_code)]
 mod config;
+pub mod physiology;
 mod policy;
 pub mod senses;
 mod types;

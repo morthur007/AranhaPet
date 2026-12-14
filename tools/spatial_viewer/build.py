@@ -37,7 +37,7 @@ def read_rig(frame):
     }
 
 
-HUNT_PHASES = {"Observe", "Orient", "Approach", "Pursue", "Intercept", "Stalk", "Prepare",
+HUNT_PHASES = {"Observe", "Rest", "Orient", "Approach", "Pursue", "Intercept", "Stalk", "Prepare",
                "Impulse", "Flight", "Lunge", "Land", "Recover", "Feed", "Done"}
 PREY_STATES = {"Free", "Detected", "Attacked", "Held", "Immobilized", "Escaped", "Consumed"}
 ECO_EVENTS = {"Landed", "TookOff", "Vibration", "Detected", "Attacked",
@@ -75,7 +75,7 @@ def read_hunt(hunt):
             "prey": prey, "obstacles": obstacles}
 
 
-WEB_PHASES = {"Survey", "Weave", "Watch", "Respond", "Wrap", "Feed", "Repair", "Done"}
+WEB_PHASES = {"Survey", "Rest", "Weave", "Watch", "Respond", "Wrap", "Feed", "Repair", "Done"}
 WEB_EVENTS = {"Laid", "Crossed", "Bypassed", "Snared", "Escaped", "Broken",
               "Vibration", "Repaired", "Immobilized", "Fed"}
 VISITOR_STATES = {"Crossing", "Bypassed", "Escaped", "Retained", "Immobilized", "Consumed"}
@@ -143,6 +143,18 @@ def read_senses(senses):
     return {"focus": focus, "places": places}
 
 
+def read_needs(needs):
+    fields = ("hunger", "energy", "fatigue", "hydration", "curiosity", "fear")
+    if not isinstance(needs, dict):
+        raise ValueError("invalid needs")
+    values = [needs.get(field) for field in fields]
+    silk = needs.get("silk")
+    if (not finite_vector(values, len(fields)) or any(not 0 <= value <= 1 for value in values)
+            or silk is not None and (not finite_vector([silk], 1) or not 0 <= silk <= 1)):
+        raise ValueError("invalid normalized need")
+    return {**dict(zip(fields, values)), "silk": silk}
+
+
 def read_frames(path):
     frames = []
     with path.open(encoding="utf-8") as stream:
@@ -176,6 +188,8 @@ def read_frames(path):
                 frame["web"] = read_web(f["web"])
             if "senses" in f:
                 frame["senses"] = read_senses(f["senses"])
+            if "needs" in f:
+                frame["needs"] = read_needs(f["needs"])
             frames.append(frame)
     if not frames:
         raise ValueError("empty pose trace")

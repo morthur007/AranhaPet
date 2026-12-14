@@ -1,8 +1,9 @@
 //! Deterministic skill controller for the flat-world hunt laboratory.
 use crate::{
     procedural_gait::{GroundCommand, ProceduralGait, Species},
-    procedural_senses,
+    procedural_needs, procedural_senses,
 };
+use spider_brain::physiology::{Needs, Physiology};
 use spider_brain::senses::{Evidence, GroundPulse, LandmarkKind, Observer, Perception, Visual};
 use spider_core::{
     biomechanics::{solve_leg, Frame3D},
@@ -25,6 +26,7 @@ fn smooth(value: f64) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HuntPhase {
     Observe,
+    Rest,
     Orient,
     Approach,
     Pursue,
@@ -60,6 +62,8 @@ pub struct Hunt {
     frame: Frame3D,
     leap: Option<Leap>,
     perception: Perception,
+    physiology: Physiology,
+    inspected_prey: bool,
     lunge_direction: Vec2,
     ground_trim: Vec2,
 }
@@ -93,9 +97,20 @@ impl Hunt {
             tick: 0,
             leap: None,
             perception: Perception::new(procedural_senses::profile(species), l)?,
+            physiology: Physiology::new(procedural_senses::profile(species), None)?,
+            inspected_prey: false,
             lunge_direction: Vec2::ZERO,
             ground_trim: Vec2::ZERO,
         })
+    }
+
+    pub fn with_initial_needs(mut self, initial: Needs) -> Result<Self, String> {
+        self.physiology.restore(initial)?;
+        Ok(self)
+    }
+
+    pub fn needs(&self) -> Needs {
+        self.physiology.state()
     }
 
     pub fn frame(&self) -> &Frame3D {
@@ -361,6 +376,15 @@ impl Hunt {
         }
         let halted = GroundCommand::default();
         let live = self.perception.live(0);
+        if let Some(estimate) = live {
+            if !self.inspected_prey && estimate.class.is_some() {
+                self.physiology.inspected();
+                self.inspected_prey = true;
+            }
+            if !pulses.is_empty() && estimate.channel == spider_brain::senses::Channel::Ground {
+                self.physiology.alarm(0.17)?;
+            }
+        }
         let target = self.perception.track(0);
         let observed = target.map_or(hunter, |estimate| estimate.position);
         let velocity = target
@@ -380,11 +404,35 @@ impl Hunt {
             self.enter(HuntPhase::Observe);
         }
         let reach = 0.32 * l;
-
-        match self.phase {
+        if self.physiology.needs_rest()
+            && matches!(
+                self.phase,
+                HuntPhase::Observe
+                    | HuntPhase::Orient
+                    | HuntPhase::Approach
+                    | HuntPhase::Pursue
+                    | HuntPhase::Intercept
+                    | HuntPhase::Stalk
+            )
+        {
+            self.enter(HuntPhase::Rest);
+        }
+        let action = self.phase;
+        let food_before = self.prey[0].nutrition;
+        match action {
+            HuntPhase::Rest => {
+                self.ground(halted)?;
+                if self.physiology.rested() && self.settled() {
+                    self.enter(HuntPhase::Observe);
+                }
+            }
             HuntPhase::Observe => {
                 self.ground(halted)?;
-                if live.is_some() && self.phase_time >= 0.08 {
+                if live.is_some()
+                    && self.physiology.wants_food()
+                    && self.physiology.can_strike()
+                    && self.phase_time >= self.physiology.observation_seconds()
+                {
                     self.events.extend(self.prey[0].detect());
                     self.enter(if self.species == Species::Phidippus {
                         HuntPhase::Orient
@@ -402,7 +450,9 @@ impl Hunt {
             }
             HuntPhase::Approach => {
                 let ready = live.filter(|estimate| {
-                    distance < 1.95 * l && estimate.height.is_some_and(|z| z < 0.08 * l)
+                    self.physiology.can_strike()
+                        && distance < 1.95 * l
+                        && estimate.height.is_some_and(|z| z < 0.08 * l)
                 });
                 self.drive(observed, if ready.is_some() { 0.0 } else { 0.32 }, 1.65 * l)?;
                 if self.settled() {
@@ -434,6 +484,7 @@ impl Hunt {
                     .is_some_and(|z| z <= 0.08 * l)
                     && distance < 1.24 * l
                     && self.phase_time >= STALK_TIME
+                    && self.physiology.can_strike()
                 {
                     self.lunge_direction = (predicted - hunter).normalized_or_zero();
                     self.events.extend(self.prey[0].attack());
@@ -528,6 +579,23 @@ impl Hunt {
             reach * 1.5,
             self.phase == HuntPhase::Feed,
         ));
+        let measured = procedural_needs::effort(&self.motor, body, self.frame.body);
+        let skill_load: f64 = match action {
+            HuntPhase::Impulse | HuntPhase::Lunge => 0.88,
+            HuntPhase::Flight => 0.32,
+            HuntPhase::Prepare | HuntPhase::Feed => 0.14,
+            _ => 0.0,
+        };
+        let rest = matches!(
+            action,
+            HuntPhase::Rest | HuntPhase::Observe | HuntPhase::Recover
+        ) && measured < 0.06;
+        self.physiology
+            .advance(dt, measured.max(skill_load), rest)?;
+        self.physiology.meal(self.prey[0].nutrition - food_before)?;
+        if self.events.contains(&Event::Escaped) {
+            self.physiology.alarm(0.27)?;
+        }
         self.present_ground_pose(l);
         self.frame.tick = self.tick;
         Ok(())

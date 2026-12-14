@@ -93,7 +93,8 @@ fn pose(
                 .rev()
                 .find(|&id| sense.live(id).is_some())
                 .or_else(|| ids.rev().find(|&id| sense.track(id).is_some()));
-            procedural_perception::write_senses(out, sense, target, session.active_cue())
+            procedural_perception::write_senses(&mut *out, sense, target, session.active_cue())?;
+            procedural_perception::write_needs(out, session.needs())
         },
     )
 }

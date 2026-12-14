@@ -1,6 +1,7 @@
 //! Autonomous planar cobweb construction, signal-driven response and repair.
 use crate::procedural_gait::{GroundCommand, ProceduralGait, Species};
-use crate::procedural_senses;
+use crate::{procedural_needs, procedural_senses};
+use spider_brain::physiology::{Needs, Physiology};
 use spider_brain::senses::{LandmarkKind, Observer, Perception, Visual, WebCue};
 use spider_core::{biomechanics::Frame3D, Vec2};
 use spider_eco::{
@@ -17,6 +18,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebPhase {
     Survey,
+    Rest,
     Weave,
     Watch,
     Respond,
@@ -116,7 +118,8 @@ pub struct WebSession {
     nodes: [Option<usize>; 9],
     last_node: usize,
     next_visit: usize,
-    remaining: f64,
+    physiology: Physiology,
+    rest_resume: Option<(WebPhase, f64)>,
     events: Vec<WebEvent>,
     visitors: Vec<Visitor>,
     signals: Vec<Signal>,
@@ -178,7 +181,11 @@ impl WebSession {
             nodes: [None; 9],
             last_node: 0,
             next_visit: 0,
-            remaining: 7_000.0,
+            physiology: Physiology::new(
+                procedural_senses::profile(Species::Latrodectus),
+                Some(7_000.0),
+            )?,
+            rest_resume: None,
             events: Vec::new(),
             visitors: Vec::new(),
             signals: Vec::new(),
@@ -190,6 +197,15 @@ impl WebSession {
             next_wave: 0,
             feeds: 0,
         })
+    }
+
+    pub fn with_initial_needs(mut self, initial: Needs) -> Result<Self, String> {
+        self.physiology.restore(initial)?;
+        Ok(self)
+    }
+
+    pub fn needs(&self) -> Needs {
+        self.physiology.state()
     }
 
     pub fn frame(&self) -> &Frame3D {
@@ -224,7 +240,7 @@ impl WebSession {
         self.feeds
     }
     pub fn silk_remaining(&self) -> f64 {
-        self.remaining
+        self.physiology.silk_available().unwrap_or(0.0)
     }
 
     fn node_point(&self, node: usize) -> Vec2 {
@@ -281,12 +297,9 @@ impl WebSession {
         Ok(arrived)
     }
 
-    fn spend(&mut self, amount: f64) -> Result<(), String> {
-        if self.remaining < amount {
-            return Err("silk reserve depleted".into());
-        }
-        self.remaining -= amount;
-        Ok(())
+    fn rest_until(&mut self, silk: f64) {
+        self.rest_resume = Some((self.phase, silk));
+        self.phase = WebPhase::Rest;
     }
 
     fn visit(&mut self) -> Result<(), String> {
@@ -299,7 +312,11 @@ impl WebSession {
         if self.walk(at - self.motor.rig().spinneret, 0.46)? {
             if let Some(material) = visit.material {
                 let from = self.nodes[self.last_node].ok_or("silk source not installed")?;
-                self.spend(self.web.nodes()[from].dist(at))?;
+                let length = self.web.nodes()[from].dist(at);
+                if !self.physiology.spend_silk(length) {
+                    self.rest_until(length);
+                    return Ok(());
+                }
                 let to = self.web.anchor(at)?;
                 self.web.connect(from, to, material)?;
                 self.nodes[visit.node] = Some(to);
@@ -406,7 +423,29 @@ impl WebSession {
             &[],
             |a, b| self.arena.clear(a, b, 0.0),
         )?;
-        match self.phase {
+        if self.physiology.needs_rest()
+            && matches!(
+                self.phase,
+                WebPhase::Survey | WebPhase::Weave | WebPhase::Watch | WebPhase::Repair
+            )
+        {
+            self.rest_until(0.0);
+        }
+        let action = self.phase;
+        let food_before = self.visitors.iter().map(|prey| prey.nutrition).sum::<f64>();
+        match action {
+            WebPhase::Rest => {
+                let radius = self.motor.rig().r_max;
+                let arena = &self.arena;
+                self.motor
+                    .step_lab_in(GroundCommand::default(), |a, b| arena.clear(a, b, radius))?;
+                if let Some((resume, silk)) = self.rest_resume {
+                    if self.physiology.rested() && self.silk_remaining() >= silk {
+                        self.phase = resume;
+                        self.rest_resume = None;
+                    }
+                }
+            }
             WebPhase::Survey => {
                 if self.walk(self.site - self.motor.rig().spinneret, 0.42)? {
                     let hub = self.web.anchor(self.site)?;
@@ -419,11 +458,11 @@ impl WebSession {
             WebPhase::Weave => self.visit()?,
             WebPhase::Watch => {
                 let settled = self.walk(self.site - self.motor.rig().spinneret, 0.44)?;
-                if let Some(i) = self
-                    .signals
-                    .iter()
-                    .position(|signal| signal.due <= self.clock)
-                {
+                if let Some(i) = self.signals.iter().position(|signal| {
+                    signal.due <= self.clock
+                        && (!matches!(signal.crossing, Crossing::Caught { .. })
+                            || self.physiology.wants_food() && self.physiology.can_strike())
+                }) {
                     if settled {
                         let signal = self.signals.remove(i);
                         let edge = signal.crossing.edge();
@@ -439,6 +478,9 @@ impl WebSession {
                             self.perception.hear_web(edge, ends, point, signal.strength)
                         {
                             self.events.push(WebEvent::Vibration);
+                            if next == WebPhase::Repair {
+                                self.physiology.alarm((cue.confidence * 0.70).min(1.0))?;
+                            }
                             self.active = Some(Response {
                                 cue,
                                 prey: signal.prey,
@@ -458,11 +500,14 @@ impl WebSession {
                     0.50,
                 )? {
                     if self.repair_end {
-                        self.spend(strand.length)?;
-                        self.web.repair(edge)?;
-                        self.events.push(WebEvent::Repaired);
-                        self.active = None;
-                        self.phase = WebPhase::Watch;
+                        if self.physiology.spend_silk(strand.length) {
+                            self.web.repair(edge)?;
+                            self.events.push(WebEvent::Repaired);
+                            self.active = None;
+                            self.phase = WebPhase::Watch;
+                        } else {
+                            self.rest_until(strand.length);
+                        }
                     } else {
                         self.repair_end = true;
                     }
@@ -502,6 +547,16 @@ impl WebSession {
             }
             WebPhase::Done => {}
         }
+        let measured = procedural_needs::effort(&self.motor, body, self.frame().body);
+        let floor: f64 = match action {
+            WebPhase::Weave | WebPhase::Repair => 0.16,
+            WebPhase::Wrap | WebPhase::Feed => 0.12,
+            _ => 0.0,
+        };
+        let resting = matches!(action, WebPhase::Rest | WebPhase::Watch) && measured < 0.06;
+        self.physiology.advance(dt, measured.max(floor), resting)?;
+        let food_after = self.visitors.iter().map(|prey| prey.nutrition).sum::<f64>();
+        self.physiology.meal(food_after - food_before)?;
         Ok(())
     }
 }

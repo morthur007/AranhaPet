@@ -90,6 +90,8 @@ elements.clear();
 const webStages = ['Weave', 'Watch', 'Repair', 'Done'];
 for (const pose of poses) {
     delete pose.hunt;
+    pose.needs = {hunger: .58, energy: .7, fatigue: .3, hydration: .8,
+        curiosity: .55, fear: pose.tick === 2 ? .4 : 0, silk: .6};
     pose.senses = {
         focus: pose.tick === 0 ? null : {
             position: [4, -12], channel: 'silk', current: pose.tick === 1,
@@ -121,6 +123,9 @@ tick(2510, 1);
 assert.match(element('status').textContent, /Z -18 u.*Fio rompeu.*Vibração da teia · ±21 u/);
 webCues.children[2].onclick();
 tick(2520, 2);
+assert.equal(element('needs-panel').hidden, false);
+assert.equal(element('need-value-fear').textContent, '40%');
+assert.equal(element('need-meter-silk').value, .6);
 assert.match(element('status').textContent, /Posição lembrada/);
 element('senses').checked = false;
 element('senses').onchange();
