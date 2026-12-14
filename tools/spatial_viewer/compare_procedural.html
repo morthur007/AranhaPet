@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AranhaPet · Comparação de passada</title>
+<style>
+    body { background: #151a23; color: #ebedf3; font: 16px system-ui; margin: 24px }
+    header, .panels { display: flex; gap: 14px; flex-wrap: wrap; align-items: center }
+    .panels { margin-top: 16px }
+    section { min-width: min(100%, 320px); flex: 1; background: #232b39; border-radius: 10px; overflow: hidden }
+    h1 { margin: 0 0 12px; font-size: 1.5rem }
+    h2 { margin: 12px 14px 0; font-size: 1rem }
+    select, button { font: inherit; background: #303b4c; color: inherit; border: 1px solid #66758b; padding: 5px 8px; border-radius: 5px }
+    input { vertical-align: middle; accent-color: #72cfb5 }
+    canvas { display: block; width: 100%; aspect-ratio: 4 / 3 }
+    p, output { color: #bdc7d8 }
+</style>
+<h1>__TITLE__</h1>
+<header>
+    <label>Espécie <select id="species">__SPECIES__</select></label>
+    <label id="maneuver-label">Manobra <select id="maneuver">__MANEUVERS__</select></label>
+    <button id="play">Pausar</button>
+    <label>Quadro <input id="seek" type="range" min="0" value="0"></label>
+    <label>Vista <select id="view"><option value="oblique">Oblíqua</option><option value="top">De cima</option></select></label>
+</header>
+<div class="panels">
+    <section><h2>Versão anterior <output id="speed-0"></output></h2><canvas id="panel-0"></canvas></section>
+    <section><h2>Passada ampliada <output id="speed-1"></output></h2><canvas id="panel-1"></canvas></section>
+</div>
+<p>Corpo fixo no centro e mesma escala nos dois lados. Verde em apoio, âmbar em balanço. Reprodução a 0,35×.</p>
+<script id="data" type="application/json">__COMPARISON__</script>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const data = JSON.parse(byId('data').textContent);
+const species = byId('species'), seek = byId('seek'), button = byId('play');
+const canvases = [byId('panel-0'), byId('panel-1')];
+let playing = true, index = 0, elapsed = 0, last = null;
+const maneuver = byId('maneuver');
+const runs = () => data[maneuver.value][species.value];
+byId('maneuver-label').hidden = Object.keys(data).length === 1;
+
+function render(canvas, run) {
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    const width = Math.round(canvas.clientWidth * ratio);
+    const height = Math.round(canvas.clientHeight * ratio);
+    if (!width || !height) return;
+    if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+    }
+    const ctx = canvas.getContext('2d'), {rig} = run;
+    const frame = run.poses[index];
+    const top = byId('view').value === 'top';
+    const scale = Math.min(width, height) / (2.1 * Math.max(...runs().map(item => item.rig.extent)));
+    const xy = ([x, y, z]) => [width / 2 + x * scale, height / 2 + (top ? y : .57 * y - .85 * z) * scale];
+    ctx.clearRect(0, 0, width, height);
+    ctx.strokeStyle = '#414e62';
+    ctx.lineWidth = ratio;
+    ctx.beginPath();
+    ctx.moveTo(0, height / 2);
+    ctx.lineTo(width, height / 2);
+    ctx.moveTo(width / 2, 0);
+    ctx.lineTo(width / 2, height);
+    ctx.stroke();
+    ctx.lineCap = 'round';
+    for (const [stance, joints] of frame.legs) {
+        ctx.strokeStyle = stance ? '#75b99c' : '#ffc36f';
+        ctx.lineWidth = 1.8 * ratio;
+        ctx.beginPath();
+        ctx.moveTo(...xy(joints[0]));
+        for (const point of joints.slice(1)) ctx.lineTo(...xy(point));
+        ctx.stroke();
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.beginPath();
+        ctx.arc(...xy(joints[7]), 3 * ratio, 0, 2 * Math.PI);
+        ctx.fill();
+    }
+    for (const [key, color] of [['abdomen', '#655970'], ['prosoma', '#a89ab0']]) {
+        const [center, radii] = rig[key];
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        const vertical = top ? radii[1] : Math.hypot(.57 * radii[1], .85 * radii[2]);
+        ctx.ellipse(...xy(center), radii[0] * scale, vertical * scale, 0, 0, 2 * Math.PI);
+        ctx.fill();
+    }
+}
+
+function draw() {
+    runs().forEach((run, i) => {
+        render(canvases[i], run);
+        const pose = run.poses[index];
+        const motion = maneuver.value === 'sprint' ? `${pose.speed.toFixed(1)} u/s` : `${pose.yawRate.toFixed(3)} rad/s`;
+        byId(`speed-${i}`).textContent = `· ${motion}`;
+    });
+    seek.value = index;
+}
+function setPlaying(value) {
+    playing = value;
+    button.textContent = playing ? 'Pausar' : 'Reproduzir';
+}
+function loop(now) {
+    if (last !== null && playing) elapsed += Math.min(100, now - last);
+    last = now;
+    const tick = 1000 / (60 * .35);
+    if (elapsed >= tick) {
+        index = (index + Math.floor(elapsed / tick)) % runs()[0].poses.length;
+        elapsed %= tick;
+        draw();
+    }
+    requestAnimationFrame(loop);
+}
+seek.max = runs()[0].poses.length - 1;
+seek.oninput = () => { setPlaying(false); index = Number(seek.value); elapsed = 0; draw(); };
+species.onchange = maneuver.onchange = () => { index = 0; elapsed = 0; draw(); };
+byId('view').onchange = draw;
+button.onclick = () => setPlaying(!playing);
+window.addEventListener('resize', draw);
+draw();
+requestAnimationFrame(loop);
+</script>
+</html>
