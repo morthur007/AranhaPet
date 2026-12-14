@@ -155,6 +155,39 @@ def read_needs(needs):
     return {**dict(zip(fields, values)), "silk": silk}
 
 
+STRATEGIES = ("leap", "close_leap", "predictive_lunge", "close_lunge", "swift_wrap", "deliberate_wrap")
+
+
+def read_experience(experience):
+    if not isinstance(experience, dict):
+        raise ValueError("invalid experience frame")
+    decision = experience.get("decision")
+    if decision is not None:
+        if (not isinstance(decision, dict) or decision.get("strategy") not in STRATEGIES
+                or not isinstance(decision.get("candidates"), list) or len(decision["candidates"]) != 2):
+            raise ValueError("invalid strategy decision")
+        candidates = []
+        for row in decision["candidates"]:
+            if (not isinstance(row, dict) or row.get("strategy") not in STRATEGIES
+                    or not finite_vector([row.get("probability"), row.get("utility")], 2)
+                    or not 0 <= row["probability"] <= 1
+                    or type(row.get("attempts")) is not int or row["attempts"] < 0):
+                raise ValueError("invalid strategy candidate")
+            candidates.append({key: row[key] for key in ("strategy", "probability", "utility", "attempts")})
+        if decision["strategy"] not in [candidate["strategy"] for candidate in candidates]:
+            raise ValueError("strategy missing from candidates")
+        decision = {"strategy": decision["strategy"], "candidates": candidates}
+    outcome = experience.get("outcome")
+    if outcome is not None:
+        if (not isinstance(outcome, dict) or outcome.get("strategy") not in STRATEGIES
+                or type(outcome.get("success")) is not bool
+                or not finite_vector([outcome.get("benefit"), outcome.get("cost")], 2)
+                or not all(0 <= outcome[key] <= 1 for key in ("benefit", "cost"))):
+            raise ValueError("invalid strategy outcome")
+        outcome = {key: outcome[key] for key in ("strategy", "success", "benefit", "cost")}
+    return {"decision": decision, "outcome": outcome}
+
+
 def read_frames(path):
     frames = []
     with path.open(encoding="utf-8") as stream:
@@ -190,6 +223,8 @@ def read_frames(path):
                 frame["senses"] = read_senses(f["senses"])
             if "needs" in f:
                 frame["needs"] = read_needs(f["needs"])
+            if "experience" in f:
+                frame["experience"] = read_experience(f["experience"])
             frames.append(frame)
     if not frames:
         raise ValueError("empty pose trace")

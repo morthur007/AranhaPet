@@ -94,22 +94,24 @@ fn pose(
                 .find(|&id| sense.live(id).is_some())
                 .or_else(|| ids.rev().find(|&id| sense.track(id).is_some()));
             procedural_perception::write_senses(&mut *out, sense, target, session.active_cue())?;
-            procedural_perception::write_needs(out, session.needs())
+            procedural_perception::write_needs(&mut *out, session.needs())?;
+            procedural_perception::write_experience(out, session.brain())
         },
     )
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = env::args_os()
-        .nth(1)
-        .ok_or("usage: procedural_web OUTPUT")?;
-    let directory = Path::new(&directory);
-    fs::create_dir_all(directory)?;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut session = WebSession::load(&root)?;
+fn run_trial(
+    mut session: WebSession,
+    directory: &Path,
+    suffix: &str,
+) -> Result<WebSession, Box<dyn std::error::Error>> {
     let dt = session.motor().lab_tick_seconds();
-    let mut poses = BufWriter::new(File::create(directory.join("latrodectus-teia.jsonl"))?);
-    let mut log = BufWriter::new(File::create(directory.join("teia-eventos.tsv"))?);
+    let mut poses = BufWriter::new(File::create(
+        directory.join(format!("latrodectus-teia{suffix}.jsonl")),
+    )?);
+    let mut log = BufWriter::new(File::create(
+        directory.join(format!("teia-eventos{suffix}.tsv")),
+    )?);
     writeln!(log, "seconds\tphase\tevent\tstrands\tsilk_remaining")?;
     pose(&mut poses, &session, 0, &[])?;
     let mut events = Vec::new();
@@ -132,9 +134,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if session.phase() == WebPhase::Done {
                 poses.flush()?;
                 log.flush()?;
-                return Ok(());
+                return Ok(session);
             }
         }
     }
     Err(format!("the web trial ended in {:?}", session.phase()).into())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args_os().skip(1);
+    let directory = args
+        .next()
+        .ok_or("usage: procedural_web OUTPUT [--experience-demo]")?;
+    let experience_demo = match args.next() {
+        None => false,
+        Some(flag) if flag == "--experience-demo" && args.next().is_none() => true,
+        _ => return Err("usage: procedural_web OUTPUT [--experience-demo]".into()),
+    };
+    let directory = Path::new(&directory);
+    fs::create_dir_all(directory)?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if experience_demo {
+        let mut log = BufWriter::new(File::create(directory.join("experience.tsv"))?);
+        writeln!(
+            log,
+            "species\ttrial\tstrategy\tprevious\tprobability\tsuccess\tcost\tbenefit"
+        )?;
+        let mut experience = spider_brain::experience::Experience::default();
+        for trial in 1..=3 {
+            let session = WebSession::load(&root)?.with_experience(experience);
+            let session = run_trial(session, directory, &format!("-{trial}"))?;
+            let decision = session.brain().decision().ok_or("missing web decision")?;
+            let outcome = session.brain().outcome().ok_or("missing web feedback")?;
+            let candidate = decision
+                .candidates
+                .iter()
+                .find(|c| c.strategy == outcome.strategy)
+                .ok_or("missing candidate")?;
+            writeln!(
+                log,
+                "latrodectus_occidentalis\t{trial}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}",
+                outcome.strategy.name(),
+                candidate.attempts,
+                candidate.probability,
+                outcome.success,
+                outcome.cost,
+                outcome.benefit
+            )?;
+            experience = session.brain().experience().clone();
+        }
+        log.flush()?;
+    } else {
+        run_trial(WebSession::load(&root)?, directory, "")?;
+    }
+    Ok(())
 }

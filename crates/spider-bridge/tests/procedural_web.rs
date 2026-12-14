@@ -97,6 +97,19 @@ fn widow_builds_captures_repairs_and_feeds() {
     );
     session.step().unwrap();
     assert!(session.events().is_empty());
+    let outcome = session
+        .brain()
+        .outcome()
+        .expect("feeding confirms the web response");
+    assert!(outcome.success && outcome.cost > 0.0 && outcome.benefit == 1.0);
+    assert_eq!(
+        session
+            .brain()
+            .experience()
+            .record(outcome.context, outcome.strategy)
+            .attempts,
+        1
+    );
     assert_eq!(session.feeds(), 1);
 }
 

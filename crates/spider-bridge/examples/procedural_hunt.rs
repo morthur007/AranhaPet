@@ -59,7 +59,8 @@ fn write(
         }
         write!(out, "]}}")?;
         procedural_perception::write_senses(&mut *out, hunt.perception(), Some(0), None)?;
-        procedural_perception::write_needs(out, hunt.needs())
+        procedural_perception::write_needs(&mut *out, hunt.needs())?;
+        procedural_perception::write_experience(out, hunt.brain())
     })
 }
 
@@ -67,12 +68,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let dir = args
         .next()
-        .ok_or("usage: procedural_hunt OUTPUT [--rest-demo]")?;
-    let rest_demo = match args.next() {
-        None => false,
-        Some(flag) if flag == "--rest-demo" && args.next().is_none() => true,
-        _ => return Err("usage: procedural_hunt OUTPUT [--rest-demo]".into()),
-    };
+        .ok_or("usage: procedural_hunt OUTPUT [--rest-demo|--experience-demo]")?;
+    let mode = args.next();
+    if args.next().is_some()
+        || mode
+            .as_ref()
+            .is_some_and(|flag| flag != "--rest-demo" && flag != "--experience-demo")
+    {
+        return Err("usage: procedural_hunt OUTPUT [--rest-demo|--experience-demo]".into());
+    }
+    let rest_demo = mode.as_ref().is_some_and(|flag| flag == "--rest-demo");
+    let experience_demo = mode
+        .as_ref()
+        .is_some_and(|flag| flag == "--experience-demo");
     let dir = Path::new(&dir);
     fs::create_dir_all(dir)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -81,8 +89,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         summary,
         "species\tprey\tseconds\tattacks\tescapes\tterminal"
     )?;
+    let mut learning = if experience_demo {
+        let mut file = BufWriter::new(File::create(dir.join("experience.tsv"))?);
+        writeln!(
+            file,
+            "species\ttrial\tstrategy\tprevious\tprobability\tsuccess\tcost\tbenefit"
+        )?;
+        Some(file)
+    } else {
+        None
+    };
     let scenarios: &[_] = if rest_demo {
         &[(Species::Trochosa, Kind::Cricket)]
+    } else if experience_demo {
+        &[
+            (Species::Phidippus, Kind::Fly),
+            (Species::Trochosa, Kind::Cricket),
+        ]
     } else {
         &[
             (Species::Phidippus, Kind::Fly),
@@ -92,58 +115,90 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ]
     };
     for &(species, kind) in scenarios {
-        let mut hunt = Hunt::load(&root, species, kind)?;
-        if rest_demo {
-            let initial = spider_brain::physiology::Needs {
-                energy: 0.24,
-                fatigue: 0.76,
-                ..hunt.needs()
-            };
-            hunt = hunt.with_initial_needs(initial)?;
-        }
-        let mut trace = BufWriter::new(File::create(dir.join(format!(
-            "{}-{}.jsonl",
-            species.id(),
-            kind.id()
-        )))?);
-        let mut attacks = 0;
-        let mut escapes = 0;
-        let mut tick = 0;
-        let dt = hunt.motor().lab_tick_seconds();
-        let body_length = hunt.motor().rig().body_length_u;
-        write(&mut trace, &hunt, species, tick, 0.0)?;
-        while hunt.phase() != HuntPhase::Done && tick < (12.0 / dt) as u64 {
-            let previous = hunt.frame().body.origin.xy();
-            hunt.step()?;
-            let speed = previous.dist(hunt.frame().body.origin.xy()) / (dt * body_length);
-            tick += 1;
-            for event in hunt.events() {
-                match event {
-                    spider_eco::ground::Event::Attacked => attacks += 1,
-                    spider_eco::ground::Event::Escaped => escapes += 1,
-                    _ => {}
-                }
+        let mut experience = spider_brain::experience::Experience::default();
+        for trial in 1..=if experience_demo { 3 } else { 1 } {
+            let mut hunt = Hunt::load(&root, species, kind)?.with_experience(experience);
+            if rest_demo {
+                let initial = spider_brain::physiology::Needs {
+                    energy: 0.24,
+                    fatigue: 0.76,
+                    ..hunt.needs()
+                };
+                hunt = hunt.with_initial_needs(initial)?;
             }
-            write(&mut trace, &hunt, species, tick, speed)?;
-        }
-        trace.flush()?;
-        writeln!(
-            summary,
-            "{}\t{}\t{:.3}\t{attacks}\t{escapes}\t{:?}",
-            species.id(),
-            kind.id(),
-            tick as f64 * dt,
-            hunt.phase()
-        )?;
-        if hunt.phase() != HuntPhase::Done {
-            return Err(format!(
-                "{} / {}: did not finish feeding ({:?})",
+            let suffix = if experience_demo {
+                format!("-{trial}")
+            } else {
+                String::new()
+            };
+            let mut trace = BufWriter::new(File::create(dir.join(format!(
+                "{}-{}{suffix}.jsonl",
+                species.id(),
+                kind.id()
+            )))?);
+            let mut attacks = 0;
+            let mut escapes = 0;
+            let mut tick = 0;
+            let dt = hunt.motor().lab_tick_seconds();
+            let body_length = hunt.motor().rig().body_length_u;
+            write(&mut trace, &hunt, species, tick, 0.0)?;
+            while hunt.phase() != HuntPhase::Done && tick < (12.0 / dt) as u64 {
+                let previous = hunt.frame().body.origin.xy();
+                hunt.step()?;
+                let speed = previous.dist(hunt.frame().body.origin.xy()) / (dt * body_length);
+                tick += 1;
+                for event in hunt.events() {
+                    match event {
+                        spider_eco::ground::Event::Attacked => attacks += 1,
+                        spider_eco::ground::Event::Escaped => escapes += 1,
+                        _ => {}
+                    }
+                }
+                write(&mut trace, &hunt, species, tick, speed)?;
+            }
+            trace.flush()?;
+            writeln!(
+                summary,
+                "{}\t{}\t{:.3}\t{attacks}\t{escapes}\t{:?}",
                 species.id(),
                 kind.id(),
+                tick as f64 * dt,
                 hunt.phase()
-            )
-            .into());
+            )?;
+            if hunt.phase() != HuntPhase::Done {
+                return Err(format!(
+                    "{} / {}: did not finish feeding ({:?})",
+                    species.id(),
+                    kind.id(),
+                    hunt.phase()
+                )
+                .into());
+            }
+            if let Some(file) = &mut learning {
+                let decision = hunt.brain().decision().ok_or("missing hunt decision")?;
+                let outcome = hunt.brain().outcome().ok_or("missing hunt feedback")?;
+                let chosen = decision
+                    .candidates
+                    .iter()
+                    .find(|c| c.strategy == outcome.strategy)
+                    .ok_or("missing candidate")?;
+                writeln!(
+                    file,
+                    "{}\t{trial}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}",
+                    species.id(),
+                    chosen.strategy.name(),
+                    chosen.attempts,
+                    chosen.probability,
+                    outcome.success,
+                    outcome.cost,
+                    outcome.benefit
+                )?;
+            }
+            experience = hunt.brain().experience().clone();
         }
+    }
+    if let Some(file) = &mut learning {
+        file.flush()?;
     }
     summary.flush()?;
     Ok(())

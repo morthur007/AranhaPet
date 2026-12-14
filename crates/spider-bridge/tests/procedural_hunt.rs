@@ -236,3 +236,42 @@ fn needs_change_the_choice_to_wait_rest_or_hunt() {
     assert!(hunt.needs().hunger < initial.hunger);
     assert_eq!(hunt.needs().silk, None);
 }
+
+#[test]
+fn actual_capture_updates_the_next_individual_trial() {
+    use spider_brain::experience::Strategy;
+
+    let mut prior = run(Species::Phidippus, Kind::Fly);
+    for _ in 0..4000 {
+        prior.step().unwrap();
+        if prior.phase() == HuntPhase::Done {
+            break;
+        }
+    }
+    let outcome = prior.brain().outcome().expect("real feeding feedback");
+    assert_eq!(outcome.strategy, Strategy::Leap);
+    assert!(outcome.success && outcome.benefit > 0.99 && outcome.cost > 0.10);
+
+    let mut next =
+        run(Species::Phidippus, Kind::Fly).with_experience(prior.brain().experience().clone());
+    for _ in 0..4000 {
+        next.step().unwrap();
+        if next.phase() == HuntPhase::Done {
+            break;
+        }
+    }
+    let decision = next.brain().decision().expect("second hunt decision");
+    let familiar = decision
+        .candidates
+        .iter()
+        .find(|c| c.strategy == Strategy::Leap)
+        .unwrap();
+    assert_eq!(familiar.attempts, 1);
+    assert!(familiar.probability > 0.68);
+    let second = next
+        .brain()
+        .outcome()
+        .expect("second real feeding feedback");
+    assert!(second.success, "{second:?}");
+    assert_eq!(second.strategy, Strategy::CloseLeap);
+}

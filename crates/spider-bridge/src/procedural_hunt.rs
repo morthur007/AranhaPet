@@ -3,6 +3,7 @@ use crate::{
     procedural_gait::{GroundCommand, ProceduralGait, Species},
     procedural_needs, procedural_senses,
 };
+use spider_brain::experience::{Brain, Experience, Opportunity, Strategy};
 use spider_brain::physiology::{Needs, Physiology};
 use spider_brain::senses::{Evidence, GroundPulse, LandmarkKind, Observer, Perception, Visual};
 use spider_core::{
@@ -63,6 +64,7 @@ pub struct Hunt {
     leap: Option<Leap>,
     perception: Perception,
     physiology: Physiology,
+    brain: Brain,
     inspected_prey: bool,
     lunge_direction: Vec2,
     ground_trim: Vec2,
@@ -98,6 +100,7 @@ impl Hunt {
             leap: None,
             perception: Perception::new(procedural_senses::profile(species), l)?,
             physiology: Physiology::new(procedural_senses::profile(species), None)?,
+            brain: Brain::new(procedural_senses::profile(species), Experience::default()),
             inspected_prey: false,
             lunge_direction: Vec2::ZERO,
             ground_trim: Vec2::ZERO,
@@ -111,6 +114,19 @@ impl Hunt {
 
     pub fn needs(&self) -> Needs {
         self.physiology.state()
+    }
+
+    pub fn with_experience(mut self, experience: Experience) -> Self {
+        self.brain = Brain::new(procedural_senses::profile(self.species), experience);
+        self
+    }
+
+    pub fn brain(&self) -> &Brain {
+        &self.brain
+    }
+
+    fn selected(&self) -> Option<Strategy> {
+        self.brain.decision().map(|decision| decision.strategy)
     }
 
     pub fn frame(&self) -> &Frame3D {
@@ -401,6 +417,7 @@ impl Hunt {
                     | HuntPhase::Stalk
             )
         {
+            self.brain.finish(false, 0.0);
             self.enter(HuntPhase::Observe);
         }
         let reach = 0.32 * l;
@@ -415,6 +432,7 @@ impl Hunt {
                     | HuntPhase::Stalk
             )
         {
+            self.brain.finish(false, 0.0);
             self.enter(HuntPhase::Rest);
         }
         let action = self.phase;
@@ -428,11 +446,15 @@ impl Hunt {
             }
             HuntPhase::Observe => {
                 self.ground(halted)?;
-                if live.is_some()
-                    && self.physiology.wants_food()
-                    && self.physiology.can_strike()
-                    && self.phase_time >= self.physiology.observation_seconds()
-                {
+                if let Some(live) = live.filter(|_| {
+                    self.physiology.wants_food()
+                        && self.physiology.can_strike()
+                        && self.phase_time >= self.physiology.observation_seconds()
+                }) {
+                    let class = live.class.or_else(|| self.perception.remembered_class(0));
+                    self.brain
+                        .choose(Opportunity::Prey(class), self.needs(), live.confidence);
+                    self.brain.begin();
                     self.events.extend(self.prey[0].detect());
                     self.enter(if self.species == Species::Phidippus {
                         HuntPhase::Orient
@@ -449,12 +471,21 @@ impl Hunt {
                 }
             }
             HuntPhase::Approach => {
+                let (trigger, stand_off) = if self.selected() == Some(Strategy::CloseLeap) {
+                    (1.64, 1.35)
+                } else {
+                    (1.95, 1.65)
+                };
                 let ready = live.filter(|estimate| {
                     self.physiology.can_strike()
-                        && distance < 1.95 * l
+                        && distance < trigger * l
                         && estimate.height.is_some_and(|z| z < 0.08 * l)
                 });
-                self.drive(observed, if ready.is_some() { 0.0 } else { 0.32 }, 1.65 * l)?;
+                self.drive(
+                    observed,
+                    if ready.is_some() { 0.0 } else { 0.32 },
+                    stand_off * l,
+                )?;
                 if self.settled() {
                     if let Some(estimate) = ready {
                         self.begin_leap(l, estimate)?;
@@ -468,21 +499,31 @@ impl Hunt {
                 }
             }
             HuntPhase::Intercept => {
-                let predicted = observed + velocity * 0.12;
+                let lead = if self.selected() == Some(Strategy::CloseLunge) {
+                    0.035
+                } else {
+                    0.12
+                };
+                let predicted = observed + velocity * lead;
                 self.drive(predicted, 0.29, 1.07 * l)?;
                 if live.is_some() && distance < 1.34 * l {
                     self.enter(HuntPhase::Stalk);
                 }
             }
             HuntPhase::Stalk => {
-                let predicted = observed + velocity * 0.07;
-                self.drive(predicted, 0.13, 0.96 * l)?;
+                let (lead, stand_off, trigger) = if self.selected() == Some(Strategy::CloseLunge) {
+                    (0.025, 0.77, 1.05)
+                } else {
+                    (0.07, 0.96, 1.24)
+                };
+                let predicted = observed + velocity * lead;
+                self.drive(predicted, 0.13, stand_off * l)?;
                 if distance > 1.52 * l {
                     self.enter(HuntPhase::Intercept);
                 } else if live
                     .and_then(|estimate| estimate.height)
                     .is_some_and(|z| z <= 0.08 * l)
-                    && distance < 1.24 * l
+                    && distance < trigger * l
                     && self.phase_time >= STALK_TIME
                     && self.physiology.can_strike()
                 {
@@ -595,6 +636,12 @@ impl Hunt {
         self.physiology.meal(self.prey[0].nutrition - food_before)?;
         if self.events.contains(&Event::Escaped) {
             self.physiology.alarm(0.27)?;
+        }
+        self.brain.advance(dt, measured.max(skill_load));
+        if self.prey[0].state == PreyState::Consumed {
+            self.brain.finish(true, self.prey[0].nutrition);
+        } else if self.events.contains(&Event::Escaped) {
+            self.brain.finish(false, 0.0);
         }
         self.present_ground_pose(l);
         self.frame.tick = self.tick;

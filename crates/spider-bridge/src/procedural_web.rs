@@ -1,6 +1,7 @@
 //! Autonomous planar cobweb construction, signal-driven response and repair.
 use crate::procedural_gait::{GroundCommand, ProceduralGait, Species};
 use crate::{procedural_needs, procedural_senses};
+use spider_brain::experience::{Brain, Experience, Opportunity, Strategy};
 use spider_brain::physiology::{Needs, Physiology};
 use spider_brain::senses::{LandmarkKind, Observer, Perception, Visual, WebCue};
 use spider_core::{biomechanics::Frame3D, Vec2};
@@ -119,6 +120,7 @@ pub struct WebSession {
     last_node: usize,
     next_visit: usize,
     physiology: Physiology,
+    brain: Brain,
     rest_resume: Option<(WebPhase, f64)>,
     events: Vec<WebEvent>,
     visitors: Vec<Visitor>,
@@ -185,6 +187,10 @@ impl WebSession {
                 procedural_senses::profile(Species::Latrodectus),
                 Some(7_000.0),
             )?,
+            brain: Brain::new(
+                procedural_senses::profile(Species::Latrodectus),
+                Experience::default(),
+            ),
             rest_resume: None,
             events: Vec::new(),
             visitors: Vec::new(),
@@ -206,6 +212,15 @@ impl WebSession {
 
     pub fn needs(&self) -> Needs {
         self.physiology.state()
+    }
+
+    pub fn with_experience(mut self, experience: Experience) -> Self {
+        self.brain = Brain::new(procedural_senses::profile(Species::Latrodectus), experience);
+        self
+    }
+
+    pub fn brain(&self) -> &Brain {
+        &self.brain
     }
 
     pub fn frame(&self) -> &Frame3D {
@@ -480,6 +495,10 @@ impl WebSession {
                             self.events.push(WebEvent::Vibration);
                             if next == WebPhase::Repair {
                                 self.physiology.alarm((cue.confidence * 0.70).min(1.0))?;
+                            } else {
+                                self.brain
+                                    .choose(Opportunity::Silk, self.needs(), cue.confidence);
+                                self.brain.begin();
                             }
                             self.active = Some(Response {
                                 cue,
@@ -516,7 +535,16 @@ impl WebSession {
             WebPhase::Respond => {
                 let response = self.active.ok_or("missing capture signal")?;
                 let goal = response.cue.position - self.motor.rig().mouth;
-                if self.walk(goal, 0.42)? {
+                let speed = if self
+                    .brain
+                    .decision()
+                    .is_some_and(|d| d.strategy == Strategy::DeliberateWrap)
+                {
+                    0.25
+                } else {
+                    0.42
+                };
+                if self.walk(goal, speed)? {
                     self.phase = WebPhase::Wrap;
                 }
             }
@@ -557,6 +585,10 @@ impl WebSession {
         self.physiology.advance(dt, measured.max(floor), resting)?;
         let food_after = self.visitors.iter().map(|prey| prey.nutrition).sum::<f64>();
         self.physiology.meal(food_after - food_before)?;
+        self.brain.advance(dt, measured.max(floor));
+        if self.phase == WebPhase::Done {
+            self.brain.finish(true, 1.0);
+        }
         Ok(())
     }
 }

@@ -58,3 +58,47 @@ pub fn write_needs(mut out: impl Write, needs: spider_brain::physiology::Needs) 
     }
     write!(out, "}}")
 }
+
+pub fn write_experience(
+    mut out: impl Write,
+    brain: &spider_brain::experience::Brain,
+) -> io::Result<()> {
+    write!(out, ",\"experience\":{{\"decision\":")?;
+    if let Some(decision) = brain.decision() {
+        write!(
+            out,
+            "{{\"strategy\":\"{}\",\"candidates\":[",
+            decision.strategy.name()
+        )?;
+        for (i, candidate) in decision.candidates.iter().enumerate() {
+            if i != 0 {
+                write!(out, ",")?;
+            }
+            write!(
+                out,
+                "{{\"strategy\":\"{}\",\"probability\":{},\"utility\":{},\"attempts\":{}}}",
+                candidate.strategy.name(),
+                candidate.probability,
+                candidate.utility,
+                candidate.attempts
+            )?;
+        }
+        write!(out, "]}}")?;
+    } else {
+        write!(out, "null")?;
+    }
+    write!(out, ",\"outcome\":")?;
+    if let Some(outcome) = brain.outcome() {
+        write!(
+            out,
+            "{{\"strategy\":\"{}\",\"success\":{},\"benefit\":{},\"cost\":{}}}",
+            outcome.strategy.name(),
+            outcome.success,
+            outcome.benefit,
+            outcome.cost
+        )?;
+    } else {
+        write!(out, "null")?;
+    }
+    write!(out, "}}")
+}

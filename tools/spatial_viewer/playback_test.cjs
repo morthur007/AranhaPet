@@ -92,6 +92,15 @@ for (const pose of poses) {
     delete pose.hunt;
     pose.needs = {hunger: .58, energy: .7, fatigue: .3, hydration: .8,
         curiosity: .55, fear: pose.tick === 2 ? .4 : 0, silk: .6};
+    pose.experience = {
+        decision: {strategy: 'swift_wrap', candidates: [
+            {strategy: 'swift_wrap', probability: .71, utility: .62, attempts: 0},
+            {strategy: 'deliberate_wrap', probability: .65, utility: .57, attempts: 0},
+        ]},
+        outcome: pose.tick === 3
+            ? {strategy: 'swift_wrap', success: true, cost: .12, benefit: 1}
+            : null,
+    };
     pose.senses = {
         focus: pose.tick === 0 ? null : {
             position: [4, -12], channel: 'silk', current: pose.tick === 1,
@@ -135,4 +144,7 @@ assert.equal(webCues.children[2].attrs['aria-current'], 'step');
 element('play').onclick();
 tick(2610, 3);
 assert.equal(element('play').textContent, 'Repetir');
+assert.match(element('experience-strategy').textContent, /Ir à presa rapidamente/);
+assert.match(element('experience-candidates').textContent, /71% estimado/);
+assert.match(element('experience-outcome').textContent, /sucesso.*custo 0.12/);
 console.log('Web replay regression: PASS');
