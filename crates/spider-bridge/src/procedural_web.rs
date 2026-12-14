@@ -1,7 +1,7 @@
 //! Autonomous planar cobweb construction, signal-driven response and repair.
 use crate::procedural_gait::{GroundCommand, ProceduralGait, Species};
 use crate::{procedural_needs, procedural_senses};
-use spider_brain::experience::{Brain, Experience, Opportunity, Strategy};
+use spider_brain::experience::{Brain, Decision, Experience, Opportunity, Outcome, Strategy};
 use spider_brain::physiology::{Needs, Physiology};
 use spider_brain::senses::{LandmarkKind, Observer, Perception, Visual, WebCue};
 use spider_core::{biomechanics::Frame3D, Vec2};
@@ -115,6 +115,8 @@ pub struct WebSession {
     web: Web,
     phase: WebPhase,
     site: Vec2,
+    layout: Option<Decision>,
+    layout_outcome: Option<Outcome>,
     visits: Vec<Visit>,
     nodes: [Option<usize>; 9],
     last_node: usize,
@@ -143,24 +145,28 @@ impl WebSession {
                 Vec2::new(670.0, -820.0),
                 Vec2::new(840.0, -650.0),
             )?],
-            vec![Vec2::ZERO, Vec2::new(1100.0, 0.0)],
+            vec![Vec2::ZERO, Vec2::new(30.0, 18.0)],
         )?;
         let radius = motor.rig().r_max;
         let perception = Perception::new(
             procedural_senses::profile(Species::Latrodectus),
             motor.rig().body_length_u,
         )?;
-        let site = arena
+        for (&site, strategy) in arena
             .interests()
             .iter()
-            .copied()
-            .find(|site| {
-                OFFSETS.iter().all(|&[x, y]| {
-                    let p = *site + Vec2::new(x, y) - motor.rig().spinneret;
-                    arena.clear(p, p, radius)
-                })
-            })
-            .ok_or("no site with room for silk anchors")?;
+            .zip([Strategy::WideWeb, Strategy::FocusedWeb])
+        {
+            if (0..OFFSETS.len()).any(|node| {
+                let p = site + Self::offset(node, strategy) - motor.rig().spinneret;
+                arena
+                    .waypoint(motor.frame().body.origin.xy(), p, radius)
+                    .is_none()
+            }) {
+                return Err("no route to a web anchor in the laboratory layout".into());
+            }
+        }
+        let site = arena.interests()[0];
         let mut visits = Vec::new();
         let mut from = 0;
         for (node, weave) in TOUR.into_iter().chain(LINK) {
@@ -179,6 +185,8 @@ impl WebSession {
             web: Web::new(),
             phase: WebPhase::Survey,
             site,
+            layout: None,
+            layout_outcome: None,
             visits,
             nodes: [None; 9],
             last_node: 0,
@@ -258,9 +266,42 @@ impl WebSession {
         self.physiology.silk_available().unwrap_or(0.0)
     }
 
-    fn node_point(&self, node: usize) -> Vec2 {
+    pub fn layout_feedback(&self) -> Option<(Decision, Outcome)> {
+        Some((self.layout?, self.layout_outcome?))
+    }
+
+    fn offset(node: usize, strategy: Strategy) -> Vec2 {
         let [x, y] = OFFSETS[node];
-        self.site + Vec2::new(x, y)
+        match (strategy, node) {
+            (Strategy::FocusedWeb, 1..=4) => Vec2::new(0.87 * x, 0.88 * y),
+            (Strategy::FocusedWeb, 5..=8) => Vec2::new(0.72 * x, 0.84 * y),
+            _ => Vec2::new(x, y),
+        }
+    }
+
+    fn node_point(&self, node: usize) -> Vec2 {
+        let strategy = self
+            .layout
+            .map_or(Strategy::WideWeb, |choice| choice.strategy);
+        self.site + Self::offset(node, strategy)
+    }
+
+    fn choose_layout(&mut self) {
+        let needs = self.needs();
+        self.layout = self.brain.choose(Opportunity::WebSite, needs, 0.90);
+        if self
+            .layout
+            .is_some_and(|choice| choice.strategy == Strategy::FocusedWeb)
+        {
+            self.site = self.arena.interests()[1];
+        }
+        self.brain.begin();
+    }
+
+    fn assess_layout(&mut self, capture: bool) {
+        if self.layout_outcome.is_none() {
+            self.layout_outcome = self.brain.finish(capture, if capture { 1.0 } else { 0.0 });
+        }
     }
 
     fn spinneret(&self) -> Vec2 {
@@ -334,6 +375,7 @@ impl WebSession {
                 }
                 let to = self.web.anchor(at)?;
                 self.web.connect(from, to, material)?;
+                self.brain.charge(length / 9_000.0);
                 self.nodes[visit.node] = Some(to);
                 self.perception
                     .remember_place(LandmarkKind::SilkAnchor, to, at);
@@ -462,6 +504,9 @@ impl WebSession {
                 }
             }
             WebPhase::Survey => {
+                if self.layout.is_none() {
+                    self.choose_layout();
+                }
                 if self.walk(self.site - self.motor.rig().spinneret, 0.42)? {
                     let hub = self.web.anchor(self.site)?;
                     self.nodes[0] = Some(hub);
@@ -473,6 +518,23 @@ impl WebSession {
             WebPhase::Weave => self.visit()?,
             WebPhase::Watch => {
                 let settled = self.walk(self.site - self.motor.rig().spinneret, 0.44)?;
+                if settled && self.layout_outcome.is_none() {
+                    let cue = self.signals.iter().find_map(|signal| {
+                        if signal.due > self.clock {
+                            return None;
+                        }
+                        let Crossing::Caught { edge, point } = signal.crossing else {
+                            return None;
+                        };
+                        let ends = self.web.threads()[edge]
+                            .ends
+                            .map(|node| self.web.nodes()[node]);
+                        self.perception.hear_web(edge, ends, point, signal.strength)
+                    });
+                    if cue.is_some() {
+                        self.assess_layout(true);
+                    }
+                }
                 if let Some(i) = self.signals.iter().position(|signal| {
                     signal.due <= self.clock
                         && (!matches!(signal.crossing, Crossing::Caught { .. })
@@ -509,6 +571,15 @@ impl WebSession {
                         }
                     }
                 }
+                if self.phase == WebPhase::Watch
+                    && self
+                        .first_watch
+                        .is_some_and(|start| self.clock - start > 7.0)
+                    && self.signals.is_empty()
+                {
+                    self.assess_layout(false);
+                    self.phase = WebPhase::Done;
+                }
             }
             WebPhase::Repair => {
                 let edge = self.active.ok_or("missing repair signal")?.cue.edge;
@@ -521,6 +592,9 @@ impl WebSession {
                     if self.repair_end {
                         if self.physiology.spend_silk(strand.length) {
                             self.web.repair(edge)?;
+                            if self.layout_outcome.is_none() {
+                                self.brain.charge(strand.length / 9_000.0 + 0.08);
+                            }
                             self.events.push(WebEvent::Repaired);
                             self.active = None;
                             self.phase = WebPhase::Watch;
@@ -585,10 +659,58 @@ impl WebSession {
         self.physiology.advance(dt, measured.max(floor), resting)?;
         let food_after = self.visitors.iter().map(|prey| prey.nutrition).sum::<f64>();
         self.physiology.meal(food_after - food_before)?;
-        self.brain.advance(dt, measured.max(floor));
-        if self.phase == WebPhase::Done {
+        let cost_time = if self.layout_outcome.is_none() {
+            dt * 0.12
+        } else {
+            dt
+        };
+        self.brain.advance(cost_time, measured.max(floor));
+        if self.events.contains(&WebEvent::Fed) {
             self.brain.finish(true, 1.0);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_capture_window_records_only_layout_failure() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut first = WebSession::load(&root).unwrap();
+        first.next_wave = WAVES.len();
+        for _ in 0..30_000 {
+            first.step().unwrap();
+            if first.phase() == WebPhase::Done {
+                break;
+            }
+        }
+        let (decision, result) = first.layout_feedback().expect("evaluated web site");
+        assert_eq!(decision.strategy, Strategy::WideWeb);
+        assert!(!result.success && result.cost > 0.0);
+        assert_eq!(first.feeds(), 0);
+        assert_eq!(
+            first
+                .brain
+                .experience()
+                .record(Opportunity::Silk, Strategy::SwiftWrap)
+                .attempts,
+            0
+        );
+        let mut second = WebSession::load(&root)
+            .unwrap()
+            .with_experience(first.brain.experience().clone());
+        second.step().unwrap();
+        assert_eq!(
+            second.brain.decision().unwrap().strategy,
+            Strategy::FocusedWeb
+        );
+        assert_ne!(first.node_point(0), second.node_point(0));
+        assert_ne!(
+            first.node_point(5) - first.node_point(0),
+            second.node_point(5) - second.node_point(0)
+        );
     }
 }

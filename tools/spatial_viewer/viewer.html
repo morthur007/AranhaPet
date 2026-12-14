@@ -65,10 +65,10 @@ function drawPrey(prey, time, signedAltitude=false){
 
 const identity=p=>p;let index=0,playing=true,az=-.8,elev=.85,zoom=frames[0].hunt ? 0.55 : 1,dirty=true,last=null,carry=0;
 let fixedCenter=frames[0].body.slice(0,2);$('seek').max=frames.length-1;
-const huntPhase={Rest:'Descansar',Observe:'Observar',Orient:'Orientar',Approach:'Aproximar',Pursue:'Perseguir',Intercept:'Interceptar',Stalk:'Espreita',Prepare:'Preparar salto',Impulse:'Impulsionar',Flight:'Em voo',Lunge:'Bote',Land:'Pousar',Recover:'Recuperar',Feed:'Alimentar-se',Done:'Alimentação concluída'};
+const huntPhase={Rest:'Descansar',Observe:'Observar',Orient:'Orientar',Approach:'Aproximar',Pursue:'Perseguir',Intercept:'Interceptar',Search:'Buscar último rastro',Stalk:'Espreita',Prepare:'Preparar salto',Impulse:'Impulsionar',Flight:'Em voo',Lunge:'Bote',Land:'Pousar',Recover:'Recuperar',Feed:'Alimentar-se',Done:'Alimentação concluída'};
 const preyState={Free:'livre',Detected:'detectada',Attacked:'atacada',Held:'retida',Immobilized:'imobilizada',Escaped:'fugiu',Consumed:'consumida'};
 const preyKind={ant:'Formiga',fly:'Mosca',cricket:'Grilo',caterpillar:'Lagarta'};
-const strategyName={leap:'Salto direto',close_leap:'Aproximar mais antes do salto',predictive_lunge:'Bote com interceptação',close_lunge:'Bote de curta distância',swift_wrap:'Ir à presa rapidamente',deliberate_wrap:'Aproximar com cautela'};
+const strategyName={leap:'Salto direto',close_leap:'Aproximar mais antes do salto',predictive_lunge:'Bote com interceptação',close_lunge:'Bote de curta distância',swift_wrap:'Ir à presa rapidamente',deliberate_wrap:'Aproximar com cautela',sweep_last_sighting:'Varrer região do último avistamento',check_landmark:'Checar ponto de referência',wide_web:'Teia ampla',focused_web:'Teia compacta em outro ponto'};
 const senseChannel={peripheral:'Visão periférica',inspection:'Inspeção visual',ground:'Vibração terrestre',silk:'Vibração da teia'};
 const webPhase={Rest:'Descansar',Survey:'Procurar ancoragens',Weave:'Tecer',Watch:'Esperar na teia',Respond:'Ir até a presa',Wrap:'Envolver a presa',Feed:'Alimentar-se',Repair:'Reparar fio',Done:'Alimentação concluída'};
 const webEvents={Laid:'Fio colocado',Crossed:'Cruzou o plano',Bypassed:'Cruzou sem tocar na teia',Snared:'Presa retida',Escaped:'Presa escapou',Broken:'Fio rompeu',Vibration:'Vibração chegou ao centro',Repaired:'Fio reparado',Immobilized:'Presa imobilizada',Fed:'Presa consumida'};
@@ -202,7 +202,7 @@ if(f.experience){
         `${strategyName[candidate.strategy]} ${(candidate.probability*100).toFixed(0)}% estimado · util. ${candidate.utility.toFixed(2)} · ${candidate.attempts} anteriores`
     ).join(' / ') : '';
     $('experience-outcome').textContent=outcome
-        ? `Último resultado: ${outcome.success?'sucesso':'falha'} · custo ${outcome.cost.toFixed(2)} · benefício ${outcome.benefit.toFixed(2)}`
+        ? `Último resultado de ${strategyName[outcome.strategy]}: ${outcome.success?'sucesso':'falha'} · custo ${outcome.cost.toFixed(2)} · benefício ${outcome.benefit.toFixed(2)}`
         : '';
 }
 $('status').textContent=`Tick ${f.tick} · ${(f.tick/(f.tickRate ?? 60)).toFixed(2)} s · ${detail}${sensory} · ${f.legs.filter(l=>!l.joints).length} IK inválidas`;}

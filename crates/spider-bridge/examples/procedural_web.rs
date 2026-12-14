@@ -160,10 +160,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             log,
             "species\ttrial\tstrategy\tprevious\tprobability\tsuccess\tcost\tbenefit"
         )?;
+        let mut layouts = BufWriter::new(File::create(directory.join("layouts.tsv"))?);
+        writeln!(
+            layouts,
+            "trial\tstrategy\tprevious\tprobability\tsuccess\tcost\tbenefit\thub_x_u\thub_y_u\tsupport_u\tcapture_u"
+        )?;
         let mut experience = spider_brain::experience::Experience::default();
         for trial in 1..=3 {
             let session = WebSession::load(&root)?.with_experience(experience);
             let session = run_trial(session, directory, &format!("-{trial}"))?;
+            let (layout, result) = session.layout_feedback().ok_or("missing layout feedback")?;
+            let option = layout
+                .candidates
+                .iter()
+                .find(|c| c.strategy == result.strategy)
+                .ok_or("missing layout candidate")?;
+            let hub = session.web().nodes()[0];
+            let silk_length = |material| {
+                session
+                    .web()
+                    .threads()
+                    .iter()
+                    .filter(|strand| strand.material == material)
+                    .map(|strand| strand.length)
+                    .sum::<f64>()
+            };
+            writeln!(
+                layouts,
+                "{trial}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.1}\t{:.1}\t{:.1}\t{:.1}",
+                result.strategy.name(),
+                option.attempts,
+                option.probability,
+                result.success,
+                result.cost,
+                result.benefit,
+                hub.x,
+                hub.y,
+                silk_length(spider_world::silk::Material::Support),
+                silk_length(spider_world::silk::Material::Capture)
+            )?;
+            if session.feeds() == 0 {
+                experience = session.brain().experience().clone();
+                continue;
+            }
             let decision = session.brain().decision().ok_or("missing web decision")?;
             let outcome = session.brain().outcome().ok_or("missing web feedback")?;
             let candidate = decision
@@ -184,6 +223,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             experience = session.brain().experience().clone();
         }
         log.flush()?;
+        layouts.flush()?;
     } else {
         run_trial(WebSession::load(&root)?, directory, "")?;
     }

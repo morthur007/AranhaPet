@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub enum Opportunity {
     Prey(Option<PreyClass>),
     Silk,
+    LostPrey(Option<PreyClass>, bool),
+    WebSite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,6 +21,10 @@ pub enum Strategy {
     CloseLunge,
     SwiftWrap,
     DeliberateWrap,
+    SweepLastSighting,
+    CheckLandmark,
+    WideWeb,
+    FocusedWeb,
 }
 
 impl Strategy {
@@ -30,6 +36,10 @@ impl Strategy {
             Self::CloseLunge => "close_lunge",
             Self::SwiftWrap => "swift_wrap",
             Self::DeliberateWrap => "deliberate_wrap",
+            Self::SweepLastSighting => "sweep_last_sighting",
+            Self::CheckLandmark => "check_landmark",
+            Self::WideWeb => "wide_web",
+            Self::FocusedWeb => "focused_web",
         }
     }
 
@@ -42,6 +52,10 @@ impl Strategy {
             Self::CloseLunge => (0.63, 0.17, 0.31),
             Self::SwiftWrap => (0.71, 0.08, 0.65),
             Self::DeliberateWrap => (0.65, 0.14, 0.24),
+            Self::SweepLastSighting => (0.60, 0.12, 0.46),
+            Self::CheckLandmark => (0.53, 0.09, 0.30),
+            Self::WideWeb => (0.67, 0.18, 0.38),
+            Self::FocusedWeb => (0.60, 0.15, 0.29),
         }
     }
 }
@@ -147,6 +161,12 @@ impl Brain {
             (SenseSpecies::Latrodectus, Opportunity::Silk) => {
                 [Strategy::SwiftWrap, Strategy::DeliberateWrap]
             }
+            (SenseSpecies::Trochosa, Opportunity::LostPrey(..)) => {
+                [Strategy::SweepLastSighting, Strategy::CheckLandmark]
+            }
+            (SenseSpecies::Latrodectus, Opportunity::WebSite) => {
+                [Strategy::WideWeb, Strategy::FocusedWeb]
+            }
             _ => return None,
         };
         let candidates = innate.map(|strategy| {
@@ -197,6 +217,29 @@ impl Brain {
         if elapsed.is_finite() && elapsed > 0.0 && (0.0..=1.0).contains(&effort) {
             if let Some((_, cost)) = &mut self.attempt {
                 *cost = (*cost + elapsed * (0.065 + 0.12 * effort)).min(1.0);
+            }
+        }
+    }
+
+    pub fn charge(&mut self, cost: f64) {
+        if cost.is_finite() && cost >= 0.0 {
+            if let Some((_, total)) = &mut self.attempt {
+                *total = (*total + cost).min(1.0);
+            }
+        }
+    }
+
+    /// Reevaluate an unknown prey after inspection, carrying the approach cost.
+    pub fn resolve_prey_class(&mut self, class: PreyClass, needs: Needs, confidence: f64) {
+        if self
+            .attempt
+            .is_some_and(|(decision, _)| decision.context == Opportunity::Prey(None))
+        {
+            let previous = self.attempt.take();
+            if let Some(decision) = self.choose(Opportunity::Prey(Some(class)), needs, confidence) {
+                self.attempt = previous.map(|(_, cost)| (decision, cost));
+            } else {
+                self.attempt = previous;
             }
         }
     }

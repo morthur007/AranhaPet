@@ -37,7 +37,7 @@ def read_rig(frame):
     }
 
 
-HUNT_PHASES = {"Observe", "Rest", "Orient", "Approach", "Pursue", "Intercept", "Stalk", "Prepare",
+HUNT_PHASES = {"Observe", "Rest", "Orient", "Approach", "Pursue", "Intercept", "Search", "Stalk", "Prepare",
                "Impulse", "Flight", "Lunge", "Land", "Recover", "Feed", "Done"}
 PREY_STATES = {"Free", "Detected", "Attacked", "Held", "Immobilized", "Escaped", "Consumed"}
 ECO_EVENTS = {"Landed", "TookOff", "Vibration", "Detected", "Attacked",
@@ -155,7 +155,8 @@ def read_needs(needs):
     return {**dict(zip(fields, values)), "silk": silk}
 
 
-STRATEGIES = ("leap", "close_leap", "predictive_lunge", "close_lunge", "swift_wrap", "deliberate_wrap")
+STRATEGIES = ("leap", "close_leap", "predictive_lunge", "close_lunge", "swift_wrap", "deliberate_wrap",
+              "sweep_last_sighting", "check_landmark", "wide_web", "focused_web")
 
 
 def read_experience(experience):

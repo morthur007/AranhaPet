@@ -5,7 +5,9 @@ use crate::{
 };
 use spider_brain::experience::{Brain, Experience, Opportunity, Strategy};
 use spider_brain::physiology::{Needs, Physiology};
-use spider_brain::senses::{Evidence, GroundPulse, LandmarkKind, Observer, Perception, Visual};
+use spider_brain::senses::{
+    Evidence, GroundPulse, LandmarkKind, Observer, Perception, PreyClass, Visual,
+};
 use spider_core::{
     biomechanics::{solve_leg, Frame3D},
     vec3::Vec3,
@@ -32,6 +34,7 @@ pub enum HuntPhase {
     Approach,
     Pursue,
     Intercept,
+    Search,
     Stalk,
     Prepare,
     Impulse,
@@ -66,6 +69,11 @@ pub struct Hunt {
     physiology: Physiology,
     brain: Brain,
     inspected_prey: bool,
+    last_sighting: Option<Evidence>,
+    last_class: Option<PreyClass>,
+    search_point: Vec2,
+    search_direction: Vec2,
+    search_index: usize,
     lunge_direction: Vec2,
     ground_trim: Vec2,
 }
@@ -102,6 +110,11 @@ impl Hunt {
             physiology: Physiology::new(procedural_senses::profile(species), None)?,
             brain: Brain::new(procedural_senses::profile(species), Experience::default()),
             inspected_prey: false,
+            last_sighting: None,
+            last_class: None,
+            search_point: Vec2::ZERO,
+            search_direction: Vec2::ZERO,
+            search_index: 0,
             lunge_direction: Vec2::ZERO,
             ground_trim: Vec2::ZERO,
         })
@@ -311,23 +324,24 @@ impl Hunt {
         }
     }
 
-    fn begin_leap(&mut self, l: f64, target: Evidence) -> Result<bool, String> {
+    fn leap_offset(&self, l: f64, target: Evidence) -> Option<Vec2> {
+        let base = self.motor.frame().body;
+        let from = base.origin.xy();
+        let goal = target.position + target.velocity.unwrap_or_default() * 0.135;
+        let heading = Vec2::from_angle(base.yaw);
+        let offset = goal - from - heading * self.motor.rig().mouth.x;
+        (offset.len() <= 2.5 * l
+            && self
+                .arena
+                .clear(from, from + offset, self.motor.rig().r_max))
+        .then_some(offset)
+    }
+
+    fn begin_leap(&mut self, offset: Vec2) -> Result<(), String> {
         let base = self.motor.frame().clone();
-        let from = base.body.origin.xy();
-        // Gravity is physical. The rig's mm-to-u conversion keeps all
-        // trajectory samples in the same canonical coordinates as the feet.
+        // Gravity uses the same canonical units as the feet.
         let gravity = self.motor.rig().units.mm_to_u(9806.65)?;
         let duration = 0.075;
-        let goal = target.position + target.velocity.unwrap_or_default() * (duration + 0.06);
-        let heading = Vec2::from_angle(base.body.yaw);
-        let offset = goal - from - heading * self.motor.rig().mouth.x;
-        if offset.len() > 2.5 * l
-            || !self
-                .arena
-                .clear(from, from + offset, self.motor.rig().r_max)
-        {
-            return Ok(false);
-        }
         self.leap = Some(Leap {
             base,
             offset,
@@ -336,7 +350,89 @@ impl Hunt {
         });
         self.events.extend(self.prey[0].attack());
         self.enter(HuntPhase::Prepare);
-        Ok(true)
+        Ok(())
+    }
+
+    fn start_pursuit(&mut self, cue: Evidence) {
+        let class = cue.class.or_else(|| self.perception.remembered_class(0));
+        self.brain
+            .choose(Opportunity::Prey(class), self.needs(), cue.confidence);
+        self.brain.begin();
+        self.events.extend(self.prey[0].detect());
+        self.enter(if self.species == Species::Phidippus {
+            HuntPhase::Orient
+        } else {
+            HuntPhase::Pursue
+        });
+    }
+
+    fn start_search(&mut self, hunter: Vec2, l: f64) {
+        let Some(last) = self.last_sighting else {
+            self.enter(HuntPhase::Observe);
+            return;
+        };
+        let margin = self.motor.rig().r_max;
+        let landmark = self
+            .perception
+            .places()
+            .filter(|place| {
+                place.position.dist(last.position) < 2.5 * l
+                    && self
+                        .arena
+                        .waypoint(hunter, place.position, margin)
+                        .is_some()
+            })
+            .min_by(|a, b| {
+                a.position
+                    .dist(last.position)
+                    .total_cmp(&b.position.dist(last.position))
+            })
+            .map(|place| place.position);
+        self.brain.choose(
+            Opportunity::LostPrey(self.last_class, landmark.is_some()),
+            self.needs(),
+            last.confidence * 0.5,
+        );
+        self.brain.begin();
+        let toward = (last.position - hunter).normalized_or_zero();
+        self.search_direction =
+            Vec2::new(-toward.y, toward.x) * (last.uncertainty + 0.45 * l).min(l);
+        self.search_point = if self.selected() == Some(Strategy::CheckLandmark) {
+            landmark.unwrap_or(hunter + (last.position - hunter) * 0.55)
+        } else {
+            last.position
+        };
+        self.search_index = 0;
+        self.enter(HuntPhase::Search);
+    }
+
+    fn search(&mut self, hunter: Vec2, l: f64) -> Result<(), String> {
+        let cautious = self.selected() == Some(Strategy::CheckLandmark);
+        if self.phase_time >= if cautious { 1.2 } else { 2.0 } {
+            self.brain.finish(false, 0.0);
+            self.enter(HuntPhase::Observe);
+            return Ok(());
+        }
+        let wide = if cautious { 0.5 } else { 1.0 };
+        let offsets = [
+            Vec2::ZERO,
+            self.search_direction * wide,
+            self.search_direction * -wide,
+        ];
+        let goal = self.search_point + offsets[self.search_index];
+        if hunter.dist(goal) < 0.36 * l
+            || self
+                .arena
+                .waypoint(hunter, goal, self.motor.rig().r_max)
+                .is_none()
+        {
+            self.search_index = (self.search_index + 1) % offsets.len();
+        }
+        self.drive(
+            self.search_point + offsets[self.search_index],
+            if cautious { 0.24 } else { 0.42 },
+            0.20 * l,
+        )
     }
 
     pub fn step(&mut self) -> Result<(), String> {
@@ -393,6 +489,21 @@ impl Hunt {
         let halted = GroundCommand::default();
         let live = self.perception.live(0);
         if let Some(estimate) = live {
+            self.last_sighting = Some(estimate);
+            if let Some(class) = estimate.class {
+                self.last_class = Some(class);
+                if matches!(
+                    self.phase,
+                    HuntPhase::Orient
+                        | HuntPhase::Approach
+                        | HuntPhase::Pursue
+                        | HuntPhase::Intercept
+                        | HuntPhase::Stalk
+                ) {
+                    self.brain
+                        .resolve_prey_class(class, self.needs(), estimate.confidence);
+                }
+            }
             if !self.inspected_prey && estimate.class.is_some() {
                 self.physiology.inspected();
                 self.inspected_prey = true;
@@ -418,13 +529,18 @@ impl Hunt {
             )
         {
             self.brain.finish(false, 0.0);
-            self.enter(HuntPhase::Observe);
+            if self.species == Species::Trochosa && !self.physiology.needs_rest() {
+                self.start_search(hunter, l);
+            } else {
+                self.enter(HuntPhase::Observe);
+            }
         }
         let reach = 0.32 * l;
         if self.physiology.needs_rest()
             && matches!(
                 self.phase,
                 HuntPhase::Observe
+                    | HuntPhase::Search
                     | HuntPhase::Orient
                     | HuntPhase::Approach
                     | HuntPhase::Pursue
@@ -451,16 +567,7 @@ impl Hunt {
                         && self.physiology.can_strike()
                         && self.phase_time >= self.physiology.observation_seconds()
                 }) {
-                    let class = live.class.or_else(|| self.perception.remembered_class(0));
-                    self.brain
-                        .choose(Opportunity::Prey(class), self.needs(), live.confidence);
-                    self.brain.begin();
-                    self.events.extend(self.prey[0].detect());
-                    self.enter(if self.species == Species::Phidippus {
-                        HuntPhase::Orient
-                    } else {
-                        HuntPhase::Pursue
-                    });
+                    self.start_pursuit(live);
                 }
             }
             HuntPhase::Orient => {
@@ -471,29 +578,55 @@ impl Hunt {
                 }
             }
             HuntPhase::Approach => {
-                let (trigger, stand_off) = if self.selected() == Some(Strategy::CloseLeap) {
-                    (1.64, 1.35)
-                } else {
-                    (1.95, 1.65)
-                };
-                let ready = live.filter(|estimate| {
-                    self.physiology.can_strike()
-                        && distance < trigger * l
-                        && estimate.height.is_some_and(|z| z < 0.08 * l)
-                });
+                let (trigger, stand_off, precision) =
+                    if self.selected() == Some(Strategy::CloseLeap) {
+                        (1.64, 1.35, 0.18)
+                    } else {
+                        (1.95, 1.65, 0.25)
+                    };
+                let offset = live
+                    .filter(|estimate| {
+                        let moving_away = (estimate
+                            .velocity
+                            .unwrap_or_default()
+                            .dot((estimate.position - hunter).normalized_or_zero())
+                            * 0.135
+                            / l)
+                            .clamp(0.0, 0.12);
+                        self.physiology.can_strike()
+                            && distance < (trigger - moving_away) * l
+                            && estimate.uncertainty <= precision * l
+                            && estimate.height.is_some_and(|z| z < 0.08 * l)
+                    })
+                    .and_then(|estimate| self.leap_offset(l, estimate));
+                let obstructed = !self.arena.clear(hunter, observed, self.motor.rig().r_max);
                 self.drive(
                     observed,
-                    if ready.is_some() { 0.0 } else { 0.32 },
-                    stand_off * l,
+                    if offset.is_some() { 0.0 } else { 0.32 },
+                    if obstructed { 0.55 } else { stand_off } * l,
                 )?;
                 if self.settled() {
-                    if let Some(estimate) = ready {
-                        self.begin_leap(l, estimate)?;
+                    if let Some(offset) = offset {
+                        self.begin_leap(offset)?;
                     }
                 }
             }
+            HuntPhase::Search => {
+                if let Some(cue) = live {
+                    self.ground(halted)?;
+                    self.brain.finish(true, 0.70);
+                    self.start_pursuit(cue);
+                } else {
+                    self.search(hunter, l)?;
+                }
+            }
             HuntPhase::Pursue => {
-                self.drive(observed, 0.52, 0.78 * l)?;
+                let throttle = if self.selected() == Some(Strategy::CloseLunge) {
+                    0.44
+                } else {
+                    0.52
+                };
+                self.drive(observed, throttle, 0.78 * l)?;
                 if live.is_some() && distance < 1.8 * l {
                     self.enter(HuntPhase::Intercept);
                 }
@@ -598,7 +731,15 @@ impl Hunt {
                         PreyState::Held | PreyState::Immobilized => self.enter(HuntPhase::Feed),
                         _ => {
                             self.events.extend(self.prey[0].escape());
-                            self.enter(HuntPhase::Observe);
+                            self.brain.finish(false, 0.0);
+                            if self.species == Species::Trochosa
+                                && live.is_none()
+                                && !self.physiology.needs_rest()
+                            {
+                                self.start_search(hunter, l);
+                            } else {
+                                self.enter(HuntPhase::Observe);
+                            }
                         }
                     }
                 }
@@ -640,11 +781,75 @@ impl Hunt {
         self.brain.advance(dt, measured.max(skill_load));
         if self.prey[0].state == PreyState::Consumed {
             self.brain.finish(true, self.prey[0].nutrition);
-        } else if self.events.contains(&Event::Escaped) {
+        } else if self.phase != HuntPhase::Search && self.events.contains(&Event::Escaped) {
             self.brain.finish(false, 0.0);
         }
         self.present_ground_pose(l);
         self.frame.tick = self.tick;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lose_prey(experience: Experience) -> Hunt {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut hunt = Hunt::load(&root, Species::Trochosa, Kind::Caterpillar)
+            .unwrap()
+            .with_experience(experience);
+        for _ in 0..400 {
+            hunt.step().unwrap();
+            if hunt.phase() == HuntPhase::Pursue {
+                break;
+            }
+        }
+        assert_eq!(hunt.phase(), HuntPhase::Pursue);
+        // The laboratory removes the visible cue outside the sensing envelope.
+        let l = hunt.motor.rig().body_length_u;
+        hunt.prey[0].position = Vec3::new(-7.8 * l, -5.8 * l, 0.0);
+        for _ in 0..1600 {
+            hunt.step().unwrap();
+            if hunt.phase() == HuntPhase::Search {
+                return hunt;
+            }
+        }
+        panic!("lost target did not trigger a search");
+    }
+
+    #[test]
+    fn wolf_learns_from_failed_search_and_from_real_reacquisition() {
+        let mut first = lose_prey(Experience::default());
+        let choice = first.brain.decision().unwrap();
+        for _ in 0..1500 {
+            first.step().unwrap();
+            if first.phase() != HuntPhase::Search {
+                break;
+            }
+        }
+        let failure = first.brain.outcome().unwrap();
+        assert_eq!(failure.context, choice.context);
+        assert!(!failure.success && failure.cost > 0.0);
+
+        let mut second = lose_prey(first.brain.experience().clone());
+        let next = second.brain.decision().unwrap();
+        assert_eq!(next.context, choice.context);
+        assert_ne!(next.strategy, choice.strategy);
+        let body = second.frame.body;
+        let target = body.origin.xy()
+            + Vec2::from_angle(body.yaw) * (1.4 * second.motor.rig().body_length_u);
+        assert!(second.arena.clear(body.origin.xy(), target, 0.0));
+        second.prey[0].position = Vec3::from_xy(target, 0.0);
+        for _ in 0..100 {
+            second.step().unwrap();
+            if second.phase() != HuntPhase::Search {
+                break;
+            }
+        }
+        assert_eq!(second.phase(), HuntPhase::Pursue);
+        let reacquired = second.brain.outcome().unwrap();
+        assert_eq!(reacquired.context, next.context);
+        assert!(reacquired.success);
     }
 }
