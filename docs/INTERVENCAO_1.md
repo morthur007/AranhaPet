@@ -35,14 +35,15 @@ Os HTMLs ficam em `out/intervencao1/`. `poses.html` reúne as amostras estática
 Os rigs e as tetradas vêm dos arquivos morfométricos existentes. Cada pé
 permanece ancorado em XY enquanto apoia. No balanço, o alvo vem da pose corporal
 prevista, com interpolação suave e retorno ao chão. A cadência cresce com a
-velocidade de translação e com a componente tangencial do giro. Na translação,
-o comprimento da passada também cresce com a velocidade. A excursão no
-referencial do corpo é maior no eixo longitudinal do que no lateral. A
-cadência do giro parado usa uma amplitude angular própria. O alvo de
-aterrissagem segue a rotação prevista em torno do corpo. Em curvas com
+velocidade de translação e com a componente tangencial do giro. A partir
+de 20% do teto, a cadência acompanha a velocidade para manter a passada
+planejada no máximo de cada direção. Abaixo de 20% (creep), a cadência tem
+um piso e a amplitude diminui progressivamente. A excursão no referencial
+do corpo é maior no eixo longitudinal do que no lateral. No giro parado,
+a mesma regra usa o percentual da velocidade angular e a amplitude em graus.
+O alvo de aterrissagem segue a rotação prevista em torno do corpo. Em curvas com
 translação, o controlador combina progressivamente a passada de giro com
-a de deslocamento. O apoio da
-tetrada seguinte é verificado no alvo de aterrissagem para manter uma
+a de deslocamento. O apoio da tetrada seguinte é verificado no alvo de aterrissagem para manter uma
 opção de apoio após frear ou inverter. O governador avalia a pose corrente,
 podendo reduzir a translação e a rotação juntas enquanto a tetrada termina
 o balanço. As verificações usam alcance, polígono de apoio, chão e folga
@@ -56,14 +57,18 @@ anatômicas está documentada em [H2.1a](ESTAGIO_H2_1A_MORFOLOGIA.md).
 ## Passada medida em avanço reto
 
 Média da excursão horizontal de cada pé em relação ao corpo, entre decolagem e aterrissagem,
-após dois segundos de aceleração e acomodação. A velocidade média do corpo
-ficou acima de 95% do comando em todos os pontos do teste.
+descartando os dois primeiros balanços de cada pata. A velocidade média
+do corpo ficou acima de 95% do comando em todos os pontos do teste.
 
-| Espécie | 25% | 50% | 75% | 100% |
-| --- | ---: | ---: | ---: | ---: |
-| *Phidippus regius* | 7,5 u | 13,8 u | 21,6 u | 24,4 u |
-| *Trochosa ruricola* | 16,3 u | 23,3 u | 31,5 u | 37,3 u |
-| *Latrodectus occidentalis* | 9,6 u | 21,3 u | 31,9 u | 48,1 u |
+| Espécie | 8% (creep) | 25% | 50% | 75% | 100% |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| *Phidippus regius* | 10,5 u | 25,8 u | 25,2 u | 25,7 u | 24,4 u |
+| *Trochosa ruricola* | 12,3 u | 31,5 u | 32,6 u | 35,0 u | 37,3 u |
+| *Latrodectus occidentalis* | 18,8 u | 47,1 u | 47,5 u | 47,8 u | 48,2 u |
+
+Os valores medidos variam com os ticks discretos da marcha e o limitador
+geométrico. No giro parado, a excursão a 8% ficou entre 3,3° e 4,8° por
+passada, e a 40% ficou entre 8,2° e 12,2° nas três espécies.
 
 O [H4/A5](ESTAGIO_H4_A5_VELOCIDADES.md) já usava limites de amplitude no
 motor de pesquisa. A tabela acima mede o percurso do pé no motor
@@ -116,9 +121,9 @@ python3 tools/spatial_viewer/compare_procedural.py --diagonal \
 
 | Espécie | Pico linear (u/s) | Ticks com redução de movimento | IK inválidas |
 | --- | ---: | ---: | ---: |
-| *Phidippus regius* | 557,6 | 21 / 1.560 | 0 |
-| *Trochosa ruricola* | 2.263,2 | 0 / 1.560 | 0 |
-| *Latrodectus occidentalis* | 856,08 | 4 / 1.560 | 0 |
+| *Phidippus regius* | 557,6 | 102 / 1.560 | 0 |
+| *Trochosa ruricola* | 2.263,2 | 59 / 1.560 | 0 |
+| *Latrodectus occidentalis* | 856,08 | 48 / 1.560 | 0 |
 
 Os testes cobrem as manobras nas três espécies, estabilidade após a parada,
 retomada, ancoragem durante apoio e transição para swing, integridade das

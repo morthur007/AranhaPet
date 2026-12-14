@@ -14,6 +14,7 @@ use std::{f64::consts::TAU, path::Path};
 
 pub const DT: f64 = 1.0 / 60.0;
 pub const LAB_ACCELERATION_S: f64 = 0.2;
+const CREEP_FRACTION: f64 = 0.20;
 const EPS: f64 = 1e-8;
 const TURN_EXCURSION: f64 = 0.23;
 
@@ -47,15 +48,33 @@ impl Species {
         // Functional lab settings at L=164 u. They do not encode A5 certificates
         // or claim measured speeds, duty factors or stride lengths.
         match self {
-            Self::Phidippus => {
-                GaitProfile::new(72.0, 0.55, 10.0, 0.62, 9.0, Vec2::new(35.0, 7.5), 12.0)
-            }
-            Self::Trochosa => {
-                GaitProfile::new(280.0, 1.05, 37.0, 0.54, 7.5, Vec2::new(43.0, 26.0), 9.5)
-            }
-            Self::Latrodectus => {
-                GaitProfile::new(85.0, 0.37, 23.0, 0.61, 12.0, Vec2::new(64.0, 17.0), 8.2)
-            }
+            Self::Phidippus => GaitProfile::new(
+                72.0,
+                0.55,
+                Vec2::new(42.0, 10.0),
+                0.62,
+                9.0,
+                Vec2::new(35.0, 7.5),
+                12.0,
+            ),
+            Self::Trochosa => GaitProfile::new(
+                280.0,
+                1.05,
+                Vec2::new(57.5, 37.0),
+                0.54,
+                7.5,
+                Vec2::new(43.0, 26.0),
+                9.5,
+            ),
+            Self::Latrodectus => GaitProfile::new(
+                85.0,
+                0.37,
+                Vec2::new(76.8, 23.0),
+                0.61,
+                12.0,
+                Vec2::new(64.0, 17.0),
+                8.2,
+            ),
         }
     }
 }
@@ -64,7 +83,7 @@ impl Species {
 pub struct GaitProfile {
     pub max_speed: f64,
     pub max_yaw: f64,
-    pub lateral_wavelength: f64,
+    pub wavelength: Vec2,
     pub duty_factor: f64,
     pub lift: f64,
     pub excursion: Vec2,
@@ -81,7 +100,7 @@ impl GaitProfile {
     const fn new(
         max_speed: f64,
         max_yaw: f64,
-        lateral_wavelength: f64,
+        wavelength: Vec2,
         duty_factor: f64,
         lift: f64,
         excursion: Vec2,
@@ -90,7 +109,7 @@ impl GaitProfile {
         Self {
             max_speed,
             max_yaw,
-            lateral_wavelength,
+            wavelength,
             duty_factor,
             lift,
             excursion,
@@ -108,15 +127,15 @@ pub struct GroundCommand {
 #[derive(Clone, Copy)]
 struct Swing {
     group: usize,
-    elapsed: f64,
-    duration: f64,
+    progress: f64,
+    cadence: f64,
     start: [Vec2; 8],
     end: [Vec2; 8],
 }
 
 impl Swing {
     fn foot(self, leg: usize, lift: f64) -> Vec3 {
-        let t = (self.elapsed / self.duration).clamp(0.0, 1.0);
+        let t = self.progress.min(1.0);
         let ease = t * t * (3.0 - 2.0 * t);
         let arch = 4.0 * t * (1.0 - t);
         Vec3::from_xy(
@@ -261,24 +280,22 @@ impl ProceduralGait {
         let equivalent_speed = filtered.velocity.len() + filtered.yaw_rate.abs() * self.turn_radius;
         let old = self.frame.body;
         let local_velocity = filtered.velocity.rotate(-old.yaw);
-        // Cadence rises more slowly than forward speed so more of the change
-        // goes into stride length. Lateral motion and turning need shorter steps.
-        let forward_fraction = local_velocity.x.abs() / p.max_speed;
-        let forward_cadence = 1.5 + forward_fraction * (p.max_speed / (1.2 * p.excursion.x) - 1.5);
-        let lateral_speed = local_velocity.y.abs();
-        let lateral_fraction = lateral_speed / p.max_speed;
-        let lateral_stride = p.lateral_wavelength * (0.5 + 0.5 * lateral_fraction);
-        let lateral_cadence = lateral_speed / lateral_stride;
         let direction = local_velocity.normalized_or_zero();
         let diagonal = 2.0 * (direction.x * direction.y).abs();
         let speed_fraction = filtered.velocity.len() / p.max_speed;
-        let diagonal_cadence = (1.5 + speed_fraction * (p.max_speed / (1.2 * p.excursion.x) - 1.5))
-            * (1.0
-                + self.diagonal_cadence_boost * ((speed_fraction - 0.75) / 0.25).clamp(0.0, 1.0));
+        // Above creep, cadence is proportional to speed. The resulting
+        // v / cadence is the full-speed stride for the selected direction.
+        let pace = speed_fraction.max(CREEP_FRACTION);
+        let forward_at_max = p.max_speed / p.wavelength.x;
+        let forward_cadence = (1.5 + direction.x.abs() * (forward_at_max - 1.5)) * pace;
+        let lateral = direction.y.abs();
+        let lateral_cadence =
+            p.max_speed * lateral * pace / (p.wavelength.y * (0.5 + 0.5 * lateral));
+        let diagonal_cadence = forward_at_max * (1.0 + self.diagonal_cadence_boost) * pace;
         let yaw_speed = filtered.yaw_rate.abs();
         let tangential_speed = yaw_speed * self.turn_radius;
         let turn_fraction = yaw_speed / p.max_yaw;
-        let turn_cadence = (0.55 + 0.45 * turn_fraction) * p.max_yaw * p.duty_factor
+        let turn_cadence = turn_fraction.max(CREEP_FRACTION) * p.max_yaw * p.duty_factor
             / p.turn_step_deg.to_radians();
         // Use the longer angular step near a pivot. As translation dominates,
         // return to the placement and cadence used for a travelling curve.
@@ -288,17 +305,21 @@ impl ProceduralGait {
             0.0
         };
         let travel_cadence =
-            forward_cadence.hypot(lateral_cadence + tangential_speed / p.lateral_wavelength);
+            forward_cadence.hypot(lateral_cadence + tangential_speed / p.wavelength.y);
         let diagonal_weight = diagonal * (1.0 - 2.5 * yaw_speed / p.max_yaw).max(0.0);
         let travel_cadence = travel_cadence + (diagonal_cadence - travel_cadence) * diagonal_weight;
         let cadence = (travel_cadence + (turn_cadence - travel_cadence) * pivot).min(10.0);
         let mut until_step = (self.until_step - cadence * DT).max(0.0);
         let mut swing = self.swing.map(|mut s| {
-            s.elapsed += DT;
+            s.progress += cadence.max(s.cadence * 0.5) * DT / (1.0 - p.duty_factor);
             s
         });
         let mut next_group = self.next_group;
-        if swing.is_none() && equivalent_speed > EPS && until_step == 0.0 {
+        // On reversal, let the old support absorb the remaining momentum
+        // before committing a new landing point in the requested direction.
+        let aligned = filtered.velocity.dot(target) > EPS * EPS
+            || filtered.yaw_rate * command.yaw_rate > EPS * EPS;
+        if swing.is_none() && aligned && equivalent_speed > EPS && until_step == 0.0 {
             let duration = (1.0 - p.duty_factor) / cadence;
             let ahead = duration + p.duty_factor / (2.0 * cadence);
             let start = std::array::from_fn(|i| self.frame.legs[i].target.xy());
@@ -337,8 +358,8 @@ impl ProceduralGait {
             }
             swing = Some(Swing {
                 group: next_group,
-                elapsed: 0.0,
-                duration,
+                progress: 0.0,
+                cadence,
                 start,
                 end,
             });
@@ -359,7 +380,7 @@ impl ProceduralGait {
                 _ => self.frame.legs[i].target,
             });
             let stance: [bool; 8] = std::array::from_fn(|i| {
-                swing.is_none_or(|s| self.group[i] != s.group || s.elapsed >= s.duration)
+                swing.is_none_or(|s| self.group[i] != s.group || s.progress >= 1.0)
             });
             let Some((geometry, clearance)) = self.solve_pose(body.origin, yaw, feet, swing) else {
                 continue;
@@ -388,7 +409,7 @@ impl ProceduralGait {
                 yaw_rate: filtered.yaw_rate * scale,
             };
             self.limited = scale < 1.0;
-            self.swing = swing.filter(|s| s.elapsed < s.duration);
+            self.swing = swing.filter(|s| s.progress < 1.0);
             self.until_step = until_step;
             self.next_group = next_group;
             return Ok(&self.frame);

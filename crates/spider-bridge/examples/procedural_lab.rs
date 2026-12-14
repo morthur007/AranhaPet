@@ -10,7 +10,7 @@ use std::{
 
 const DEMO_SEGMENT: u64 = 120;
 const DEMO_MOVES: [(f64, f64, f64); 13] = [
-    (0.15, 0.0, 0.0),  // aproximação
+    (0.08, 0.0, 0.0),  // aproximação
     (1.0, 0.0, 0.0),   // corrida
     (0.0, 0.0, 0.0),   // freio
     (-0.55, 0.0, 0.0), // ré
