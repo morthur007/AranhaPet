@@ -244,14 +244,39 @@ impl ProceduralGait {
     /// One tick of the laboratory. The motor retains its original geometric
     /// time step while the laboratory runs that clock at the species' rate.
     pub fn step_lab(&mut self, command: GroundCommand) -> Result<&Frame3D, String> {
-        self.advance(command, LAB_ACCELERATION_S * self.clock_scale)
+        self.step_lab_in(command, |_, _| true)
+    }
+
+    pub(crate) fn step_lab_in(
+        &mut self,
+        command: GroundCommand,
+        clear: impl Fn(Vec2, Vec2) -> bool,
+    ) -> Result<&Frame3D, String> {
+        self.advance(command, LAB_ACCELERATION_S * self.clock_scale, clear)
+    }
+
+    /// Rebase a settled gait after the airborne controller lands.
+    pub(crate) fn translate_ground(&mut self, offset: Vec2) {
+        let translation = Vec3::from_xy(offset, 0.0);
+        self.frame.body.origin = self.frame.body.origin + translation;
+        for leg in &mut self.frame.legs {
+            leg.target = leg.target + translation;
+            if let Ok(geometry) = &mut leg.geometry {
+                geometry.joints = geometry.joints.map(|joint| joint + translation);
+            }
+        }
     }
 
     pub fn step(&mut self, command: GroundCommand) -> Result<&Frame3D, String> {
-        self.advance(command, 0.25)
+        self.advance(command, 0.25, |_, _| true)
     }
 
-    fn advance(&mut self, command: GroundCommand, acceleration_s: f64) -> Result<&Frame3D, String> {
+    fn advance(
+        &mut self,
+        command: GroundCommand,
+        acceleration_s: f64,
+        clear: impl Fn(Vec2, Vec2) -> bool,
+    ) -> Result<&Frame3D, String> {
         let p = self.profile;
         if !command.velocity.is_finite()
             || !command.velocity.len().is_finite()
@@ -372,6 +397,9 @@ impl ProceduralGait {
         for scale in [1.0, 0.5, 0.0] {
             let mut body = old;
             body.origin = old.origin + Vec3::from_xy(filtered.velocity * (DT * scale), 0.0);
+            if !clear(old.origin.xy(), body.origin.xy()) {
+                continue;
+            }
             body.yaw = old.yaw + filtered.yaw_rate * DT * scale;
             // Keep heading continuous for downstream odometry and turn tests.
             let yaw = body.yaw.rem_euclid(TAU);
@@ -495,7 +523,7 @@ impl ProceduralGait {
         Some((poses.try_into().ok()?, clearance))
     }
 
-    fn clearance(&self, poses: &[LegGeometry], origin: Vec3, yaw: f64) -> Option<f64> {
+    pub(crate) fn clearance(&self, poses: &[LegGeometry], origin: Vec3, yaw: f64) -> Option<f64> {
         let mut minimum = f64::INFINITY;
         for (i, pose) in poses.iter().enumerate() {
             let local = pose

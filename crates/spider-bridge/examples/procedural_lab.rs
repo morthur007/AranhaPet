@@ -1,12 +1,15 @@
 //! Live and scripted inputs for the same Rust motor. One JSON frame per request.
 use spider_bridge::procedural_gait::{GroundCommand, ProceduralGait, Species, DT};
-use spider_core::{vec3::Vec3, Vec2};
+use spider_core::Vec2;
 use std::{
     env,
     fs::{self, File},
     io::{self, BufRead, BufWriter, Write},
     path::Path,
 };
+
+#[path = "common/procedural_pose.rs"]
+mod procedural_pose;
 
 const DEMO_SEGMENT: u64 = 120;
 const DEMO_MOVES: [(f64, f64, f64); 13] = [
@@ -37,52 +40,8 @@ fn command(motor: &ProceduralGait, x: f64, y: f64, yaw: f64, throttle: f64) -> G
     }
 }
 
-fn point(p: Vec3) -> [f64; 3] {
-    [p.x, p.y, p.z]
-}
-
-fn pose(mut out: impl Write, motor: &ProceduralGait, species: Species) -> io::Result<()> {
-    let f = motor.frame();
-    let rig = motor.rig();
-    let tick_seconds = motor.lab_tick_seconds();
-    let scale = DT / tick_seconds;
-    write!(
-        out,
-        "{{\"tick\":{},\"body\":{:?},\"angles\":{:?},\"issues\":{},\"limited\":{},\"speed\":{},\"yawRate\":{},\"tickRate\":{},",
-        f.tick,
-        point(f.body.origin),
-        [f.body.yaw, f.body.pitch, f.body.roll, f.body.abdomen_pitch, f.body.abdomen_yaw],
-        f.issues.len(),
-        motor.limited(),
-        motor.actual().velocity.len() * scale,
-        motor.actual().yaw_rate * scale,
-        tick_seconds.recip(),
-    )?;
-    write!(
-        out,
-        "\"rig\":{{\"id\":\"{}\",\"extent\":{},\"prosoma\":[{:?},{:?}],\"abdomen\":[{:?},{:?}]}},\"legs\":[",
-        species.id(), rig.r_max,
-        point(rig.prosoma.center), point(rig.prosoma.radii),
-        point(rig.abdomen.center), point(rig.abdomen.radii),
-    )?;
-    for (i, leg) in f.legs.iter().enumerate() {
-        if i != 0 {
-            write!(out, ",")?;
-        }
-        write!(
-            out,
-            "{{\"stance\":{},\"target\":{:?},\"radii\":{:?},\"joints\":",
-            leg.stance,
-            point(leg.target),
-            leg.anatomy.radii
-        )?;
-        match &leg.geometry {
-            Ok(g) => write!(out, "{:?}", g.joints.map(point))?,
-            Err(_) => write!(out, "null")?,
-        }
-        write!(out, "}}")?;
-    }
-    writeln!(out, "]}}")
+fn pose(out: impl Write, motor: &ProceduralGait, species: Species) -> io::Result<()> {
+    procedural_pose::write_pose(out, motor.frame(), motor, species, |_| Ok(()))
 }
 
 fn traces(root: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>> {

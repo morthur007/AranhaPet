@@ -1,6 +1,7 @@
 //! Deterministic prey ecology in physical desktop units. No dependency on the brain or motor.
 #![forbid(unsafe_code)]
 mod continuous;
+pub mod ground;
 
 use serde::Deserialize;
 use spider_core::{rng::Pcg32, Vec2};

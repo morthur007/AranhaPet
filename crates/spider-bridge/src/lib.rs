@@ -24,6 +24,7 @@ pub mod morphology;
 pub mod motor_model;
 pub mod preview;
 pub mod procedural_gait;
+pub mod procedural_hunt;
 pub mod research_rig;
 pub mod scale;
 pub mod spatial_audit;
