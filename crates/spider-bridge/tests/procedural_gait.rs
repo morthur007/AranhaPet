@@ -257,3 +257,103 @@ fn stationary_turns_use_longer_steps_at_full_yaw() {
         }
     }
 }
+
+#[test]
+fn diagonal_step_uses_a_substantial_part_of_forward_step() {
+    for species in Species::ALL {
+        let mut motor = gait(species);
+        let speed = motor.profile().max_speed * 0.75;
+        let mut forward = 0.0;
+        for direction in [
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0).normalized_or_zero(),
+            Vec2::new(1.0, -1.0).normalized_or_zero(),
+        ] {
+            motor.reset();
+            let mut lift_off = [0.0; 8];
+            let mut planted = [true; 8];
+            let mut length = 0.0;
+            let mut count = 0;
+            for i in 0..480 {
+                let frame = motor
+                    .step(GroundCommand {
+                        velocity: direction * speed,
+                        yaw_rate: 0.0,
+                    })
+                    .expect("uninterrupted diagonal locomotion");
+                for (j, leg) in frame.legs.iter().enumerate() {
+                    let relative = (leg.target.xy() - frame.body.origin.xy()).dot(direction);
+                    if planted[j] && !leg.stance {
+                        lift_off[j] = relative;
+                    }
+                    if !planted[j] && leg.stance && i >= 180 {
+                        length += relative - lift_off[j];
+                        count += 1;
+                    }
+                    planted[j] = leg.stance;
+                }
+            }
+            assert!(count > 0);
+            let mean = length / f64::from(count);
+            eprintln!("{species:?} {direction:?}: {mean:.2} u");
+            if direction.y == 0.0 {
+                forward = mean;
+            } else {
+                assert!(
+                    mean >= 0.70 * forward,
+                    "{species:?}: forward {forward:.2}, diagonal {mean:.2}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lab_reaches_requested_body_lengths_per_second_in_point_two_seconds() {
+    use spider_bridge::procedural_gait::LAB_ACCELERATION_S;
+
+    for (species, top_speed_bl_s) in Species::ALL.into_iter().zip([3.4, 13.8, 5.22]) {
+        let mut motor = gait(species);
+        let dt = motor.lab_tick_seconds();
+        let ramp_ticks = (LAB_ACCELERATION_S / dt).ceil() as usize;
+        let expected = motor.rig().body_length_u * top_speed_bl_s;
+        for direction in [
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0).normalized_or_zero(),
+        ] {
+            motor.reset();
+            let command = GroundCommand {
+                velocity: direction * motor.profile().max_speed,
+                yaw_rate: 0.0,
+            };
+            let mut past = Vec2::ZERO;
+            let mut first_full_speed = None;
+            let mut cruise_start = Vec2::ZERO;
+            // Use measured displacement per real tick, not the commanded speed.
+            for i in 1..=ramp_ticks * 6 {
+                let position = motor
+                    .step_lab(command)
+                    .expect("timed locomotion")
+                    .body
+                    .origin
+                    .xy();
+                let measured = (position - past).dot(direction) / dt;
+                assert!(measured <= expected + 1e-7);
+                if measured >= expected - 1e-7 {
+                    first_full_speed.get_or_insert(i);
+                }
+                if i == ramp_ticks {
+                    cruise_start = position;
+                }
+                past = position;
+            }
+            let cruise = (past - cruise_start).dot(direction) / (5.0 * ramp_ticks as f64 * dt);
+            eprintln!("{species:?} {direction:?}: first max at {first_full_speed:?}/{ramp_ticks}, cruise {cruise:.1} / {expected:.1}");
+            assert_eq!(first_full_speed, Some(ramp_ticks));
+            assert!(
+                cruise >= 0.95 * expected,
+                "{species:?} {cruise:.1} / {expected:.1}"
+            );
+        }
+    }
+}

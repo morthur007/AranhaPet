@@ -13,6 +13,7 @@ use spider_core::{
 use std::{f64::consts::TAU, path::Path};
 
 pub const DT: f64 = 1.0 / 60.0;
+pub const LAB_ACCELERATION_S: f64 = 0.2;
 const EPS: f64 = 1e-8;
 const TURN_EXCURSION: f64 = 0.23;
 
@@ -25,6 +26,14 @@ pub enum Species {
 
 impl Species {
     pub const ALL: [Self; 3] = [Self::Phidippus, Self::Trochosa, Self::Latrodectus];
+
+    pub const fn top_speed_bl_s(self) -> f64 {
+        match self {
+            Self::Phidippus => 3.4,
+            Self::Trochosa => 13.8,
+            Self::Latrodectus => 5.22,
+        }
+    }
 
     pub const fn id(self) -> &'static str {
         match self {
@@ -119,6 +128,7 @@ impl Swing {
 
 pub struct ProceduralGait {
     rig: ResearchRig,
+    clock_scale: f64,
     profile: GaitProfile,
     group: [usize; 8],
     turn_radius: f64,
@@ -157,11 +167,14 @@ impl ProceduralGait {
             .iter()
             .map(|leg| leg.home.len())
             .fold(0.0, f64::max);
+        let profile = species.profile();
+        let clock_scale = species.top_speed_bl_s() * rig.body_length_u / profile.max_speed;
         Ok(Self {
+            clock_scale,
             frame: rig.frame.clone(),
             rig,
             group,
-            profile: species.profile(),
+            profile,
             turn_radius,
             filtered: GroundCommand::default(),
             actual: GroundCommand::default(),
@@ -198,7 +211,22 @@ impl ProceduralGait {
         self.limited = false;
     }
 
+    /// Duration of one laboratory tick in elapsed seconds.
+    pub fn lab_tick_seconds(&self) -> f64 {
+        DT / self.clock_scale
+    }
+
+    /// One tick of the laboratory. The motor retains its original geometric
+    /// time step while the laboratory runs that clock at the species' rate.
+    pub fn step_lab(&mut self, command: GroundCommand) -> Result<&Frame3D, String> {
+        self.advance(command, LAB_ACCELERATION_S * self.clock_scale)
+    }
+
     pub fn step(&mut self, command: GroundCommand) -> Result<&Frame3D, String> {
+        self.advance(command, 0.25)
+    }
+
+    fn advance(&mut self, command: GroundCommand, acceleration_s: f64) -> Result<&Frame3D, String> {
         let p = self.profile;
         if !command.velocity.is_finite()
             || !command.velocity.len().is_finite()
@@ -210,12 +238,17 @@ impl ProceduralGait {
             command.velocity.normalized_or_zero() * command.velocity.len().min(p.max_speed);
         let velocity_delta = target - self.filtered.velocity;
         let yaw_delta = command.yaw_rate.clamp(-p.max_yaw, p.max_yaw) - self.filtered.yaw_rate;
-        // Reach the maximum from rest in roughly a quarter second. The same
-        // vector limit applies when changing direction or braking.
+        // The same vector acceleration limit applies to changes in direction.
+        // Keep the nominal braking and yaw response when retiming translation.
+        let acceleration_step = p.max_speed * DT / acceleration_s;
+        let velocity_step = if target.len() < self.filtered.velocity.len() {
+            (4.0 * p.max_speed * DT).max(acceleration_step)
+        } else {
+            acceleration_step
+        };
         let filtered = GroundCommand {
             velocity: self.filtered.velocity
-                + velocity_delta.normalized_or_zero()
-                    * velocity_delta.len().min(4.0 * p.max_speed * DT),
+                + velocity_delta.normalized_or_zero() * velocity_delta.len().min(velocity_step),
             yaw_rate: self.filtered.yaw_rate
                 + yaw_delta.clamp(-4.0 * p.max_yaw * DT, 4.0 * p.max_yaw * DT),
         };
@@ -230,6 +263,10 @@ impl ProceduralGait {
         let lateral_fraction = lateral_speed / p.max_speed;
         let lateral_stride = p.lateral_wavelength * (0.5 + 0.5 * lateral_fraction);
         let lateral_cadence = lateral_speed / lateral_stride;
+        let direction = local_velocity.normalized_or_zero();
+        let diagonal = 2.0 * (direction.x * direction.y).abs();
+        let diagonal_cadence = 1.5
+            + filtered.velocity.len() / p.max_speed * (p.max_speed / (1.2 * p.excursion.x) - 1.5);
         let yaw_speed = filtered.yaw_rate.abs();
         let tangential_speed = yaw_speed * self.turn_radius;
         let turn_fraction = yaw_speed / p.max_yaw;
@@ -244,6 +281,8 @@ impl ProceduralGait {
         };
         let travel_cadence =
             forward_cadence.hypot(lateral_cadence + tangential_speed / p.lateral_wavelength);
+        let diagonal_weight = diagonal * (1.0 - 2.5 * yaw_speed / p.max_yaw).max(0.0);
+        let travel_cadence = travel_cadence + (diagonal_cadence - travel_cadence) * diagonal_weight;
         let cadence = (travel_cadence + (turn_cadence - travel_cadence) * pivot).min(10.0);
         let mut until_step = (self.until_step - cadence * DT).max(0.0);
         let mut swing = self.swing.map(|mut s| {
@@ -263,7 +302,10 @@ impl ProceduralGait {
                 let advance = filtered.velocity * ahead;
                 let turn = filtered.yaw_rate * ahead;
                 let offset = advance + home.rotate(old.yaw + turn) - home.rotate(old.yaw);
-                let travel_offset = offset * (0.9 / p.excursion_fraction(offset, old.yaw)).min(1.0);
+                let local = offset.rotate(-old.yaw);
+                let lateral_room = p.excursion.y + 0.45 * p.excursion.x * diagonal_weight;
+                let travel_fraction = (local.x / p.excursion.x).hypot(local.y / lateral_room);
+                let travel_offset = offset * (0.9 / travel_fraction).min(1.0);
                 let pivot_offset = advance
                     * (0.9 / p.excursion_fraction(advance, old.yaw)).min(1.0)
                     + home.rotate(old.yaw + turn.clamp(-TURN_EXCURSION, TURN_EXCURSION))
@@ -362,7 +404,11 @@ impl ProceduralGait {
     }
 
     fn within_excursion(&self, offset: Vec2, home: Vec2, yaw: f64) -> bool {
-        if self.profile.excursion_fraction(offset, yaw) <= 1.0 + EPS {
+        let p = self.profile;
+        let local = offset.rotate(-yaw);
+        if (local.x / p.excursion.x).hypot(local.y / (p.excursion.y + 0.45 * p.excursion.x))
+            <= 1.0 + EPS
+        {
             return true;
         }
         // Resolve a tangential displacement into a rotation of the neutral
