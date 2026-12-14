@@ -37,7 +37,7 @@ def read_rig(frame):
     }
 
 
-HUNT_PHASES = {"Observe", "Orient", "Approach", "Pursue", "Intercept", "Prepare",
+HUNT_PHASES = {"Observe", "Orient", "Approach", "Pursue", "Intercept", "Stalk", "Prepare",
                "Impulse", "Flight", "Lunge", "Land", "Recover", "Feed", "Done"}
 PREY_STATES = {"Free", "Detected", "Attacked", "Held", "Immobilized", "Escaped", "Consumed"}
 ECO_EVENTS = {"Landed", "TookOff", "Vibration", "Detected", "Attacked",
@@ -51,20 +51,28 @@ def read_hunt(hunt):
             or not isinstance(hunt.get("prey"), list)
             or not isinstance(hunt.get("obstacles"), list)):
         raise ValueError("invalid hunt frame")
+    speed = {}
+    if "speedBL" in hunt:
+        value = hunt["speedBL"]
+        if not finite_vector([value], 1) or value < 0:
+            raise ValueError("invalid hunt speed")
+        speed["speedBL"] = value
     prey = []
     for item in hunt["prey"]:
         if (not isinstance(item, dict) or item.get("kind") not in {"ant", "fly", "cricket", "caterpillar"}
                 or item.get("state") not in PREY_STATES or not finite_vector(item.get("position"), 3)
-                or not finite_vector([item.get("radius"), item.get("nutrition")], 2)
+                or not finite_vector([item.get("radius"), item.get("nutrition"), item.get("heading", 0)], 3)
                 or item["radius"] <= 0 or not 0 <= item["nutrition"] <= 1):
             raise ValueError("invalid prey state")
-        prey.append({key: item[key] for key in ("kind", "state", "position", "radius", "nutrition")})
+        prey.append({**{key: item[key] for key in ("kind", "state", "position", "radius", "nutrition")},
+                     "heading": item.get("heading", 0)})
     obstacles = hunt["obstacles"]
     if any(not isinstance(rect, list) or len(rect) != 2
            or not all(finite_vector(point, 2) for point in rect)
            or any(a >= b for a, b in zip(*rect)) for rect in obstacles):
         raise ValueError("invalid hunt obstacle")
-    return {"phase": hunt["phase"], "events": hunt["events"], "prey": prey, "obstacles": obstacles}
+    return {"phase": hunt["phase"], **speed, "events": hunt["events"],
+            "prey": prey, "obstacles": obstacles}
 
 
 def read_frames(path):

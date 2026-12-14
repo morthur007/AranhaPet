@@ -7,7 +7,16 @@ use spider_core::{
 };
 use spider_eco::ground::{Event, Kind, Prey, PreyState};
 use spider_world::{arena::Arena, Rect};
-use std::path::Path;
+use std::{f64::consts::PI, path::Path};
+
+const STALK_TIME: f64 = 0.18;
+const LUNGE_ACCELERATION: f64 = 0.045;
+const LAND_TIME: f64 = 0.085;
+
+fn smooth(value: f64) -> f64 {
+    let t = value.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HuntPhase {
@@ -16,6 +25,7 @@ pub enum HuntPhase {
     Approach,
     Pursue,
     Intercept,
+    Stalk,
     Prepare,
     Impulse,
     Flight,
@@ -47,6 +57,8 @@ pub struct Hunt {
     leap: Option<Leap>,
     vibration_age: f64,
     observed: Vec2,
+    lunge_direction: Vec2,
+    ground_trim: Vec2,
 }
 
 impl Hunt {
@@ -79,6 +91,8 @@ impl Hunt {
             leap: None,
             vibration_age: f64::INFINITY,
             observed: position,
+            lunge_direction: Vec2::ZERO,
+            ground_trim: Vec2::ZERO,
         })
     }
 
@@ -159,57 +173,106 @@ impl Hunt {
         Ok(())
     }
 
-    fn leap_pose(
-        &mut self,
-        offset: Vec2,
-        height: f64,
-        airborne: bool,
-        tuck: f64,
-    ) -> Result<(), String> {
-        let base = &self.leap.as_ref().ok_or("missing leap")?.base;
-        let mut frame = base.clone();
-        frame.body.origin = frame.body.origin + Vec3::from_xy(offset, height);
-        let origin = frame.body.origin;
-        let yaw = frame.body.yaw;
+    fn solve_posture(&self, mut frame: Frame3D) -> Result<Frame3D, String> {
+        let body = frame.body;
         let rig = self.motor.rig();
-        let folded = tuck * rig.body_length_u;
         let mut poses = Vec::with_capacity(rig.legs.len());
         for (leg, model) in frame.legs.iter_mut().zip(&rig.legs) {
-            let root = origin + model.root.rotate(0.0, 0.0, yaw);
-            let outward = (model.home - model.root.xy())
-                .rotate(yaw)
-                .normalized_or_zero();
-            leg.target = leg.target
-                + Vec3::from_xy(
-                    offset - outward * (folded * 0.045),
-                    height.max(0.0) + folded * 0.025,
-                );
-            leg.stance = !airborne;
-            let geometry = solve_leg(
-                root,
-                leg.target,
-                Vec3::from_xy(outward, 0.0),
-                Vec3::UP,
-                model.anatomy,
-            )
-            .map_err(|e| format!("jump geometry {}: {e:?}", model.name))?;
+            let root = body.transform(model.root);
+            let outward = Vec3::from_xy(model.home - model.root.xy(), 0.0)
+                .rotate(body.roll, body.pitch, body.yaw);
+            let geometry = solve_leg(root, leg.target, outward, Vec3::UP, model.anatomy)
+                .map_err(|error| format!("hunt geometry {}: {error:?}", model.name))?;
             if geometry.joints.iter().any(|p| p.z < -1e-8) {
-                return Err("jump geometry below ground".into());
+                return Err("hunt geometry below ground".into());
             }
             leg.geometry = Ok(geometry);
             poses.push(geometry);
         }
-        frame.min_reach_margin = poses
-            .iter()
-            .map(|geometry| geometry.reach_margin)
-            .reduce(f64::min);
+        frame.min_reach_margin = poses.iter().map(|g| g.reach_margin).reduce(f64::min);
         frame.min_capsule_clearance = Some(
             self.motor
-                .clearance(&poses, origin, yaw)
-                .ok_or("overlapping capsules in jump pose")?,
+                .clearance(&poses, |joint| {
+                    (joint - body.origin)
+                        .rotate(0.0, 0.0, -body.yaw)
+                        .rotate(0.0, -body.pitch, 0.0)
+                        .rotate(-body.roll, 0.0, 0.0)
+                })
+                .ok_or("overlapping capsules in hunt pose")?,
         );
-        self.frame = frame;
+        Ok(frame)
+    }
+
+    fn leap_pose(
+        &mut self,
+        offset: Vec2,
+        height: f64,
+        pitch: f64,
+        flight: Option<f64>,
+    ) -> Result<(), String> {
+        let base = &self.leap.as_ref().ok_or("missing leap")?.base;
+        let mut frame = base.clone();
+        frame.body.origin = frame.body.origin + Vec3::from_xy(offset, height);
+        frame.body.pitch += pitch;
+        let rig = self.motor.rig();
+        for (leg, model) in frame.legs.iter_mut().zip(&rig.legs) {
+            let folded = flight.map_or(0.0, |t| {
+                let phase = (PI * t).sin().powi(2);
+                let emphasis = if model.root.x > 0.0 {
+                    1.0 - 0.25 * t
+                } else {
+                    0.65 + 0.4 * t
+                };
+                phase * emphasis * rig.body_length_u
+            });
+            let outward = (model.home - model.root.xy())
+                .rotate(frame.body.yaw)
+                .normalized_or_zero();
+            leg.target = leg.target
+                + Vec3::from_xy(
+                    offset - outward * (folded * 0.065),
+                    height.max(0.0) + folded * 0.037,
+                );
+            leg.stance = flight.is_none();
+        }
+        self.frame = self.solve_posture(frame)?;
         Ok(())
+    }
+
+    fn present_ground_pose(&mut self, l: f64) {
+        let (drop, pitch) = match self.phase {
+            HuntPhase::Stalk => {
+                let load = smooth(self.phase_time / STALK_TIME);
+                (0.026 * load, 0.044 * load)
+            }
+            HuntPhase::Lunge => {
+                let release = 1.0 - smooth(self.phase_time / 0.055);
+                (0.026 * release, 0.044 * release - 0.07 * (1.0 - release))
+            }
+            HuntPhase::Land => {
+                let absorb = (PI * (self.phase_time / LAND_TIME).clamp(0.0, 1.0)).sin();
+                (0.028 * absorb, 0.055 * absorb)
+            }
+            HuntPhase::Feed => {
+                let dip = (PI * self.phase_time / 0.23).sin().powi(2);
+                (0.014 * dip, 0.06 * dip)
+            }
+            HuntPhase::Prepare | HuntPhase::Impulse | HuntPhase::Flight => return,
+            _ => (0.0, 0.0),
+        };
+        let blend = 1.0 - (-self.motor.lab_tick_seconds() / 0.012).exp();
+        let trim = self.ground_trim.lerp(Vec2::new(drop, pitch), blend);
+        if trim.len() < 1e-5 {
+            self.ground_trim = Vec2::ZERO;
+            return;
+        }
+        let mut pose = self.frame.clone();
+        pose.body.origin.z -= trim.x * l;
+        pose.body.pitch += trim.y;
+        if let Ok(checked) = self.solve_posture(pose) {
+            self.ground_trim = trim;
+            self.frame = checked;
+        }
     }
 
     fn begin_leap(&mut self, l: f64) -> Result<bool, String> {
@@ -219,7 +282,7 @@ impl Hunt {
         // Gravity is physical. The rig's mm-to-u conversion keeps all
         // trajectory samples in the same canonical coordinates as the feet.
         let gravity = self.motor.rig().units.mm_to_u(9806.65)?;
-        let duration = 0.072;
+        let duration = 0.075;
         let goal = prey.position.xy() + prey.velocity * (duration + 0.06);
         let heading = Vec2::from_angle(base.body.yaw);
         let offset = goal - from - heading * self.motor.rig().mouth.x;
@@ -291,8 +354,8 @@ impl Hunt {
                 }
             }
             HuntPhase::Approach => {
-                let ready = sensed && distance < 1.77 * l && self.prey[0].position.z < 0.08 * l;
-                self.drive(self.observed, if ready { 0.0 } else { 0.32 }, 1.48 * l)?;
+                let ready = sensed && distance < 1.95 * l && self.prey[0].position.z < 0.08 * l;
+                self.drive(self.observed, if ready { 0.0 } else { 0.32 }, 1.65 * l)?;
                 if ready && self.settled() {
                     self.begin_leap(l)?;
                 }
@@ -305,22 +368,36 @@ impl Hunt {
             }
             HuntPhase::Intercept => {
                 let predicted = self.observed + self.prey[0].velocity * 0.12;
-                self.drive(predicted, 0.38, 0.57 * l)?;
-                if sensed && distance < 0.95 * l && self.prey[0].position.z <= 0.08 * l {
+                self.drive(predicted, 0.29, 1.07 * l)?;
+                if sensed && distance < 1.34 * l {
+                    self.enter(HuntPhase::Stalk);
+                }
+            }
+            HuntPhase::Stalk => {
+                let predicted = self.observed + self.prey[0].velocity * 0.07;
+                self.drive(predicted, 0.13, 0.96 * l)?;
+                if distance > 1.52 * l {
+                    self.enter(HuntPhase::Intercept);
+                } else if sensed
+                    && distance < 1.24 * l
+                    && self.phase_time >= STALK_TIME
+                    && self.prey[0].position.z <= 0.08 * l
+                {
+                    self.lunge_direction = (predicted - hunter).normalized_or_zero();
                     self.events.extend(self.prey[0].attack());
                     self.enter(HuntPhase::Lunge);
                 }
             }
             HuntPhase::Prepare => {
-                let t = (self.phase_time / 0.053).min(1.0);
-                self.leap_pose(Vec2::ZERO, -0.022 * l * t, false, 0.0)?;
+                let t = smooth(self.phase_time / 0.082);
+                self.leap_pose(Vec2::ZERO, -0.030 * l * t, 0.035 * t, None)?;
                 if t == 1.0 {
                     self.enter(HuntPhase::Impulse);
                 }
             }
             HuntPhase::Impulse => {
-                let t = (self.phase_time / 0.015).min(1.0);
-                self.leap_pose(Vec2::ZERO, -0.022 * l * (1.0 - t), false, 0.0)?;
+                let t = smooth(self.phase_time / 0.018);
+                self.leap_pose(Vec2::ZERO, -0.030 * l * (1.0 - t), 0.035 * (1.0 - t), None)?;
                 if t == 1.0 {
                     self.enter(HuntPhase::Flight);
                 }
@@ -331,12 +408,9 @@ impl Hunt {
                 let height = 0.5 * leap.gravity * t * (leap.duration - t);
                 let offset = leap.offset * (t / leap.duration);
                 let landed = t >= leap.duration;
-                let tuck = if landed {
-                    0.0
-                } else {
-                    (std::f64::consts::PI * t / leap.duration).sin().powi(2)
-                };
-                self.leap_pose(offset, height, !landed, tuck)?;
+                let progress = t / leap.duration;
+                let pitch = -0.098 * (2.0 * PI * progress).sin();
+                self.leap_pose(offset, height, pitch, (!landed).then_some(progress))?;
                 if landed {
                     self.motor.translate_ground(offset);
                     self.enter(HuntPhase::Land);
@@ -345,20 +419,33 @@ impl Hunt {
                 self.events.extend(self.prey[0].contact(grasp, reach));
             }
             HuntPhase::Lunge => {
-                self.drive(self.observed, 0.52, 0.35 * l)?;
+                let arena = &self.arena;
+                let clearance = self.motor.rig().r_max;
+                let burst = GroundCommand {
+                    velocity: self.lunge_direction * (self.motor.profile().max_speed * 0.90),
+                    yaw_rate: 0.0,
+                };
+                self.frame = self
+                    .motor
+                    .step_skill_in(burst, LUNGE_ACCELERATION, |a, b| {
+                        arena.clear(a, b, clearance)
+                    })?
+                    .clone();
                 let grasp = self.grasp();
                 let front = Vec2::from_angle(self.frame.body.yaw);
                 if (self.prey[0].position.xy() - self.frame.body.origin.xy()).dot(front) > 0.0 {
                     self.events.extend(self.prey[0].contact(grasp, reach));
                 }
-                if self.prey[0].state == PreyState::Held || self.phase_time > 0.24 {
+                if self.prey[0].state == PreyState::Held || self.phase_time > 0.095 {
                     self.enter(HuntPhase::Recover);
                 }
             }
             HuntPhase::Land => {
                 self.ground(halted)?;
                 self.leap = None;
-                self.enter(HuntPhase::Recover);
+                if self.phase_time >= LAND_TIME {
+                    self.enter(HuntPhase::Recover);
+                }
             }
             HuntPhase::Recover => {
                 self.ground(halted)?;
@@ -389,6 +476,7 @@ impl Hunt {
             reach * 1.5,
             self.phase == HuntPhase::Feed,
         ));
+        self.present_ground_pose(l);
         self.frame.tick = self.tick;
         Ok(())
     }

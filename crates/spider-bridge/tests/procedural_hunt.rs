@@ -138,3 +138,65 @@ fn arena_routes_around_planar_obstacles() {
     }
     assert_eq!(position, target);
 }
+
+#[test]
+fn refined_actions_have_distinct_distance_and_timing() {
+    for kind in [Kind::Fly, Kind::Ant] {
+        let mut hunt = run(Species::Phidippus, kind);
+        let l = hunt.motor().rig().body_length_u;
+        let dt = hunt.motor().lab_tick_seconds();
+        let mut launch = None;
+        let mut land_ticks = 0;
+        let mut travel = None;
+        for _ in 0..2500 {
+            hunt.step().expect("refined jump");
+            if hunt.phase() == HuntPhase::Flight {
+                launch.get_or_insert(hunt.frame().body.origin.xy());
+            } else if hunt.phase() == HuntPhase::Land {
+                let takeoff = launch.expect("flight before landing");
+                travel.get_or_insert(hunt.frame().body.origin.xy().dist(takeoff) / l);
+                assert!(hunt.frame().legs.iter().all(|leg| leg.stance));
+                land_ticks += 1;
+            } else if land_ticks > 0 {
+                break;
+            }
+        }
+        let travel = travel.expect("landed");
+        assert!((1.65..1.95).contains(&travel), "{kind:?}: {travel:.3} BL");
+        assert!(land_ticks as f64 * dt > 0.075);
+    }
+
+    for kind in [Kind::Cricket, Kind::Caterpillar] {
+        let mut hunt = run(Species::Trochosa, kind);
+        let dt = hunt.motor().lab_tick_seconds();
+        let l = hunt.motor().rig().body_length_u;
+        let mut stalk_speed = 0.0_f64;
+        let mut lunge_speed = 0.0_f64;
+        let mut stalk_ticks = 0;
+        let mut lunge_ticks = 0;
+        for _ in 0..1500 {
+            let before = hunt.frame().body.origin.xy();
+            hunt.step().expect("refined lunge");
+            let speed = hunt.frame().body.origin.xy().dist(before) / (dt * l);
+            match hunt.phase() {
+                HuntPhase::Stalk => {
+                    stalk_ticks += 1;
+                    stalk_speed = stalk_speed.max(speed);
+                }
+                HuntPhase::Lunge => {
+                    lunge_ticks += 1;
+                    lunge_speed = lunge_speed.max(speed);
+                }
+                HuntPhase::Recover if lunge_ticks > 0 => break,
+                _ => {}
+            }
+        }
+        assert!(stalk_ticks as f64 * dt > 0.16);
+        assert!((0.04..0.095).contains(&(lunge_ticks as f64 * dt)));
+        assert!(
+            lunge_speed > 10.0 && lunge_speed > 3.0 * stalk_speed,
+            "{kind:?}: stalk {stalk_speed:.2}, lunge {lunge_speed:.2} BL/s"
+        );
+        assert_eq!(hunt.prey()[0].state, PreyState::Held);
+    }
+}

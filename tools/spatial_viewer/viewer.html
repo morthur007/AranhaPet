@@ -1,6 +1,6 @@
 <!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AranhaPet — Spatial Replay</title>
-<style>body{margin:0;background:#161a20;color:#e9edf2;font:14px system-ui}header{padding:12px 16px;background:#242a33;display:flex;gap:12px;align-items:center;flex-wrap:wrap}canvas{width:100%;height:calc(100vh - 160px);min-height:280px;display:block;touch-action:none}button,select{background:#303845;color:inherit;border:1px solid #596473;border-radius:5px;padding:7px}input[type=range]{flex:1;min-width:120px}footer{padding:10px 16px;color:#aab7c7}#status{font-variant-numeric:tabular-nums}#error{color:#ff8e86}</style>
-<header><strong>AranhaPet · replay 3D</strong><button id="play">Pausar</button><button id="prev" title="Tick anterior">−1</button><button id="next" title="Próximo tick">+1</button><input id="seek" type="range" min="0" value="0"><select id="speed"><option value=".25">0,25×</option><option value=".5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option></select><select id="projection"><option value="orbit">Câmera livre</option><option value="desktop">Desktop oblíquo</option><option value="top">Superior</option></select><label><input id="follow" type="checkbox" checked> Seguir corpo</label><label><input id="shadow" type="checkbox" checked> Sombra</label><label><input id="hiprig" type="checkbox"> Encaixes reais</label><button id="reset">Recentrar</button><span id="status"></span></header>
+<style>body{margin:0;background:#161a20;color:#e9edf2;font:14px system-ui}header{padding:12px 16px;background:#242a33;display:flex;gap:12px;align-items:center;flex-wrap:wrap}canvas{width:100%;height:calc(100vh - 160px);min-height:280px;display:block;touch-action:none}button,select{background:#303845;color:inherit;border:1px solid #596473;border-radius:5px;padding:7px}input[type=range]{flex:1;min-width:120px}footer{padding:10px 16px;color:#aab7c7}#status{font-variant-numeric:tabular-nums}#error{color:#ff8e86}#hunt-cues{display:flex;gap:6px;flex-wrap:wrap}#hunt-cues[hidden]{display:none}#hunt-cues button[aria-current="step"]{border-color:#e6ab65;color:#ffcf94}</style>
+<header><strong>AranhaPet · replay 3D</strong><button id="play">Pausar</button><button id="prev" title="Tick anterior">−1</button><button id="next" title="Próximo tick">+1</button><input id="seek" type="range" min="0" value="0"><select id="speed"><option value=".25">0,25×</option><option value=".5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option></select><select id="projection"><option value="orbit">Câmera livre</option><option value="desktop">Desktop oblíquo</option><option value="top">Superior</option></select><label><input id="follow" type="checkbox" checked> Seguir corpo</label><label><input id="shadow" type="checkbox" checked> Sombra</label><label><input id="hiprig" type="checkbox"> Encaixes reais</label><button id="reset">Recentrar</button><span id="status"></span><nav id="hunt-cues" aria-label="Fases do replay" hidden></nav></header>
 <canvas id="view"></canvas><footer>Arraste para orbitar; roda para zoom. Verde: stance; âmbar: swing; vermelho: IK inválida. Geometria real dos ticks Rust; corpo e sombras são aproximações gráficas. Replay offline, não simulação ao vivo. Encaixes reais: linhas do centro corporal aos quadris resolvidos, não uma malha anatômica. <span id="error"></span></footer>
 <script id="poses" type="application/json">__POSE_DATA__</script>
 <script>
@@ -27,8 +27,46 @@ function rotate(p,r,pitch,y){const [x,b,z]=p, a=[x,Math.cos(r)*b-Math.sin(r)*z,M
 let vertices=[];function vertex(p,n,c){vertices.push(...p,...n,...c)}function tri(a,b,c,n,col){vertex(a,n,col);vertex(b,n,col);vertex(c,n,col)}
 function tube(a,b,r,col){const d=unit(sub(b,a)), v=unit(cross(d,Math.abs(dot(d,up))>.95?[1,0,0]:up)), w=cross(d,v), n=10;for(let i=0;i<n;i++){const normal=j=>add(mul(v,Math.cos(j*2*Math.PI/n)),mul(w,Math.sin(j*2*Math.PI/n))), u=normal(i), q=normal(i+1), A=add(a,mul(u,r)), B=add(a,mul(q,r)), C=add(b,mul(q,r)), D=add(b,mul(u,r));vertex(A,u,col);vertex(B,q,col);vertex(C,q,col);vertex(A,u,col);vertex(C,q,col);vertex(D,u,col);tri(a,B,A,mul(d,-1),col);tri(b,D,C,d,col)}}
 function ellipsoid(center,radii,rot,col,n=18,m=10){const sample=(i,j)=>{const t=2*Math.PI*i/n,p=Math.PI*j/m,s=[Math.sin(p)*Math.cos(t),Math.sin(p)*Math.sin(t),Math.cos(p)];return [add(center,rot(s.map((x,k)=>x*radii[k]))),unit(rot(s.map((x,k)=>x/radii[k])))]};for(let j=0;j<m;j++)for(let i=0;i<n;i++){const a=sample(i,j),b=sample(i+1,j),c=sample(i+1,j+1),d=sample(i,j+1);for(const k of [a,b,c,a,c,d])vertex(k[0],k[1],col)}}
+function drawPrey(prey, time){
+    const [x,y,z]=prey.position, r=prey.radius, yaw=prey.heading ?? 0;
+    const tint={ant:[.82,.48,.22],fly:[.37,.76,.92],cricket:[.53,.85,.38],caterpillar:[.88,.78,.35]}[prey.kind];
+    const darker=mul(tint,.63), at=p=>add([x,y,Math.max(z,r*.28)],rotate(mul(p,r),0,0,yaw));
+    const body=(p,axes,color)=>ellipsoid(at(p),mul(axes,r),q=>rotate(q,0,0,yaw),color,12,6);
+    if(z>r*.2)ellipsoid([x,y,0],[r*.85,r*.48,.12],identity,[.23,.25,.29],12,6);
+    if(prey.kind==='caterpillar'){
+        for(let i=0;i<6;i++)body([.75-.29*i,0,0],[.25,.34-.018*i,.25],i%2?tint:darker);
+        return;
+    }
+    body([-.31,0,0],[.61,.43,.29],darker);
+    body([.24,0,.06],[.38,.36,.29],tint);
+    body([.66,0,.07],[.24,.27,.23],tint);
+    const active=['Free','Detected','Attacked','Escaped'].includes(prey.state);
+    const flying=prey.kind==='fly' && z>r*.2 && active;
+    for(const side of [-1,1]){
+        tube(at([.78,.11*side,.12]),at([prey.kind==='cricket'?1.43:1.03,.35*side,.28]),r*.037,darker);
+        for(let i=0;i<3;i++){
+            const swing=active ? .10*Math.sin(time*55+(i+side)*Math.PI) : 0;
+            const heavy=prey.kind==='cricket' && i===2;
+            const x=.35-.23*i, width=heavy ? .92 : .62;
+            const joint=at([x-.12,width*.72*side,.05+(heavy ? .27 : 0)]);
+            tube(at([x,.24*side,0]),joint,r*(heavy ? .085 : .036),darker);
+            tube(joint,at([x-.28+swing,width*side,-.24]),r*.032,darker);
+        }
+        if(prey.kind==='fly' || prey.kind==='cricket'){
+            const angle=flying ? Math.sin(time*2*Math.PI*27)*.72 : .18;
+            const span=prey.kind==='fly' ? (flying ? .85 : .35) : .22;
+            ellipsoid(at([-.27,side*span*.60,.29]),mul([.58,span,.046],r),
+                p=>rotate(p,side*angle,0,yaw-side*.24),mul(tint,1.2),12,6);
+        }
+    }
+}
+
 const identity=p=>p;let index=0,playing=true,az=-.8,elev=.85,zoom=frames[0].hunt ? 0.55 : 1,dirty=true,last=null,carry=0;
 let fixedCenter=frames[0].body.slice(0,2);$('seek').max=frames.length-1;
+const huntPhase={Observe:'Observar',Orient:'Orientar',Approach:'Aproximar',Pursue:'Perseguir',Intercept:'Interceptar',Stalk:'Espreita',Prepare:'Preparar salto',Impulse:'Impulsionar',Flight:'Em voo',Lunge:'Bote',Land:'Pousar',Recover:'Recuperar',Feed:'Alimentar-se',Done:'Alimentação concluída'};
+const preyState={Free:'livre',Detected:'detectada',Attacked:'atacada',Held:'retida',Immobilized:'imobilizada',Escaped:'fugiu',Consumed:'consumida'};
+const preyKind={ant:'Formiga',fly:'Mosca',cricket:'Grilo',caterpillar:'Lagarta'};
+const events={Landed:'Pouso da presa',TookOff:'Decolagem da presa',Vibration:'Vibração',Detected:'Detecção',Attacked:'Ataque',Held:'Retenção',Escaped:'Fuga',Immobilized:'Imobilização',Consumed:'Consumo'};
 function draw(){dirty=false;const f=frames[index], [yaw,pitch,roll,ap,ay]=f.angles, rot=p=>rotate(p,roll,pitch,yaw), center=$('follow').checked?[f.body[0],f.body[1],0]:[...fixedCenter,0];
 const W=Math.max(1,Math.round(canvas.clientWidth*Math.min(devicePixelRatio,2))),H=Math.max(1,Math.round(canvas.clientHeight*Math.min(devicePixelRatio,2)));if(canvas.width!==W||canvas.height!==H){canvas.width=W;canvas.height=H}gl.viewport(0,0,W,H);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
 const mode=$('projection').value, el=mode==='top'?Math.PI/2:elev, a=mode==='top'?0:az, right=[Math.cos(a),Math.sin(a),0], view=[-Math.sin(a)*Math.cos(el),Math.cos(a)*Math.cos(el),Math.sin(el)], screenUp=cross(right,view);gl.uniform3fv(loc('uCenter'),center);gl.uniform3fv(loc('uRight'),right);gl.uniform3fv(loc('uUp'),screenUp);gl.uniform3fv(loc('uDepth'),mul(view,-1));gl.uniform1i(loc('uMode'),mode==='desktop'?1:0);const scale=zoom/Math.max(180,(f.rig?.extent ?? 300)*1.1);gl.uniform2f(loc('uScale'),scale*Math.min(1,H/W),scale*Math.min(1,W/H));gl.uniform1f(loc('uDepthScale'),1/Math.max(10000,Math.hypot(...sub(f.body,center))+1000));
@@ -59,10 +97,7 @@ if(f.hunt){
     }
     for(const prey of f.hunt.prey){
         if(prey.state==='Consumed') continue;
-        const [x,y,z]=prey.position, radius=prey.radius;
-        const tint={ant:[.82,.48,.22],fly:[.37,.76,.92],cricket:[.53,.85,.38],caterpillar:[.88,.78,.35]}[prey.kind];
-        ellipsoid([x,y,Math.max(z,radius*.28)],[radius,radius*.53,radius*.28],identity,tint);
-        if(z>radius*.2)ellipsoid([x,y,0],[radius*.8,radius*.52,.12],identity,[.23,.25,.29]);
+        drawPrey(prey, f.tick/(f.tickRate ?? 60));
     }
     gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.DYNAMIC_DRAW);gl.drawArrays(gl.TRIANGLES,0,vertices.length/9);
 }
@@ -70,19 +105,34 @@ if(f.hunt){
 vertices=[];const step=50,gx=Math.floor(center[0]/step)*step,gy=Math.floor(center[1]/step)*step;for(let i=-12;i<=12;i++){const col=[.23,.26,.31];vertex([gx+i*step,gy-600,-1],up,col);vertex([gx+i*step,gy+600,-1],up,col);vertex([gx-600,gy+i*step,-1],up,col);vertex([gx+600,gy+i*step,-1],up,col)}gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.DYNAMIC_DRAW);gl.drawArrays(gl.LINES,0,vertices.length/9);
 // Actual joint roots, drawn as diagnostic spokes. Missing IK remains absent.
 if($('hiprig').checked){vertices=[];const col=[1,.72,.16];for(const l of f.legs){if(l.joints){vertex(f.body,up,col);vertex(l.joints[0],up,col);const p=l.joints[0];for(const axis of [[3,0,0],[0,3,0],[0,0,3]]){vertex(sub(p,axis),up,col);vertex(add(p,axis),up,col)}}}gl.disable(gl.DEPTH_TEST);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.DYNAMIC_DRAW);gl.drawArrays(gl.LINES,0,vertices.length/9);gl.enable(gl.DEPTH_TEST)}
-const huntPhase={Observe:'Observar',Orient:'Orientar',Approach:'Aproximar',Pursue:'Perseguir',Intercept:'Interceptar',Prepare:'Preparar salto',Impulse:'Impulsionar',Flight:'Em voo',Lunge:'Bote',Land:'Pousar',Recover:'Recuperar',Feed:'Alimentar-se',Done:'Alimentação concluída'};
-const preyState={Free:'livre',Detected:'detectada',Attacked:'atacada',Held:'retida',Immobilized:'imobilizada',Escaped:'fugiu',Consumed:'consumida'};
-const preyKind={ant:'Formiga',fly:'Mosca',cricket:'Grilo',caterpillar:'Lagarta'};
-const events={Landed:'Pouso da presa',TookOff:'Decolagem da presa',Vibration:'Vibração',Detected:'Detecção',Attacked:'Ataque',Held:'Retenção',Escaped:'Fuga',Immobilized:'Imobilização',Consumed:'Consumo'};
 $('seek').value=index;
 const detail=f.hunt
-    ? [huntPhase[f.hunt.phase], ...f.hunt.prey.map(p=>`${preyKind[p.kind]} ${preyState[p.state]}${p.nutrition>0?' '+Math.round(p.nutrition*100)+'%':''}`), ...f.hunt.events.map(event=>events[event])].join(' · ')
+    ? [huntPhase[f.hunt.phase], ...(f.hunt.speedBL === undefined ? [] : [`${f.hunt.speedBL.toFixed(1)} BL/s`]), ...f.hunt.prey.map(p=>`${preyKind[p.kind]} ${preyState[p.state]}${p.nutrition>0?' '+Math.round(p.nutrition*100)+'%':''}`), ...f.hunt.events.map(event=>events[event])].join(' · ')
     : f.rig ? `${f.speed.toFixed(1)} u/s · ${f.yawRate.toFixed(2)} rad/s${f.limited?' · movimento limitado':''}` : `${f.issues} alertas shadow`;
+for(const cue of $('hunt-cues').children ?? []){
+    cue.setAttribute('aria-current',cue.dataset.phase===f.hunt?.phase?'step':'false');
+}
 $('status').textContent=`Tick ${f.tick} · ${(f.tick/(f.tickRate ?? 60)).toFixed(2)} s · ${detail} · ${f.legs.filter(l=>!l.joints).length} IK inválidas`;}
 
 // RAF timestamps can precede performance.now() at startup. Use only the RAF
 // clock, seed it on the first callback, and never accumulate negative time.
-if(frames[0].hunt)$('speed').value='.25';
+if(frames[0].hunt){
+    $('speed').value='.25';
+    const nav=$('hunt-cues');
+    if(typeof document.createElement==='function'){
+        nav.hidden=false;
+        const important=new Set(['Stalk','Prepare','Flight','Lunge','Land','Feed']);
+        for(const [i,f] of frames.entries()){
+            const phase=f.hunt.phase;
+            if(!important.has(phase) || frames[i-1]?.hunt.phase===phase)continue;
+            const cue=document.createElement('button');
+            cue.textContent=huntPhase[phase];
+            cue.dataset.phase=phase;
+            cue.onclick=()=>{index=i;playing=false;carry=0;dirty=true;$('play').textContent='Reproduzir';};
+            nav.appendChild(cue);
+        }
+    }
+}
 function loop(now){const dt=last===null?0:Math.max(0,Math.min(.2,(now-last)/1000));last=now;if(playing){carry+=dt*(frames[index].tickRate ?? 60)*Number($('speed').value);const n=Math.floor(carry);if(n>0){carry-=n;if(frames[0].hunt && index+n>=frames.length){index=frames.length-1;playing=false;$('play').textContent='Repetir';}else index=(index+n)%frames.length;dirty=true}}if(dirty)draw();requestAnimationFrame(loop)}
 $('play').onclick=()=>{if(frames[0].hunt && !playing && index===frames.length-1){index=0;carry=0;dirty=true;}playing=!playing;$('play').textContent=playing?'Pausar':'Reproduzir'};$('seek').oninput=()=>{index=Number($('seek').value);carry=0;dirty=true};function step(n){playing=false;$('play').textContent='Reproduzir';index=Math.max(0,Math.min(frames.length-1,index+n));carry=0;dirty=true}$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);for(const id of ['projection','follow','shadow','hiprig'])$(id).onchange=()=>{dirty=true};$('reset').onclick=()=>{az=-.8;elev=.85;zoom=frames[0].hunt ? 0.55 : 1;dirty=true};let drag=null;canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId)};canvas.onpointerup=canvas.onpointercancel=()=>{drag=null};canvas.onpointermove=e=>{if(drag){az+=(e.clientX-drag[0])*.008;elev=Math.max(.08,Math.min(1.55,elev+(e.clientY-drag[1])*.008));drag=[e.clientX,e.clientY];dirty=true}};canvas.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.08,Math.min(8,zoom*Math.exp(-e.deltaY*.001)));dirty=true},{passive:false});window.addEventListener('resize',()=>dirty=true);requestAnimationFrame(loop);
 </script></html>

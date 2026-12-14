@@ -19,13 +19,19 @@ fn xy(p: Vec2) -> [f64; 2] {
     [p.x, p.y]
 }
 
-fn write(out: &mut impl Write, hunt: &Hunt, species: Species, tick: u64) -> std::io::Result<()> {
+fn write(
+    out: &mut impl Write,
+    hunt: &Hunt,
+    species: Species,
+    tick: u64,
+    speed_bl_s: f64,
+) -> std::io::Result<()> {
     let mut frame = hunt.frame().clone();
     frame.tick = tick;
     procedural_pose::write_pose(out, &frame, hunt.motor(), species, |out| {
         write!(
             out,
-            ",\"hunt\":{{\"phase\":\"{:?}\",\"events\":[",
+            ",\"hunt\":{{\"phase\":\"{:?}\",\"speedBL\":{speed_bl_s},\"events\":[",
             hunt.phase()
         )?;
         for (i, event) in hunt.events().iter().enumerate() {
@@ -39,8 +45,8 @@ fn write(out: &mut impl Write, hunt: &Hunt, species: Species, tick: u64) -> std:
             if i != 0 {
                 write!(out, ",")?;
             }
-            write!(out, "{{\"kind\":\"{}\",\"state\":\"{:?}\",\"position\":{:?},\"radius\":{},\"nutrition\":{}}}",
-                prey.kind.id(), prey.state, procedural_pose::point(prey.position), prey.radius(), prey.nutrition)?;
+            write!(out, "{{\"kind\":\"{}\",\"state\":\"{:?}\",\"position\":{:?},\"radius\":{},\"nutrition\":{},\"heading\":{}}}",
+                prey.kind.id(), prey.state, procedural_pose::point(prey.position), prey.radius(), prey.nutrition, prey.heading())?;
         }
         write!(out, "],\"obstacles\":[")?;
         for (i, rect) in hunt.arena().obstacles().iter().enumerate() {
@@ -81,9 +87,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut escapes = 0;
         let mut tick = 0;
         let dt = hunt.motor().lab_tick_seconds();
-        write(&mut trace, &hunt, species, tick)?;
+        let body_length = hunt.motor().rig().body_length_u;
+        write(&mut trace, &hunt, species, tick, 0.0)?;
         while hunt.phase() != HuntPhase::Done && tick < (12.0 / dt) as u64 {
+            let previous = hunt.frame().body.origin.xy();
             hunt.step()?;
+            let speed = previous.dist(hunt.frame().body.origin.xy()) / (dt * body_length);
             tick += 1;
             for event in hunt.events() {
                 match event {
@@ -92,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => {}
                 }
             }
-            write(&mut trace, &hunt, species, tick)?;
+            write(&mut trace, &hunt, species, tick, speed)?;
         }
         trace.flush()?;
         writeln!(

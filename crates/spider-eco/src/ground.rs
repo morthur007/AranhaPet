@@ -89,6 +89,10 @@ impl Prey {
         }
     }
 
+    pub fn heading(&self) -> f64 {
+        self.direction.angle()
+    }
+
     pub fn radius(&self) -> f64 {
         self.size
     }

@@ -252,7 +252,16 @@ impl ProceduralGait {
         command: GroundCommand,
         clear: impl Fn(Vec2, Vec2) -> bool,
     ) -> Result<&Frame3D, String> {
-        self.advance(command, LAB_ACCELERATION_S * self.clock_scale, clear)
+        self.step_skill_in(command, LAB_ACCELERATION_S, clear)
+    }
+
+    pub(crate) fn step_skill_in(
+        &mut self,
+        command: GroundCommand,
+        acceleration_s: f64,
+        clear: impl Fn(Vec2, Vec2) -> bool,
+    ) -> Result<&Frame3D, String> {
+        self.advance(command, acceleration_s * self.clock_scale, clear)
     }
 
     /// Rebase a settled gait after the airborne controller lands.
@@ -519,16 +528,18 @@ impl ProceduralGait {
             }
             poses.push(geometry);
         }
-        let clearance = self.clearance(&poses, origin, yaw)?;
+        let clearance = self.clearance(&poses, |joint| (joint - origin).rotate(0.0, 0.0, -yaw))?;
         Some((poses.try_into().ok()?, clearance))
     }
 
-    pub(crate) fn clearance(&self, poses: &[LegGeometry], origin: Vec3, yaw: f64) -> Option<f64> {
+    pub(crate) fn clearance(
+        &self,
+        poses: &[LegGeometry],
+        body_local: impl Fn(Vec3) -> Vec3 + Copy,
+    ) -> Option<f64> {
         let mut minimum = f64::INFINITY;
         for (i, pose) in poses.iter().enumerate() {
-            let local = pose
-                .joints
-                .map(|joint| (joint - origin).rotate(0.0, 0.0, -yaw));
+            let local = pose.joints.map(body_local);
             for (k, segment) in pose.joints.windows(2).enumerate() {
                 let radius = self.rig.legs[i].anatomy.radii[k];
                 let a = local[k];

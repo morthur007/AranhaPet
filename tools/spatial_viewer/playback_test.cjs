@@ -53,14 +53,21 @@ console.log('Playback regression: PASS');
 elements.clear();
 for (const pose of poses) {
     pose.hunt = {
-        phase: pose.tick === 3 ? 'Done' : 'Flight',
+        phase: pose.tick === 3 ? 'Done' : pose.tick === 2 ? 'Land' : 'Flight',
         events: pose.tick === 3 ? ['Consumed'] : [],
         obstacles: [[[-2, -2], [2, 2]]],
         prey: [{kind: 'fly', state: pose.tick === 3 ? 'Consumed' : 'Free',
             position: [5, 5, 18], radius: 10, nutrition: pose.tick === 3 ? 1 : 0}],
     };
 }
-vm.runInNewContext(source, {document: {getElementById: element},
+const cues = element('hunt-cues');
+cues.children = [];
+cues.appendChild = button => cues.children.push(button);
+const createElement = () => ({
+    dataset: {}, attrs: {},
+    setAttribute(name, value) { this.attrs[name] = value; }
+});
+vm.runInNewContext(source, {document: {getElementById: element, createElement},
     window: {addEventListener() {}}, devicePixelRatio: 1,
     requestAnimationFrame: fn => {callback = fn;}});
 tick(2000, 0);
@@ -72,4 +79,9 @@ assert.match(element('status').textContent, /Alimentação concluída.*Mosca con
 assert.equal(element('play').textContent, 'Repetir');
 element('play').onclick();
 tick(2410, 0);
+assert.deepEqual(cues.children.map(button => button.textContent), ['Em voo','Pousar']);
+cues.children[1].onclick();
+tick(2420, 2);
+assert.equal(cues.children[1].attrs['aria-current'], 'step');
+assert.equal(element('play').textContent, 'Reproduzir');
 console.log('Hunt replay regression: PASS');
