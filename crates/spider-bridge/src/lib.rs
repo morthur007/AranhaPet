@@ -1,6 +1,10 @@
 //! Desktop boundary. The certified core and world never depend on this crate.
 #![forbid(unsafe_code)]
 
+// The existing example planner imports this crate by its external name.
+extern crate self as spider_bridge;
+pub mod r5_profile;
+
 pub mod biomechanics;
 pub mod brain_host;
 pub mod capability_units;

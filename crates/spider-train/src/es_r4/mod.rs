@@ -10,6 +10,7 @@ use spider_core::{gait::PlanOverride, Body, LegMode, Vec2};
 use std::{collections::BTreeSet, io::Write, path::Path};
 
 pub mod optimizer;
+pub mod r5;
 pub mod spatial;
 pub mod trace;
 pub const OBS: usize = 160;

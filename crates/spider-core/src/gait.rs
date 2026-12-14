@@ -573,6 +573,13 @@ impl Simulation {
         Ok(frame)
     }
 
+    /// Read-only next distance-phase group, including while its opposite is airborne.
+    #[must_use]
+    pub fn residual_phase_group(&self) -> Option<&str> {
+        self.walk_phase
+            .and_then(|phase| self.group_order.get(phase.group).map(String::as_str))
+    }
+
     /// Candidate group for the next policy tick, without changing the state.
     /// A current reserved/airborne group blocks all new tetrads.
     #[must_use]
