@@ -50,16 +50,83 @@ fn seeds(seed: u64, domain: u64, epoch: u64, count: usize) -> Vec<u64> {
         .map(|i| derive(derive(seed, domain, epoch), domain, i as u64))
         .collect()
 }
-fn batch(
+// One global job grid per stage. Episode results are reduced in the original
+// candidate/seed order, irrespective of thread scheduling or worker count.
+fn worker_count() -> Result<usize, String> {
+    match std::env::var("SPIDER_TRAIN_R4_THREADS") {
+        Ok(value) => {
+            let n: usize = value
+                .parse()
+                .map_err(|_| "invalid SPIDER_TRAIN_R4_THREADS")?;
+            if !(1..=256).contains(&n) {
+                return Err("SPIDER_TRAIN_R4_THREADS must be 1..=256".into());
+            }
+            Ok(n)
+        }
+        Err(std::env::VarError::NotPresent) => Ok(std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(256)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn batches(
     species: &Species,
-    policy: &Policy,
+    policies: &[&Policy],
     seeds: &[u64],
     ticks: u64,
     fraction: f64,
-) -> Result<Batch, String> {
-    let mut b = Batch::default();
-    for &seed in seeds {
-        let r = rollout(species, Some(policy), seed, ticks, fraction)?;
+    workers: usize,
+) -> Result<Vec<Batch>, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    if policies.is_empty() || seeds.is_empty() || workers == 0 {
+        return Err("empty R4 job grid".into());
+    }
+    let jobs = policies
+        .len()
+        .checked_mul(seeds.len())
+        .ok_or("R4 job overflow")?;
+    let cursor = AtomicUsize::new(0);
+    let mut outcomes = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers.min(jobs));
+        for _ in 0..workers.min(jobs) {
+            let cursor = &cursor;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let index = cursor.fetch_add(1, AtomicOrdering::Relaxed);
+                    if index >= jobs {
+                        break;
+                    }
+                    let result = rollout(
+                        species,
+                        Some(policies[index / seeds.len()]),
+                        seeds[index % seeds.len()],
+                        ticks,
+                        fraction,
+                    )?;
+                    local.push((index, result));
+                }
+                Ok::<_, String>(local)
+            }));
+        }
+        let mut rows = Vec::with_capacity(jobs);
+        for handle in handles {
+            rows.extend(
+                handle
+                    .join()
+                    .map_err(|_| "R4 worker panicked".to_owned())??,
+            );
+        }
+        Ok::<_, String>(rows)
+    })?;
+    outcomes.sort_unstable_by_key(|(index, _)| *index);
+    if outcomes.len() != jobs || outcomes.iter().enumerate().any(|(i, (j, _))| i != *j) {
+        return Err("incomplete R4 job grid".into());
+    }
+    let mut result: Vec<_> = (0..policies.len()).map(|_| Batch::default()).collect();
+    for (index, r) in outcomes {
+        let b = &mut result[index / seeds.len()];
         b.ticks += r.ticks;
         b.score.alive += r.alive;
         b.score.budget += ticks;
@@ -68,12 +135,11 @@ fn batch(
             *b.violations.entry(name).or_default() += count;
         }
     }
-    if !b.score.reward.is_finite() {
+    if result.iter().any(|b| !b.score.reward.is_finite()) {
         return Err("nonfinite reward".into());
     }
-    Ok(b)
+    Ok(result)
 }
-
 #[derive(Clone)]
 pub struct R4Trainer {
     settings: R4Config,
@@ -283,6 +349,18 @@ fn strict_pass(s: Score) -> bool {
 }
 
 pub fn generation(species: &Species, trainer: &mut R4Trainer) -> Result<R4Generation, String> {
+    generation_with_workers(species, trainer, worker_count()?)
+}
+
+/// Explicit worker count for deterministic regression tests.
+pub fn generation_with_workers(
+    species: &Species,
+    trainer: &mut R4Trainer,
+    workers: usize,
+) -> Result<R4Generation, String> {
+    if !(1..=256).contains(&workers) {
+        return Err("invalid R4 worker count".into());
+    }
     let settings = trainer.settings;
     settings.validate()?;
     let cfg = settings.es;
@@ -293,25 +371,18 @@ pub fn generation(species: &Species, trainer: &mut R4Trainer) -> Result<R4Genera
     let noise_epoch = derive(cfg.seed, NOISE, epoch);
     let training = seeds(cfg.seed, TRAIN, epoch, settings.training_episodes);
     let center = &trainer.center;
-    let results = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(cfg.population);
-        for index in 0..cfg.population {
-            let training = &training;
-            handles.push(scope.spawn(move || {
-                batch(
-                    species,
-                    &perturbed(center, sigma, noise_epoch, index),
-                    training,
-                    cfg.ticks,
-                    fraction,
-                )
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().map_err(|_| "R4 worker panicked".to_owned())?)
-            .collect::<Result<Vec<_>, String>>()
-    })?;
+    let candidates: Vec<_> = (0..cfg.population)
+        .map(|index| perturbed(center, sigma, noise_epoch, index))
+        .collect();
+    let candidate_refs: Vec<_> = candidates.iter().collect();
+    let results = batches(
+        species,
+        &candidate_refs,
+        &training,
+        cfg.ticks,
+        fraction,
+        workers,
+    )?;
     let mut ticks = 0;
     let mut population = Score::default();
     let mut violations = BTreeMap::new();
@@ -349,11 +420,22 @@ pub fn generation(species: &Species, trainer: &mut R4Trainer) -> Result<R4Genera
         epoch,
         settings.validation_episodes - anchor,
     ));
-    let incumbent = batch(species, trainer.policy(), &selection, cfg.ticks, fraction)?;
+    let selection_policies: Vec<_> = std::iter::once(trainer.policy())
+        .chain(proposals.iter())
+        .collect();
+    let mut scored = batches(
+        species,
+        &selection_policies,
+        &selection,
+        cfg.ticks,
+        fraction,
+        workers,
+    )?
+    .into_iter();
+    let incumbent = scored.next().ok_or("missing R4 incumbent")?;
     ticks += incumbent.ticks;
     let mut best: Option<(Policy, Score)> = None;
-    for proposal in proposals {
-        let r = batch(species, &proposal, &selection, cfg.ticks, fraction)?;
+    for (proposal, r) in proposals.into_iter().zip(scored) {
         ticks += r.ticks;
         if best
             .as_ref()
@@ -366,14 +448,17 @@ pub fn generation(species: &Species, trainer: &mut R4Trainer) -> Result<R4Genera
     // A promising explorer can move even if it has not beaten the champion.
     // Champion replacement requires strict improvement on BOTH paired suites.
     let confirmation_seeds = seeds(cfg.seed, CONFIRM, epoch, settings.validation_episodes);
-    let old_confirmation = batch(
+    let mut confirmations = batches(
         species,
-        trainer.policy(),
+        &[trainer.policy(), &explorer],
         &confirmation_seeds,
         cfg.ticks,
         fraction,
-    )?;
-    let new_confirmation = batch(species, &explorer, &confirmation_seeds, cfg.ticks, fraction)?;
+        workers,
+    )?
+    .into_iter();
+    let old_confirmation = confirmations.next().ok_or("missing R4 old confirmation")?;
+    let new_confirmation = confirmations.next().ok_or("missing R4 new confirmation")?;
     ticks += old_confirmation.ticks + new_confirmation.ticks;
     let accepted = compare(explorer_score, incumbent.score).is_gt()
         && compare(new_confirmation.score, old_confirmation.score).is_gt();
@@ -397,13 +482,17 @@ pub fn generation(species: &Species, trainer: &mut R4Trainer) -> Result<R4Genera
         }
         (incumbent.score, old_confirmation.score)
     };
-    let holdout = batch(
+    let holdout = batches(
         species,
-        next.policy(),
+        &[next.policy()],
         &seeds(cfg.seed, PROMOTE, epoch, settings.validation_episodes),
         cfg.ticks,
         fraction,
-    )?;
+        workers,
+    )?
+    .into_iter()
+    .next()
+    .ok_or("missing R4 holdout")?;
     ticks += holdout.ticks;
     next.state.generation = epoch.checked_add(1).ok_or("generation overflow")?;
     // Count consecutive approvals of the same champion only.
@@ -446,4 +535,56 @@ pub fn generation(species: &Species, trainer: &mut R4Trainer) -> Result<R4Genera
     };
     *trainer = next;
     Ok(stats)
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    #[test]
+    fn r4_worker_count_preserves_generation_and_checkpoint() -> Result<(), String> {
+        let species = Species::load("phidippus_regius", None)?;
+        let cfg = R4Config {
+            es: Config {
+                seed: 123,
+                population: 4,
+                sigma: 0.02,
+                learning_rate: 0.01,
+                ticks: 120,
+            },
+            training_episodes: 2,
+            validation_episodes: 4,
+            finalists: 2,
+            promotion_streak: 5,
+        };
+        let mut serial = R4Trainer::new(cfg, 50, Policy::initial(123))?;
+        let mut parallel = serial.clone();
+        for _ in 0..2 {
+            let a = generation_with_workers(&species, &mut serial, 1)?;
+            let b = generation_with_workers(&species, &mut parallel, 4)?;
+            assert_eq!(a.ticks, b.ticks);
+            assert_eq!(a.violations, b.violations);
+            for (x, y) in [
+                (a.population, b.population),
+                (a.incumbent, b.incumbent),
+                (a.champion, b.champion),
+                (a.confirmation, b.confirmation),
+                (a.holdout, b.holdout),
+            ] {
+                assert_eq!(x.alive, y.alive);
+                assert_eq!(x.budget, y.budget);
+                assert_eq!(x.reward.to_bits(), y.reward.to_bits());
+            }
+            assert_eq!(a.accepted, b.accepted);
+            assert_eq!(
+                serial.encode(&species, "test"),
+                parallel.encode(&species, "test")
+            );
+            assert_eq!(
+                a.best.encode(&species, "test"),
+                b.best.encode(&species, "test")
+            );
+        }
+        Ok(())
+    }
 }

@@ -126,43 +126,49 @@ fn policy_from(path: &Path, species: &Species, revision: &str) -> Result<(Policy
     import_policy(species, &read(path)?, revision)
 }
 fn train(args: &Args, species: &Species, revision: &str, path: &Path) -> Result<(), String> {
-    let mut trainer =
-        if args.resume {
-            if args.values.keys().any(|k| {
-                !["species", "generations", "checkpoint", "v-max-bl"].contains(&k.as_str())
-            }) {
-                return Err("resume restores all settings; no overrides".into());
-            }
-            R4Trainer::decode(&read(path)?, species, revision)?
-        } else {
-            if path.exists() {
-                return Err("checkpoint exists; use --resume or a new path".into());
-            }
-            let settings = R4Config {
-                es: Config {
-                    seed: args.number("seed", "123")?,
-                    population: args.number("population", "64")?,
-                    sigma: args.number("sigma", "0.02")?,
-                    learning_rate: args.number("learning-rate", "0.01")?,
-                    ticks: args.number("ticks", "1200")?,
-                },
-                training_episodes: args.number("episodes-per-candidate", "16")?,
-                validation_episodes: args.number("validation-episodes", "32")?,
-                finalists: args.number("finalists", "8")?,
-                promotion_streak: args.number("promotion-streak", "5")?,
-            };
-            let (policy, level) = if let Some(source) = args.values.get("warm-start") {
-                policy_from(
-                    Path::new(source),
-                    species,
-                    &args.get("source-commit", revision),
-                )?
-            } else {
-                (Policy::initial(settings.es.seed), 30)
-            };
-            let level = args.number("level", &level.to_string())?;
-            R4Trainer::new(settings, level, policy)?
+    let mut trainer = if args.resume {
+        if args.values.keys().any(|k| {
+            ![
+                "species",
+                "generations",
+                "checkpoint",
+                "v-max-bl",
+                "source-commit",
+            ]
+            .contains(&k.as_str())
+        }) {
+            return Err("resume restores all settings; no overrides".into());
+        }
+        R4Trainer::decode(&read(path)?, species, &args.get("source-commit", revision))?
+    } else {
+        if path.exists() {
+            return Err("checkpoint exists; use --resume or a new path".into());
+        }
+        let settings = R4Config {
+            es: Config {
+                seed: args.number("seed", "123")?,
+                population: args.number("population", "64")?,
+                sigma: args.number("sigma", "0.02")?,
+                learning_rate: args.number("learning-rate", "0.01")?,
+                ticks: args.number("ticks", "1200")?,
+            },
+            training_episodes: args.number("episodes-per-candidate", "16")?,
+            validation_episodes: args.number("validation-episodes", "32")?,
+            finalists: args.number("finalists", "8")?,
+            promotion_streak: args.number("promotion-streak", "5")?,
         };
+        let (policy, level) = if let Some(source) = args.values.get("warm-start") {
+            policy_from(
+                Path::new(source),
+                species,
+                &args.get("source-commit", revision),
+            )?
+        } else {
+            (Policy::initial(settings.es.seed), 30)
+        };
+        let level = args.number("level", &level.to_string())?;
+        R4Trainer::new(settings, level, policy)?
+    };
     let generations: u64 = args.number("generations", "100")?;
     if generations == 0 {
         return Err("generations must be positive".into());
