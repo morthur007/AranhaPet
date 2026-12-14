@@ -14,6 +14,7 @@ use std::{f64::consts::TAU, path::Path};
 
 pub const DT: f64 = 1.0 / 60.0;
 const EPS: f64 = 1e-8;
+const TURN_EXCURSION: f64 = 0.23;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Species {
@@ -37,9 +38,15 @@ impl Species {
         // Functional lab settings at L=164 u. They do not encode A5 certificates
         // or claim measured speeds, duty factors or stride lengths.
         match self {
-            Self::Phidippus => GaitProfile::new(72.0, 0.55, 10.0, 0.59, 5.0, 7.5),
-            Self::Trochosa => GaitProfile::new(280.0, 1.05, 37.0, 0.54, 7.5, 28.0),
-            Self::Latrodectus => GaitProfile::new(85.0, 0.37, 23.0, 0.64, 4.0, 17.0),
+            Self::Phidippus => {
+                GaitProfile::new(72.0, 0.55, 10.0, 0.62, 9.0, Vec2::new(35.0, 7.5), 12.0)
+            }
+            Self::Trochosa => {
+                GaitProfile::new(280.0, 1.05, 37.0, 0.54, 7.5, Vec2::new(43.0, 26.0), 9.5)
+            }
+            Self::Latrodectus => {
+                GaitProfile::new(85.0, 0.37, 23.0, 0.61, 12.0, Vec2::new(64.0, 17.0), 8.2)
+            }
         }
     }
 }
@@ -48,28 +55,37 @@ impl Species {
 pub struct GaitProfile {
     pub max_speed: f64,
     pub max_yaw: f64,
-    pub wavelength: f64,
+    pub lateral_wavelength: f64,
     pub duty_factor: f64,
     pub lift: f64,
-    pub excursion: f64,
+    pub excursion: Vec2,
+    turn_step_deg: f64,
 }
 
 impl GaitProfile {
+    // Express the displacement as a fraction of the directional workspace.
+    fn excursion_fraction(self, delta: Vec2, yaw: f64) -> f64 {
+        let local = delta.rotate(-yaw);
+        (local.x / self.excursion.x).hypot(local.y / self.excursion.y)
+    }
+
     const fn new(
         max_speed: f64,
         max_yaw: f64,
-        wavelength: f64,
+        lateral_wavelength: f64,
         duty_factor: f64,
         lift: f64,
-        excursion: f64,
+        excursion: Vec2,
+        turn_step_deg: f64,
     ) -> Self {
         Self {
             max_speed,
             max_yaw,
-            wavelength,
+            lateral_wavelength,
             duty_factor,
             lift,
             excursion,
+            turn_step_deg,
         }
     }
 }
@@ -204,29 +220,71 @@ impl ProceduralGait {
                 + yaw_delta.clamp(-4.0 * p.max_yaw * DT, 4.0 * p.max_yaw * DT),
         };
         let equivalent_speed = filtered.velocity.len() + filtered.yaw_rate.abs() * self.turn_radius;
-        // Shorten the stride at very low speed and cap the cadence at the
-        // fixed-step resolution. Zero command never starts a new swing.
-        let cadence = (equivalent_speed / p.wavelength).clamp(1.5, 10.0);
+        let old = self.frame.body;
+        let local_velocity = filtered.velocity.rotate(-old.yaw);
+        // Cadence rises more slowly than forward speed so more of the change
+        // goes into stride length. Lateral motion and turning need shorter steps.
+        let forward_fraction = local_velocity.x.abs() / p.max_speed;
+        let forward_cadence = 1.5 + forward_fraction * (p.max_speed / (1.2 * p.excursion.x) - 1.5);
+        let lateral_speed = local_velocity.y.abs();
+        let lateral_fraction = lateral_speed / p.max_speed;
+        let lateral_stride = p.lateral_wavelength * (0.5 + 0.5 * lateral_fraction);
+        let lateral_cadence = lateral_speed / lateral_stride;
+        let yaw_speed = filtered.yaw_rate.abs();
+        let tangential_speed = yaw_speed * self.turn_radius;
+        let turn_fraction = yaw_speed / p.max_yaw;
+        let turn_cadence = (0.55 + 0.45 * turn_fraction) * p.max_yaw * p.duty_factor
+            / p.turn_step_deg.to_radians();
+        // Use the longer angular step near a pivot. As translation dominates,
+        // return to the placement and cadence used for a travelling curve.
+        let pivot = if tangential_speed > EPS {
+            (1.0 - filtered.velocity.len() / (0.35 * tangential_speed)).max(0.0)
+        } else {
+            0.0
+        };
+        let travel_cadence =
+            forward_cadence.hypot(lateral_cadence + tangential_speed / p.lateral_wavelength);
+        let cadence = (travel_cadence + (turn_cadence - travel_cadence) * pivot).min(10.0);
         let mut until_step = (self.until_step - cadence * DT).max(0.0);
         let mut swing = self.swing.map(|mut s| {
             s.elapsed += DT;
             s
         });
         let mut next_group = self.next_group;
-        let old = self.frame.body;
         if swing.is_none() && equivalent_speed > EPS && until_step == 0.0 {
             let duration = (1.0 - p.duty_factor) / cadence;
             let ahead = duration + p.duty_factor / (2.0 * cadence);
             let start = std::array::from_fn(|i| self.frame.legs[i].target.xy());
-            let end = std::array::from_fn(|i| {
+            let neutral: [Vec2; 8] =
+                std::array::from_fn(|i| old.origin.xy() + self.rig.legs[i].home.rotate(old.yaw));
+            let proposed = std::array::from_fn(|i| {
                 let home = self.rig.legs[i].home;
-                let current = old.origin.xy() + home.rotate(old.yaw);
-                let predicted = old.origin.xy()
-                    + filtered.velocity * ahead
-                    + home.rotate(old.yaw + filtered.yaw_rate * ahead);
-                let offset = predicted - current;
-                current + offset.normalized_or_zero() * offset.len().min(p.excursion * 0.75)
+                let current = neutral[i];
+                let advance = filtered.velocity * ahead;
+                let turn = filtered.yaw_rate * ahead;
+                let offset = advance + home.rotate(old.yaw + turn) - home.rotate(old.yaw);
+                let travel_offset = offset * (0.9 / p.excursion_fraction(offset, old.yaw)).min(1.0);
+                let pivot_offset = advance
+                    * (0.9 / p.excursion_fraction(advance, old.yaw)).min(1.0)
+                    + home.rotate(old.yaw + turn.clamp(-TURN_EXCURSION, TURN_EXCURSION))
+                    - home.rotate(old.yaw);
+                current + travel_offset.lerp(pivot_offset, pivot)
             });
+            let com = old.origin.xy() + self.rig.com.rotate(old.yaw);
+            let targets = |scale| std::array::from_fn(|i| neutral[i].lerp(proposed[i], scale));
+            let mut end = proposed;
+            if !self.supports(next_group, &end, com) {
+                let (mut safe, mut rejected) = (0.0, 1.0);
+                for _ in 0..8 {
+                    let middle = (safe + rejected) * 0.5;
+                    if self.supports(next_group, &targets(middle), com) {
+                        safe = middle;
+                    } else {
+                        rejected = middle;
+                    }
+                }
+                end = targets(safe * 0.95);
+            }
             swing = Some(Swing {
                 group: next_group,
                 elapsed: 0.0,
@@ -250,12 +308,10 @@ impl ProceduralGait {
                 Some(s) if self.group[i] == s.group => s.foot(i, p.lift),
                 _ => self.frame.legs[i].target,
             });
-            let stance = std::array::from_fn(|i| {
+            let stance: [bool; 8] = std::array::from_fn(|i| {
                 swing.is_none_or(|s| self.group[i] != s.group || s.elapsed >= s.duration)
             });
-            let Some((geometry, clearance)) =
-                self.solve_pose(body.origin, yaw, feet, stance, swing)
-            else {
+            let Some((geometry, clearance)) = self.solve_pose(body.origin, yaw, feet, swing) else {
                 continue;
             };
             self.frame.tick += 1;
@@ -294,30 +350,55 @@ impl ProceduralGait {
         ))
     }
 
+    fn supports(&self, group: usize, feet: &[Vec2; 8], com: Vec2) -> bool {
+        let mut footprint = [Vec2::ZERO; 4];
+        for (point, i) in footprint
+            .iter_mut()
+            .zip((0..8).filter(|&i| self.group[i] == group))
+        {
+            *point = feet[i];
+        }
+        point_in_convex_polygon(com, &convex_hull(&footprint), EPS)
+    }
+
+    fn within_excursion(&self, offset: Vec2, home: Vec2, yaw: f64) -> bool {
+        if self.profile.excursion_fraction(offset, yaw) <= 1.0 + EPS {
+            return true;
+        }
+        // Resolve a tangential displacement into a rotation of the neutral
+        // foot first. The remaining displacement uses the translation envelope.
+        let home = home.rotate(yaw);
+        let foot = home + offset;
+        let turn = home.cross(foot).atan2(home.dot(foot));
+        let rotated_home = home.rotate(turn.clamp(-TURN_EXCURSION, TURN_EXCURSION));
+        self.profile.excursion_fraction(foot - rotated_home, yaw) <= 1.0 + EPS
+    }
+
     fn solve_pose(
         &self,
         origin: Vec3,
         yaw: f64,
         feet: [Vec3; 8],
-        stance: [bool; 8],
         swing: Option<Swing>,
     ) -> Option<([LegGeometry; 8], f64)> {
-        let support = feet
-            .iter()
-            .zip(stance)
-            .filter_map(|(foot, planted)| planted.then_some(foot.xy()))
-            .collect::<Vec<_>>();
-        let hull = convex_hull(&support);
         let com = origin.xy() + self.rig.com.rotate(yaw);
-        if !point_in_convex_polygon(com, &hull, EPS) {
+        // Keep the next support tetrad viable as well. A stop or reversal can
+        // otherwise strand the body on the wrong side of the planted feet.
+        let landing = std::array::from_fn(|i| {
+            swing
+                .filter(|s| s.group == self.group[i])
+                .map_or(feet[i].xy(), |s| s.end[i])
+        });
+        if !self.supports(0, &landing, com) || !self.supports(1, &landing, com) {
             return None;
         }
         let mut poses = Vec::with_capacity(8);
         for (i, leg) in self.rig.legs.iter().enumerate() {
             let home = origin.xy() + leg.home.rotate(yaw);
-            if home.dist(feet[i].xy()) > self.profile.excursion + EPS
+            if !self.within_excursion(feet[i].xy() - home, leg.home, yaw)
                 || swing.is_some_and(|s| {
-                    self.group[i] == s.group && home.dist(s.end[i]) > self.profile.excursion + EPS
+                    self.group[i] == s.group
+                        && !self.within_excursion(s.end[i] - home, leg.home, yaw)
                 })
             {
                 return None;
