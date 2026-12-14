@@ -11,6 +11,7 @@ pub fn write_pose<W: Write>(
     f: &Frame3D,
     motor: &ProceduralGait,
     species: Species,
+    sample_stride: u32,
     extra: impl FnOnce(&mut W) -> io::Result<()>,
 ) -> io::Result<()> {
     let rig = motor.rig();
@@ -26,7 +27,7 @@ pub fn write_pose<W: Write>(
         motor.limited(),
         motor.actual().velocity.len() * scale,
         motor.actual().yaw_rate * scale,
-        tick_seconds.recip(),
+        tick_seconds.recip() / f64::from(sample_stride),
     )?;
     write!(
         out,

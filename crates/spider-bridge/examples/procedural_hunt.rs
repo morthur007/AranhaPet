@@ -28,7 +28,7 @@ fn write(
 ) -> std::io::Result<()> {
     let mut frame = hunt.frame().clone();
     frame.tick = tick;
-    procedural_pose::write_pose(out, &frame, hunt.motor(), species, |out| {
+    procedural_pose::write_pose(out, &frame, hunt.motor(), species, 1, |out| {
         write!(
             out,
             ",\"hunt\":{{\"phase\":\"{:?}\",\"speedBL\":{speed_bl_s},\"events\":[",

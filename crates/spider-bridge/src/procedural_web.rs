@@ -1,0 +1,433 @@
+//! Autonomous planar cobweb construction, signal-driven response and repair.
+use crate::procedural_gait::{GroundCommand, ProceduralGait, Species};
+use spider_core::{biomechanics::Frame3D, Vec2};
+use spider_eco::{
+    cross_plane::{Visitor, VisitorState},
+    ground::Kind,
+};
+use spider_world::{
+    arena::Arena,
+    silk::{Crossing, Material, Web},
+    Rect,
+};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebPhase {
+    Survey,
+    Weave,
+    Watch,
+    Respond,
+    Wrap,
+    Feed,
+    Repair,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebEvent {
+    Laid,
+    Crossed,
+    Bypassed,
+    Snared,
+    Escaped,
+    Broken,
+    Vibration,
+    Repaired,
+    Immobilized,
+    Fed,
+}
+
+#[derive(Clone, Copy)]
+struct Visit {
+    node: usize,
+    material: Option<Material>,
+}
+
+// A structural perimeter and four spokes support an irregular sticky ring.
+const OFFSETS: [[f64; 2]; 9] = [
+    [0.0, 0.0],
+    [-220.0, -145.0],
+    [240.0, -125.0],
+    [200.0, 170.0],
+    [-190.0, 200.0],
+    [-118.0, -72.0],
+    [126.0, -58.0],
+    [106.0, 98.0],
+    [-102.0, 112.0],
+];
+
+const TOUR: [(usize, bool); 21] = [
+    (5, true),
+    (1, true),
+    (2, true),
+    (3, true),
+    (4, true),
+    (1, true),
+    (5, false),
+    (6, true),
+    (2, true),
+    (6, false),
+    (0, true),
+    (7, true),
+    (3, true),
+    (7, false),
+    (8, true),
+    (4, true),
+    (8, false),
+    (0, true),
+    (5, false),
+    (8, true),
+    (0, false),
+];
+// The inner ring is completed by 5–6, 7–8, 8–5 and 6–7. The final link is
+// approached from the hub via the existing spokes.
+const LINK: [(usize, bool); 3] = [(6, false), (7, true), (0, false)];
+
+const WAVES: [(f64, Kind, Vec2, f64, f64); 3] = [
+    (0.16, Kind::Fly, Vec2::new(-32.0, 266.0), 0.24, 1.0),
+    (1.22, Kind::Cricket, Vec2::new(4.0, -65.0), 1.45, -1.0),
+    (4.10, Kind::Ant, Vec2::new(2.0, 105.0), 0.29, 1.0),
+];
+
+#[derive(Clone, Copy)]
+struct Signal {
+    due: f64,
+    crossing: Crossing,
+    prey: usize,
+}
+
+pub struct WebSession {
+    motor: ProceduralGait,
+    arena: Arena,
+    web: Web,
+    phase: WebPhase,
+    site: Vec2,
+    visits: Vec<Visit>,
+    nodes: [Option<usize>; 9],
+    last_node: usize,
+    next_visit: usize,
+    remaining: f64,
+    events: Vec<WebEvent>,
+    visitors: Vec<Visitor>,
+    signals: Vec<Signal>,
+    active: Option<Signal>,
+    repair_end: bool,
+    clock: f64,
+    first_watch: Option<f64>,
+    next_wave: usize,
+    feeds: u32,
+}
+
+impl WebSession {
+    pub fn load(root: &Path) -> Result<Self, String> {
+        let motor = ProceduralGait::load(root, Species::Latrodectus)?;
+        let arena = Arena::new(
+            Rect::new(Vec2::new(-1850.0, -1550.0), Vec2::new(1850.0, 1550.0))?,
+            vec![Rect::new(
+                Vec2::new(670.0, -820.0),
+                Vec2::new(840.0, -650.0),
+            )?],
+            vec![Vec2::ZERO, Vec2::new(1100.0, 0.0)],
+        )?;
+        let radius = motor.rig().r_max;
+        let site = arena
+            .interests()
+            .iter()
+            .copied()
+            .find(|site| {
+                OFFSETS.iter().all(|&[x, y]| {
+                    let p = *site + Vec2::new(x, y) - motor.rig().spinneret;
+                    arena.clear(p, p, radius)
+                })
+            })
+            .ok_or("no site with room for silk anchors")?;
+        let mut visits = Vec::new();
+        let mut from = 0;
+        for (node, weave) in TOUR.into_iter().chain(LINK) {
+            let capture = from >= 5 && node >= 5;
+            let material = weave.then_some(if capture {
+                Material::Capture
+            } else {
+                Material::Support
+            });
+            visits.push(Visit { node, material });
+            from = node;
+        }
+        Ok(Self {
+            motor,
+            arena,
+            web: Web::new(),
+            phase: WebPhase::Survey,
+            site,
+            visits,
+            nodes: [None; 9],
+            last_node: 0,
+            next_visit: 0,
+            remaining: 7_000.0,
+            events: Vec::new(),
+            visitors: Vec::new(),
+            signals: Vec::new(),
+            active: None,
+            repair_end: false,
+            clock: 0.0,
+            first_watch: None,
+            next_wave: 0,
+            feeds: 0,
+        })
+    }
+
+    pub fn frame(&self) -> &Frame3D {
+        self.motor.frame()
+    }
+    pub fn motor(&self) -> &ProceduralGait {
+        &self.motor
+    }
+    pub fn web(&self) -> &Web {
+        &self.web
+    }
+    pub fn phase(&self) -> WebPhase {
+        self.phase
+    }
+    pub fn arena(&self) -> &Arena {
+        &self.arena
+    }
+    pub fn visitors(&self) -> &[Visitor] {
+        &self.visitors
+    }
+    pub fn events(&self) -> &[WebEvent] {
+        &self.events
+    }
+    pub fn feeds(&self) -> u32 {
+        self.feeds
+    }
+    pub fn silk_remaining(&self) -> f64 {
+        self.remaining
+    }
+
+    fn node_point(&self, node: usize) -> Vec2 {
+        let [x, y] = OFFSETS[node];
+        self.site + Vec2::new(x, y)
+    }
+
+    fn spinneret(&self) -> Vec2 {
+        self.frame().body.origin.xy() + self.motor.rig().spinneret
+    }
+
+    pub fn drawing(&self) -> Option<(Vec2, Vec2, Material)> {
+        let visit = self.visits.get(self.next_visit);
+        match self.phase {
+            WebPhase::Weave => Some((
+                self.node_point(self.last_node),
+                self.spinneret(),
+                visit?.material?,
+            )),
+            WebPhase::Repair if self.repair_end => {
+                let edge = self.active?.crossing.edge();
+                let thread = self.web.threads()[edge];
+                Some((
+                    self.web.nodes()[thread.ends[0]],
+                    self.spinneret(),
+                    thread.material,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn walk(&mut self, goal: Vec2, throttle: f64) -> Result<bool, String> {
+        let origin = self.frame().body.origin.xy();
+        let radius = self.motor.rig().r_max;
+        let arrived = origin.dist(goal) < 6.0;
+        let waypoint = self.arena.waypoint(origin, goal, radius);
+        let velocity = if !arrived {
+            waypoint.map_or(Vec2::ZERO, |p| {
+                let delta = p - origin;
+                delta.normalized_or_zero()
+                    * (self.motor.profile().max_speed * throttle * (delta.len() / 78.0).min(1.0))
+            })
+        } else {
+            Vec2::ZERO
+        };
+        self.motor.step_lab_in(
+            GroundCommand {
+                velocity,
+                yaw_rate: 0.0,
+            },
+            |from, to| self.arena.clear(from, to, radius),
+        )?;
+        Ok(arrived)
+    }
+
+    fn spend(&mut self, amount: f64) -> Result<(), String> {
+        if self.remaining < amount {
+            return Err("silk reserve depleted".into());
+        }
+        self.remaining -= amount;
+        Ok(())
+    }
+
+    fn visit(&mut self) -> Result<(), String> {
+        let Some(visit) = self.visits.get(self.next_visit).copied() else {
+            self.phase = WebPhase::Watch;
+            self.first_watch = Some(self.clock);
+            return Ok(());
+        };
+        let at = self.node_point(visit.node);
+        if self.walk(at - self.motor.rig().spinneret, 0.46)? {
+            if let Some(material) = visit.material {
+                let from = self.nodes[self.last_node].ok_or("silk source not installed")?;
+                self.spend(self.web.nodes()[from].dist(at))?;
+                let to = self.web.anchor(at)?;
+                self.web.connect(from, to, material)?;
+                self.nodes[visit.node] = Some(to);
+                self.events.push(WebEvent::Laid);
+            }
+            self.last_node = visit.node;
+            self.next_visit += 1;
+        }
+        Ok(())
+    }
+
+    fn environment(&mut self, dt: f64) {
+        self.web.relax(dt);
+        if let Some(start) = self.first_watch {
+            while let Some(&(time, kind, at, force, direction)) = WAVES.get(self.next_wave) {
+                if self.clock - start < time {
+                    break;
+                }
+                self.visitors
+                    .push(Visitor::new(kind, at, 8.0, force, direction));
+                self.next_wave += 1;
+            }
+        }
+        for (prey_id, prey) in self.visitors.iter_mut().enumerate() {
+            let Some((from, to)) = prey.advance(dt) else {
+                continue;
+            };
+            if from.z == 0.0 || (to.z != 0.0 && from.z.signum() == to.z.signum()) {
+                continue;
+            }
+            self.events.push(WebEvent::Crossed);
+            let Some(crossing) = self.web.cross(from, to, prey.radius, prey.impact) else {
+                prey.state = VisitorState::Bypassed;
+                self.events.push(WebEvent::Bypassed);
+                continue;
+            };
+            let point = match crossing {
+                Crossing::Caught { point, .. } => {
+                    prey.retain(point);
+                    self.events.push(WebEvent::Snared);
+                    point
+                }
+                Crossing::Broken { point, .. } => {
+                    prey.state = VisitorState::Escaped;
+                    self.events.extend([WebEvent::Broken, WebEvent::Escaped]);
+                    point
+                }
+                Crossing::Slipped { .. } => {
+                    prey.state = VisitorState::Escaped;
+                    self.events.push(WebEvent::Escaped);
+                    continue;
+                }
+            };
+            if let Some(distance) =
+                self.nodes[0].and_then(|hub| self.web.signal_distance(crossing.edge(), hub, point))
+            {
+                if prey.impact / (1.0 + distance / 420.0) > 0.09 {
+                    self.signals.push(Signal {
+                        due: self.clock + 0.025 + distance / 1400.0,
+                        crossing,
+                        prey: prey_id,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn step(&mut self) -> Result<(), String> {
+        self.events.clear();
+        if self.phase == WebPhase::Done {
+            return Ok(());
+        }
+        let dt = self.motor.lab_tick_seconds();
+        self.clock += dt;
+        self.environment(dt);
+        match self.phase {
+            WebPhase::Survey => {
+                if self.walk(self.site - self.motor.rig().spinneret, 0.42)? {
+                    self.nodes[0] = Some(self.web.anchor(self.site)?);
+                    self.phase = WebPhase::Weave;
+                }
+            }
+            WebPhase::Weave => self.visit()?,
+            WebPhase::Watch => {
+                let settled = self.walk(self.site - self.motor.rig().spinneret, 0.44)?;
+                if let Some(i) = self
+                    .signals
+                    .iter()
+                    .position(|signal| signal.due <= self.clock)
+                {
+                    if settled {
+                        let signal = self.signals.remove(i);
+                        self.events.push(WebEvent::Vibration);
+                        self.active = Some(signal);
+                        self.repair_end = false;
+                        self.phase = match signal.crossing {
+                            Crossing::Broken { .. } => WebPhase::Repair,
+                            Crossing::Caught { .. } => WebPhase::Respond,
+                            Crossing::Slipped { .. } => WebPhase::Watch,
+                        };
+                    }
+                }
+            }
+            WebPhase::Repair => {
+                let edge = self.active.ok_or("missing repair signal")?.crossing.edge();
+                let strand = self.web.threads()[edge];
+                let endpoint = strand.ends[usize::from(self.repair_end)];
+                if self.walk(
+                    self.web.nodes()[endpoint] - self.motor.rig().spinneret,
+                    0.50,
+                )? {
+                    if self.repair_end {
+                        self.spend(strand.length)?;
+                        self.web.repair(edge)?;
+                        self.events.push(WebEvent::Repaired);
+                        self.active = None;
+                        self.phase = WebPhase::Watch;
+                    } else {
+                        self.repair_end = true;
+                    }
+                }
+            }
+            WebPhase::Respond => {
+                let id = self.active.ok_or("missing capture signal")?.prey;
+                let goal = self.visitors[id].position.xy() - self.motor.rig().mouth;
+                if self.walk(goal, 0.42)? {
+                    self.phase = WebPhase::Wrap;
+                }
+            }
+            WebPhase::Wrap | WebPhase::Feed => {
+                let id = self.active.ok_or("missing feeding signal")?.prey;
+                let goal = self.visitors[id].position.xy() - self.motor.rig().mouth;
+                if self.walk(goal, 0.12)? {
+                    self.visitors[id].handle(dt);
+                    match (self.phase, self.visitors[id].state) {
+                        (WebPhase::Wrap, VisitorState::Immobilized) => {
+                            self.events.push(WebEvent::Immobilized);
+                            self.phase = WebPhase::Feed;
+                        }
+                        (WebPhase::Feed, VisitorState::Consumed) => {
+                            self.feeds += 1;
+                            self.events.push(WebEvent::Fed);
+                            self.phase = WebPhase::Done;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WebPhase::Done => {}
+        }
+        Ok(())
+    }
+}

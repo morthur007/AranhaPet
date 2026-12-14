@@ -75,6 +75,52 @@ def read_hunt(hunt):
             "prey": prey, "obstacles": obstacles}
 
 
+WEB_PHASES = {"Survey", "Weave", "Watch", "Respond", "Wrap", "Feed", "Repair", "Done"}
+WEB_EVENTS = {"Laid", "Crossed", "Bypassed", "Snared", "Escaped", "Broken",
+              "Vibration", "Repaired", "Immobilized", "Fed"}
+VISITOR_STATES = {"Crossing", "Bypassed", "Escaped", "Retained", "Immobilized", "Consumed"}
+
+
+def points(value, dimension):
+    return isinstance(value, list) and len(value) == 2 and all(finite_vector(p, dimension) for p in value)
+
+
+def read_web(web):
+    if (not isinstance(web, dict) or web.get("phase") not in WEB_PHASES
+            or not finite_vector([web.get("silk")], 1) or web["silk"] < 0
+            or not isinstance(web.get("events"), list)
+            or any(not isinstance(event, str) or event not in WEB_EVENTS for event in web["events"])
+            or not isinstance(web.get("strands"), list) or not isinstance(web.get("visitors"), list)):
+        raise ValueError("invalid web frame")
+
+    def strand(item):
+        if (not isinstance(item, dict) or item.get("material") not in {"support", "capture"}
+                or not points(item.get("points"), 2)):
+            raise ValueError("invalid planar strand")
+        return {key: item[key] for key in ("points", "material")}
+
+    strands = []
+    for item in web["strands"]:
+        row = strand(item)
+        if (not finite_vector([item.get("condition"), item.get("load")], 2)
+                or not 0 <= item["condition"] <= 1 or item["load"] < 0):
+            raise ValueError("invalid strand load")
+        strands.append({**row, "condition": item["condition"], "load": item["load"]})
+    visitors = []
+    for item in web["visitors"]:
+        if (not isinstance(item, dict) or item.get("kind") not in {"ant", "fly", "cricket", "caterpillar"}
+                or item.get("state") not in VISITOR_STATES or not finite_vector(item.get("position"), 3)
+                or not points(item.get("lane"), 3) or type(item.get("visible")) is not bool
+                or not finite_vector([item.get("radius"), item.get("nutrition")], 2)
+                or item["radius"] <= 0 or not 0 <= item["nutrition"] <= 1):
+            raise ValueError("invalid visitor")
+        visitors.append({key: item[key] for key in ("kind", "state", "position", "radius",
+                                                    "nutrition", "lane", "visible")})
+    drawing = web.get("drawing")
+    return {"phase": web["phase"], "silk": web["silk"], "events": web["events"], "strands": strands,
+            "visitors": visitors, "drawing": None if drawing is None else strand(drawing)}
+
+
 def read_frames(path):
     frames = []
     with path.open(encoding="utf-8") as stream:
@@ -104,6 +150,8 @@ def read_frames(path):
                 frame.update(read_rig(f))
             if "hunt" in f:
                 frame["hunt"] = read_hunt(f["hunt"])
+            if "web" in f:
+                frame["web"] = read_web(f["web"])
             frames.append(frame)
     if not frames:
         raise ValueError("empty pose trace")

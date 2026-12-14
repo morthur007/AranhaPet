@@ -12,6 +12,7 @@ pub mod motor;
 pub mod navigation;
 pub mod render;
 pub mod scenario;
+pub mod silk;
 pub mod world;
 pub mod yaw;
 

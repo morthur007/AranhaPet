@@ -85,3 +85,34 @@ tick(2420, 2);
 assert.equal(cues.children[1].attrs['aria-current'], 'step');
 assert.equal(element('play').textContent, 'Reproduzir');
 console.log('Hunt replay regression: PASS');
+
+elements.clear();
+const webStages = ['Weave', 'Watch', 'Repair', 'Done'];
+for (const pose of poses) {
+    delete pose.hunt;
+    pose.web = {
+        phase: webStages[pose.tick], silk: 3500,
+        events: pose.tick === 1 ? ['Crossed', 'Broken'] : [],
+        strands: [{points: [[-12, 0], [12, 0]], material: 'capture',
+            condition: pose.tick === 1 ? 0 : 1, load: .2}],
+        drawing: pose.tick === 0 ? {points: [[0, 0], [8, 8]], material: 'support'} : null,
+        visitors: [{kind: 'cricket', state: 'Crossing', position: [0, 0, -18],
+            radius: 5, lane: [[-20, 0, 30], [20, 0, -30]], visible: pose.tick === 1, nutrition: 0}],
+    };
+}
+const webCues = element('hunt-cues');
+webCues.children = [];
+webCues.appendChild = button => webCues.children.push(button);
+vm.runInNewContext(source, {document: {getElementById: element, createElement},
+    window: {addEventListener() {}}, devicePixelRatio: 1,
+    requestAnimationFrame: fn => {callback = fn;}});
+tick(2500, 0);
+assert.deepEqual(webCues.children.map(button => button.textContent), ['Tecer', 'Esperar na teia', 'Reparar fio']);
+webCues.children[1].onclick();
+tick(2510, 1);
+assert.match(element('status').textContent, /Z -18 u.*Fio rompeu/);
+assert.equal(webCues.children[1].attrs['aria-current'], 'step');
+element('play').onclick();
+tick(2610, 3);
+assert.equal(element('play').textContent, 'Repetir');
+console.log('Web replay regression: PASS');

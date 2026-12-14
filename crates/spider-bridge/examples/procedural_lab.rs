@@ -41,7 +41,7 @@ fn command(motor: &ProceduralGait, x: f64, y: f64, yaw: f64, throttle: f64) -> G
 }
 
 fn pose(out: impl Write, motor: &ProceduralGait, species: Species) -> io::Result<()> {
-    procedural_pose::write_pose(out, motor.frame(), motor, species, |_| Ok(()))
+    procedural_pose::write_pose(out, motor.frame(), motor, species, 1, |_| Ok(()))
 }
 
 fn traces(root: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
