@@ -48,8 +48,8 @@ podendo reduzir a translação e a rotação juntas enquanto a tetrada termina
 o balanço. As verificações usam alcance, polígono de apoio, chão e folga
 entre cápsulas e corpo.
 
-A escala de comparação é L = 164 u para cada rig. Os perfis de velocidade
-e cadência são ajustes funcionais. A *Phidippus* usa uma excursão menor
+A escala de comparação é L = 164 u para cada rig. Os perfis de
+cadência são ajustes funcionais. A *Phidippus* usa uma excursão menor
 devido à folga do seu polígono de apoio em tetrada. A base das dimensões
 anatômicas está documentada em [H2.1a](ESTAGIO_H2_1A_MORFOLOGIA.md).
 
@@ -88,18 +88,37 @@ python3 tools/spatial_viewer/compare_procedural.py --pivot \
   out/intervencao1-giro/comparacao-giro.html
 ```
 
-O limite procedural da *Trochosa* é 280 u/s (1,71 BL/s com L = 164 u).
-A corrida reta do roteiro confirmou esse valor pelo deslocamento do corpo.
-O preset experimental A6-R3 registra 2.263,2 u/s (13,8 BL/s) com seu
-próprio perfil de taxas. A revisão do giro conserva o limite procedural.
+## Velocidade e comandos diagonais
+
+O laboratório usa L = 164 u para as três espécies. Os tetos definidos
+são 3,4 BL/s (557,6 u/s) para *Phidippus*, 13,8 BL/s (2.263,2 u/s) para
+*Trochosa* e 5,22 BL/s (856,08 u/s) para *Latrodectus*. O relógio do
+laboratório roda mais rápido para toda a aranha, inclusive as patas e o
+giro, preservando a resolução interna do motor. A rampa da translação
+chega ao teto no primeiro tick em ou após 0,2 s. O governador ainda
+pode reduzir um ou mais ticks para manter o alcance e o apoio.
+
+Pressionar duas teclas de eixos distintos gira o vetor de translação
+sem exceder o limite selecionado no controle de velocidade. Na marcha
+diagonal, a tetrada recebe uma janela de passada própria. Em guinada
+combinada, o motor volta gradualmente à janela da marcha em curva.
+
+Compare a passada diagonal em poses sincronizadas com o corpo fixo:
+
+```sh
+tools/run_procedural_gait_checks.sh out/intervencao1-diagonal
+python3 tools/spatial_viewer/compare_procedural.py --diagonal \
+  out/intervencao1-giro out/intervencao1-diagonal \
+  out/intervencao1-diagonal/comparacao-diagonal.html
+```
 
 ## Resultado do roteiro automático
 
 | Espécie | Pico linear (u/s) | Ticks com redução de movimento | IK inválidas |
 | --- | ---: | ---: | ---: |
-| *Phidippus regius* | 72 | 30 / 1.560 | 0 |
-| *Trochosa ruricola* | 280 | 18 / 1.560 | 0 |
-| *Latrodectus occidentalis* | 85 | 19 / 1.560 | 0 |
+| *Phidippus regius* | 557,6 | 21 / 1.560 | 0 |
+| *Trochosa ruricola* | 2.263,2 | 0 / 1.560 | 0 |
+| *Latrodectus occidentalis* | 856,08 | 4 / 1.560 | 0 |
 
 Os testes cobrem as manobras nas três espécies, estabilidade após a parada,
 retomada, ancoragem durante apoio e transição para swing, integridade das

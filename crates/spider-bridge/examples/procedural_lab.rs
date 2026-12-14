@@ -1,5 +1,5 @@
 //! Live and scripted inputs for the same Rust motor. One JSON frame per request.
-use spider_bridge::procedural_gait::{GroundCommand, ProceduralGait, Species};
+use spider_bridge::procedural_gait::{GroundCommand, ProceduralGait, Species, DT};
 use spider_core::{vec3::Vec3, Vec2};
 use std::{
     env,
@@ -32,7 +32,7 @@ fn demo(tick: u64) -> (f64, f64, f64) {
 fn command(motor: &ProceduralGait, x: f64, y: f64, yaw: f64, throttle: f64) -> GroundCommand {
     let p = motor.profile();
     GroundCommand {
-        velocity: Vec2::new(x, y) * (p.max_speed * throttle),
+        velocity: Vec2::new(x, y) * (p.max_speed * throttle / x.hypot(y).max(1.0)),
         yaw_rate: p.max_yaw * yaw * throttle,
     }
 }
@@ -44,16 +44,19 @@ fn point(p: Vec3) -> [f64; 3] {
 fn pose(mut out: impl Write, motor: &ProceduralGait, species: Species) -> io::Result<()> {
     let f = motor.frame();
     let rig = motor.rig();
+    let tick_seconds = motor.lab_tick_seconds();
+    let scale = DT / tick_seconds;
     write!(
         out,
-        "{{\"tick\":{},\"body\":{:?},\"angles\":{:?},\"issues\":{},\"limited\":{},\"speed\":{},\"yawRate\":{},",
+        "{{\"tick\":{},\"body\":{:?},\"angles\":{:?},\"issues\":{},\"limited\":{},\"speed\":{},\"yawRate\":{},\"tickRate\":{},",
         f.tick,
         point(f.body.origin),
         [f.body.yaw, f.body.pitch, f.body.roll, f.body.abdomen_pitch, f.body.abdomen_yaw],
         f.issues.len(),
         motor.limited(),
-        motor.actual().velocity.len(),
-        motor.actual().yaw_rate,
+        motor.actual().velocity.len() * scale,
+        motor.actual().yaw_rate * scale,
+        tick_seconds.recip(),
     )?;
     write!(
         out,
@@ -92,7 +95,7 @@ fn traces(root: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>> 
         pose(&mut file, &motor, species)?;
         for tick in 0..DEMO_SEGMENT * DEMO_MOVES.len() as u64 {
             let (x, y, yaw) = demo(tick);
-            motor.step(command(&motor, x, y, yaw, 1.0))?;
+            motor.step_lab(command(&motor, x, y, yaw, 1.0))?;
             pose(&mut file, &motor, species)?;
         }
         file.flush()?;
@@ -110,8 +113,8 @@ fn unit(text: &str) -> Result<f64, String> {
 
 fn ticks(text: &str) -> Result<usize, String> {
     let count = text.parse().map_err(|_| "expected a tick count")?;
-    if !(1..=8).contains(&count) {
-        return Err("expected 1 to 8 ticks".into());
+    if !(1..=32).contains(&count) {
+        return Err("expected 1 to 32 ticks".into());
     }
     Ok(count)
 }
@@ -121,14 +124,16 @@ fn advance(motor: &mut ProceduralGait, parts: &[&str]) -> Result<(), String> {
         ["step", count, x, y, yaw, throttle] => {
             let command = command(motor, unit(x)?, unit(y)?, unit(yaw)?, unit(throttle)?.abs());
             for _ in 0..ticks(count)? {
-                motor.step(command)?;
+                motor.step_lab(command)?;
             }
         }
         ["demo", count, throttle] => {
             let throttle = unit(throttle)?.abs();
             for _ in 0..ticks(count)? {
-                let (x, y, yaw) = demo(motor.frame().tick);
-                motor.step(command(motor, x, y, yaw, throttle))?;
+                let elapsed_ticks =
+                    (motor.frame().tick as f64 * motor.lab_tick_seconds() / DT) as u64;
+                let (x, y, yaw) = demo(elapsed_ticks);
+                motor.step_lab(command(motor, x, y, yaw, throttle))?;
             }
         }
         _ => return Err("invalid lab command".into()),

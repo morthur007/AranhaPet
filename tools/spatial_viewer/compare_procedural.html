@@ -27,7 +27,7 @@
     <section><h2>Versão anterior <output id="speed-0"></output></h2><canvas id="panel-0"></canvas></section>
     <section><h2>Passada ampliada <output id="speed-1"></output></h2><canvas id="panel-1"></canvas></section>
 </div>
-<p>Corpo fixo no centro e mesma escala nos dois lados. Verde em apoio, âmbar em balanço. Reprodução a 0,35×.</p>
+<p>Corpo fixo no centro e mesma escala nos dois lados. Verde em apoio, âmbar em balanço. Comparação quadro a quadro a 0,35× do relógio de referência do motor.</p>
 <script id="data" type="application/json">__COMPARISON__</script>
 <script>
 'use strict';
@@ -90,7 +90,7 @@ function draw() {
     runs().forEach((run, i) => {
         render(canvases[i], run);
         const pose = run.poses[index];
-        const motion = maneuver.value === 'sprint' ? `${pose.speed.toFixed(1)} u/s` : `${pose.yawRate.toFixed(3)} rad/s`;
+        const motion = ['sprint', 'diagonal'].includes(maneuver.value) ? `${pose.speed.toFixed(1)} u/s` : `${pose.yawRate.toFixed(3)} rad/s`;
         byId(`speed-${i}`).textContent = `· ${motion}`;
     });
     seek.value = index;

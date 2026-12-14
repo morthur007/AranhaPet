@@ -129,6 +129,7 @@ impl Swing {
 pub struct ProceduralGait {
     rig: ResearchRig,
     clock_scale: f64,
+    diagonal_cadence_boost: f64,
     profile: GaitProfile,
     group: [usize; 8],
     turn_radius: f64,
@@ -171,6 +172,11 @@ impl ProceduralGait {
         let clock_scale = species.top_speed_bl_s() * rig.body_length_u / profile.max_speed;
         Ok(Self {
             clock_scale,
+            diagonal_cadence_boost: if species == Species::Phidippus {
+                0.4
+            } else {
+                0.0
+            },
             frame: rig.frame.clone(),
             rig,
             group,
@@ -265,8 +271,10 @@ impl ProceduralGait {
         let lateral_cadence = lateral_speed / lateral_stride;
         let direction = local_velocity.normalized_or_zero();
         let diagonal = 2.0 * (direction.x * direction.y).abs();
-        let diagonal_cadence = 1.5
-            + filtered.velocity.len() / p.max_speed * (p.max_speed / (1.2 * p.excursion.x) - 1.5);
+        let speed_fraction = filtered.velocity.len() / p.max_speed;
+        let diagonal_cadence = (1.5 + speed_fraction * (p.max_speed / (1.2 * p.excursion.x) - 1.5))
+            * (1.0
+                + self.diagonal_cadence_boost * ((speed_fraction - 0.75) / 0.25).clamp(0.0, 1.0));
         let yaw_speed = filtered.yaw_rate.abs();
         let tangential_speed = yaw_speed * self.turn_radius;
         let turn_fraction = yaw_speed / p.max_yaw;

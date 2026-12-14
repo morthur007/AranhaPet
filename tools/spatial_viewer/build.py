@@ -27,7 +27,11 @@ def read_rig(frame):
                 or not all(finite_vector(v, 3) for v in ellipsoid)
                 or any(r <= 0 for r in ellipsoid[1])):
             raise ValueError(f"invalid body ellipsoid {key}")
+    tick_rate = frame.get("tickRate", 60)
+    if not finite_vector([tick_rate], 1) or tick_rate <= 0:
+        raise ValueError("invalid laboratory tick rate")
     return {
+        "tickRate": tick_rate,
         "rig": {key: rig[key] for key in ("id", "extent", "prosoma", "abdomen")},
         **{key: frame[key] for key in ("speed", "yawRate", "limited")},
     }

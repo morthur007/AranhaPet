@@ -78,7 +78,7 @@ async function requestPose() {
     pending = true;
     const resetting = restart;
     restart = false;
-    const ticks = Math.min(8, Math.floor(tickBudget));
+    const ticks = Math.min(32, Math.floor(tickBudget));
     tickBudget = resetting ? 0 : tickBudget - ticks;
     const throttle = Number($('throttle').value) / 100;
     let body;
@@ -113,7 +113,7 @@ async function requestPose() {
 }
 
 function liveLoop(now) {
-    if (lastClock !== null) tickBudget = Math.min(8, tickBudget + Math.max(0, now - lastClock) * 0.06);
+    if (lastClock !== null) tickBudget = Math.min(64, tickBudget + Math.max(0, now - lastClock) * (frames[0].tickRate ?? 60) / 1000);
     lastClock = now;
     if (!pending && !failed && (restart || tickBudget >= 1)) {
         requestPose();

@@ -11,6 +11,7 @@ from procedural_sheet import SPECIES
 # Use the settled portion of each maneuver in the existing automatic route.
 WINDOWS = {
     "sprint": (slice(155, 241), "Corrida reta"),
+    "diagonal": (slice(635, 721), "Deslocamento diagonal"),
     "ccw": (slice(755, 841), "Giro anti-horário"),
     "cw": (slice(875, 961), "Giro horário"),
 }
@@ -44,11 +45,18 @@ def main():
     parser.add_argument("previous", type=Path)
     parser.add_argument("current", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--pivot", action="store_true", help="compare both stationary turn directions")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--diagonal", action="store_true", help="compare diagonal translation")
+    mode.add_argument("--pivot", action="store_true", help="compare both stationary turn directions")
     args = parser.parse_args()
     frames = {species: [read_frames(directory / f"{species}.jsonl")
                          for directory in (args.previous, args.current)] for species in SPECIES}
-    modes = ("ccw", "cw") if args.pivot else ("sprint",)
+    if args.pivot:
+        modes, title = ("ccw", "cw"), "Passada no giro parado"
+    elif args.diagonal:
+        modes, title = ("diagonal",), "Passada em diagonal"
+    else:
+        modes, title = ("sprint",), "Passada em corrida reta"
     data = {mode: {species: [comparison_poses(trace, WINDOWS[mode][0]) for trace in pair]
                    for species, pair in frames.items()} for mode in modes}
     template = Path(__file__).with_name("compare_procedural.html").read_text(encoding="utf-8")
@@ -56,7 +64,7 @@ def main():
     maneuvers = "".join(f'<option value="{mode}">{WINDOWS[mode][1]}</option>' for mode in modes)
     page = (template.replace("__SPECIES__", options, 1)
             .replace("__MANEUVERS__", maneuvers, 1)
-            .replace("__TITLE__", "Passada no giro parado" if args.pivot else "Passada em corrida reta", 1)
+            .replace("__TITLE__", title, 1)
             .replace("__COMPARISON__", json.dumps(data, separators=(",", ":"), allow_nan=False), 1))
     args.output.write_text(page, encoding="utf-8")
 
