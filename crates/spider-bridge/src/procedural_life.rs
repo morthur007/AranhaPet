@@ -14,6 +14,7 @@ pub enum Death {
     Dehydration,
     Starvation,
     Exhaustion,
+    Predation,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]

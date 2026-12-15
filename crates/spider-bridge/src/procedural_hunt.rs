@@ -64,6 +64,8 @@ struct SharedContext {
     visits: Vec<f64>,
     goal: Option<usize>,
     peers: Vec<(Vec2, Vec2, f64)>,
+    social_air: Option<f64>,
+    social_display: f64,
 }
 
 pub struct Hunt {
@@ -555,6 +557,8 @@ impl Hunt {
             visits: vec![-100.0; self.arena.interests().len()],
             goal: None,
             peers: Vec::new(),
+            social_air: None,
+            social_display: 0.0,
         });
         Ok(self)
     }
@@ -625,6 +629,253 @@ impl Hunt {
         let before = spider_core::geometry::point_segment_distance(a, p, q);
         let after = spider_core::geometry::point_segment_distance(b, p, q);
         gap >= radius || (before < radius && after > before + 1e-9 && gap >= before - 1e-8)
+    }
+
+    /// Social skills use the same gait, IK and leap trajectory as insect hunting.
+    pub(crate) fn social_available(&self) -> bool {
+        self.shared.as_ref().is_some_and(|s| s.social_air.is_some())
+            || (self.leap.is_none()
+                && !matches!(
+                    self.phase,
+                    HuntPhase::Prepare
+                        | HuntPhase::Impulse
+                        | HuntPhase::Flight
+                        | HuntPhase::Land
+                        | HuntPhase::Lunge
+                ))
+    }
+
+    pub(crate) fn social_airborne(&self) -> bool {
+        self.shared.as_ref().is_some_and(|s| s.social_air.is_some())
+    }
+
+    pub(crate) fn social_begin(&mut self, alarm: f64) -> Result<(), String> {
+        self.brain.finish(false, 0.0);
+        self.enter(HuntPhase::Observe);
+        self.physiology.alarm(alarm)?;
+        if let Some(s) = &mut self.shared {
+            if let Some(goal) = s.goal.take() {
+                s.visits[goal] = self.tick as f64 * self.motor.lab_tick_seconds();
+            }
+        }
+        self.travel_time = 0.0;
+        Ok(())
+    }
+
+    pub(crate) fn social_meal(&mut self, portion: f64) -> Result<(), String> {
+        self.physiology.meal(portion)
+    }
+
+    pub(crate) fn shared_initial_pose(&mut self, yaw: f64, hunger: f64) -> Result<(), String> {
+        self.motor.rotate_settled_ground(yaw);
+        self.frame = self.motor.frame().clone();
+        let mut needs = self.needs();
+        needs.hunger = hunger;
+        self.physiology.restore(needs)
+    }
+
+    /// Raise anterior legs or reach toward a real contact point. The other
+    /// feet are anchored. Reject a display if IK, clearance or support fails.
+    fn social_posture(&mut self, level: f64, contact: Option<Vec3>) -> bool {
+        if level <= 1e-4 || !self.settled() {
+            return false;
+        }
+        let rig = self.motor.rig();
+        let base = self.frame.clone();
+        let body = base.body;
+        let l = rig.body_length_u;
+        // If a two-leg reach conflicts with anatomy, try either leg singly.
+        // All nonparticipating feet remain on their actual support points.
+        for mask in [3_u8, 1, 2] {
+            let mut pose = base.clone();
+            for (leg, model) in pose.legs.iter_mut().zip(&rig.legs) {
+                let bit = if model.home.y < 0.0 { 1 } else { 2 };
+                if model.pair != 0 || mask & bit == 0 {
+                    continue;
+                }
+                let target = if let Some(at) = contact {
+                    let side = model.home.y.signum();
+                    at + Vec3::from_xy(Vec2::new(0.0, side * 0.018 * l).rotate(body.yaw), 0.0)
+                } else {
+                    leg.target + Vec3::new(0.0, 0.0, 0.14 * l)
+                };
+                leg.target = leg.target + (target - leg.target) * level;
+                leg.stance = false;
+            }
+            let feet = pose
+                .legs
+                .iter()
+                .filter(|p| p.stance)
+                .map(|p| p.target.xy())
+                .collect::<Vec<_>>();
+            let hull = spider_core::geometry::convex_hull(&feet);
+            let com = body.origin.xy() + rig.com.rotate(body.yaw);
+            if !spider_core::geometry::point_in_convex_polygon(com, &hull, 1e-8) {
+                continue;
+            }
+            let Ok(checked) = self.solve_posture(pose) else {
+                continue;
+            };
+            let touched = contact.is_some_and(|at| {
+                checked.legs.iter().zip(&rig.legs).any(|(leg, model)| {
+                    model.pair == 0
+                        && !leg.stance
+                        && leg
+                            .geometry
+                            .as_ref()
+                            .is_ok_and(|g| g.joints[7].dist(at) <= 0.035 * l)
+                })
+            });
+            self.frame = checked;
+            return touched;
+        }
+        false
+    }
+
+    /// One social tick; returns (contact verified, jump launched).
+    pub(crate) fn social_tick(
+        &mut self,
+        command: GroundCommand,
+        display: bool,
+        contact: Option<Vec3>,
+        jump: Option<Vec2>,
+        burst: bool,
+    ) -> Result<(bool, bool), String> {
+        let dt = self.motor.lab_tick_seconds();
+        self.tick += 1;
+        self.phase_time += dt;
+        self.events.clear();
+        let before = self.frame.body;
+        let mut launched = false;
+        let mut touched = false;
+        let air = self.shared.as_ref().and_then(|s| s.social_air);
+        if let Some(elapsed) = air {
+            let leap = self.leap.as_ref().ok_or("missing social jump")?;
+            let time = (elapsed + dt).min(leap.duration);
+            let progress = time / leap.duration;
+            let offset = leap.offset * progress;
+            let height = 0.5 * leap.gravity * time * (leap.duration - time);
+            let landed = progress >= 1.0;
+            // The rigid translated base is a conservative fallback if folding
+            // the legs is not feasible in this particular launch posture.
+            if self
+                .leap_pose(offset, height, 0.0, (!landed).then_some(progress))
+                .is_err()
+            {
+                let mut frame = self
+                    .leap
+                    .as_ref()
+                    .ok_or("missing social jump base")?
+                    .base
+                    .clone();
+                let delta = Vec3::from_xy(offset, height);
+                frame.body.origin = frame.body.origin + delta;
+                for leg in &mut frame.legs {
+                    leg.target = leg.target + delta;
+                    leg.stance = landed;
+                    if let Ok(g) = &mut leg.geometry {
+                        g.joints = g.joints.map(|p| p + delta);
+                    }
+                }
+                self.frame = frame;
+            }
+            if landed {
+                self.motor.translate_ground(offset);
+                self.frame = self.motor.frame().clone();
+                self.leap = None;
+                self.shared
+                    .as_mut()
+                    .ok_or("missing social context")?
+                    .social_air = None;
+                self.enter(HuntPhase::Recover);
+            } else {
+                self.shared
+                    .as_mut()
+                    .ok_or("missing social context")?
+                    .social_air = Some(time);
+            }
+        } else {
+            let may_jump = jump.filter(|offset| {
+                self.species == Species::Phidippus
+                    && self.settled()
+                    && offset.len() >= 0.35 * self.motor.rig().body_length_u
+                    && offset.len() <= 2.5 * self.motor.rig().body_length_u
+                    && self.leap_duration(offset.len()).is_some()
+                    && self.arena.clear(
+                        before.origin.xy(),
+                        before.origin.xy() + *offset,
+                        self.motor.rig().r_max,
+                    )
+                    && Self::peers_clear(
+                        self.shared.as_ref().map_or(&[][..], |s| s.peers.as_slice()),
+                        before.origin.xy(),
+                        before.origin.xy() + *offset,
+                    )
+            });
+            if let Some(offset) = may_jump {
+                self.leap = Some(Leap {
+                    base: self.motor.frame().clone(),
+                    offset,
+                    duration: self
+                        .leap_duration(offset.len())
+                        .ok_or("invalid social jump")?,
+                    gravity: self.motor.rig().units.mm_to_u(9806.65)?,
+                });
+                self.shared
+                    .as_mut()
+                    .ok_or("missing social context")?
+                    .social_air = Some(0.0);
+                self.enter(HuntPhase::Flight);
+                launched = true;
+            } else {
+                if burst {
+                    let clearance = self.motor.rig().r_max;
+                    let arena = &self.arena;
+                    let peers = self.shared.as_ref().map_or(&[][..], |s| s.peers.as_slice());
+                    self.frame = self
+                        .motor
+                        .step_skill_in(command, LUNGE_ACCELERATION, |a, b| {
+                            arena.clear(a, b, clearance) && Self::peers_clear(peers, a, b)
+                        })?
+                        .clone();
+                } else {
+                    self.ground(command)?;
+                }
+                self.enter(HuntPhase::Observe);
+                let level = {
+                    let s = self.shared.as_mut().ok_or("missing social context")?;
+                    let target = if display || contact.is_some() {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    s.social_display += (target - s.social_display) * (1.0 - (-dt / 0.055).exp());
+                    s.social_display
+                };
+                if display || contact.is_some() || level > 0.01 {
+                    touched = self.social_posture(level, contact);
+                }
+            }
+        }
+        let effort = procedural_needs::effort(&self.motor, before, self.frame.body).max(
+            if launched || air.is_some() {
+                0.5
+            } else if contact.is_some() || display {
+                0.12
+            } else {
+                0.0
+            },
+        );
+        self.physiology
+            .advance(dt * SHARED_METABOLISM, effort, false)?;
+        self.frame.tick = self.tick;
+        Ok((touched, launched))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn social_test_shift(&mut self, offset: Vec2) {
+        self.motor.translate_ground(offset);
+        self.frame = self.motor.frame().clone();
     }
 
     pub(crate) fn shared_water(&mut self, ready_at: f64) {

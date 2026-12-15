@@ -291,6 +291,20 @@ impl ProceduralGait {
         }
     }
 
+    /// Rigid transform for initialization of controlled encounter fixtures only.
+    pub(crate) fn rotate_settled_ground(&mut self, yaw: f64) {
+        let origin = self.frame.body.origin;
+        let delta = yaw - self.frame.body.yaw;
+        let rotate = |p: Vec3| origin + (p - origin).rotate(0.0, 0.0, delta);
+        self.frame.body.yaw = yaw;
+        for leg in &mut self.frame.legs {
+            leg.target = rotate(leg.target);
+            if let Ok(geometry) = &mut leg.geometry {
+                geometry.joints = geometry.joints.map(rotate);
+            }
+        }
+    }
+
     pub fn step(&mut self, command: GroundCommand) -> Result<&Frame3D, String> {
         self.advance(command, 0.25, |_, _| true)
     }

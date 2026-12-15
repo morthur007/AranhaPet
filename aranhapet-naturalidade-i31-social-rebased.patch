@@ -1,0 +1,1916 @@
+diff --git a/crates/spider-bridge/src/shared_life.rs b/crates/spider-bridge/src/shared_life.rs
+--- a/crates/spider-bridge/src/shared_life.rs
++++ b/crates/spider-bridge/src/shared_life.rs
+@@ -1,14 +1,15 @@
+ //! I3: one authoritative physical arena, multiple independent hunters.
+ //! Canonical rigs stay unchanged. All ecology positions are millimetres.
+ use crate::{
+-    procedural_gait::{Species, DT},
++    procedural_gait::{GroundCommand, Species, DT},
++    social::{self, Assessment, Channel, Cue, Mode},
+     procedural_hunt::{Hunt, HuntPhase, SHARED_METABOLISM},
+     procedural_life::Vitality,
+     procedural_senses,
+ };
+ use serde::{Deserialize, Serialize};
+ use spider_brain::senses::{GroundPulse, Observer, Perception, Visual};
+-use spider_core::{rng::Pcg32, Vec2};
++use spider_core::{rng::Pcg32, vec3::Vec3, Vec2};
+ use spider_eco::ground::{Event, Kind, Prey, PreyState};
+ use spider_world::{arena::Arena, Rect};
+ use std::{fs, io::Write, path::Path};
+@@ -19,9 +20,19 @@
+ const POPULATION_CAP: usize = 18;
+ const START_POPULATION: usize = 10;
+ const TICKS_PER_SECOND: u64 = 240;
+-const CHECKPOINT_VERSION: u32 = 1;
++const CHECKPOINT_VERSION: u32 = 2;
+ // Replay-based persistence is exact within this version, but bounded.
+ const MAX_TICKS: u64 = 240 * 3600;
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++pub enum Encounter {
++    #[default]
++    Normal,
++    Face,
++    Jump,
++    Wolf,
++    Corner,
++}
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct Config {
+@@ -29,17 +40,28 @@
+     pub prey: bool,
+     pub water: bool,
+     pub prey_spacing: u8,
++    #[serde(default)]
++    pub encounter: Encounter,
+ }
+ 
+ impl Default for Config {
+     fn default() -> Self {
+-        Self {
+-            seed: 45,
+-            prey: true,
+-            water: true,
+-            prey_spacing: 1,
+-        }
+-    }
++        Self { seed: 45, prey: true, water: true, prey_spacing: 1, encounter: Encounter::Normal }
++    }
++}
++
++#[derive(Clone, Copy, Debug, Default)]
++struct Social {
++    mode: Mode,
++    cue: Option<Cue>,
++    goal: Option<Vec2>,
++    since: u64,
++    until: u64,
++    jumped: bool,
++    touch: Option<Vec3>,
++    next_bite: u64,
++    gripped_until: u64,
++    feed: f64,
+ }
+ 
+ pub struct Animal {
+@@ -52,42 +74,27 @@
+     vitality: Vitality,
+     death_tick: Option<u64>,
+     distance_mm: f64,
++    social: Social,
++    peer_meals: u64,
++    carcass_consumed: bool,
+ }
+ 
+ impl Animal {
+-    pub fn species(&self) -> Species {
+-        self.species
+-    }
+-    pub fn hunt(&self) -> &Hunt {
+-        &self.hunt
+-    }
+-    pub fn mm_per_u(&self) -> f64 {
+-        self.mm_per_u
+-    }
+-    pub fn body_mm(&self) -> f64 {
+-        self.hunt.motor().rig().body_length_u * self.mm_per_u
+-    }
+-    pub fn center(&self) -> Vec2 {
+-        self.hunt.frame().body.origin.xy() * self.mm_per_u
+-    }
+-    pub fn body_radius_mm(&self) -> f64 {
+-        self.hunt.motor().rig().body_extent * self.mm_per_u
+-    }
+-    pub fn target(&self) -> Option<u64> {
+-        self.target
+-    }
+-    pub fn vitality(&self) -> Vitality {
+-        self.vitality
+-    }
+-    pub fn death_seconds(&self) -> Option<f64> {
+-        self.death_tick.map(|tick| tick as f64 * DT)
+-    }
+-    pub fn meals(&self) -> u64 {
+-        self.hunt.meals()
+-    }
+-    pub fn distance_mm(&self) -> f64 {
+-        self.distance_mm
+-    }
++    pub fn species(&self) -> Species { self.species }
++    pub fn hunt(&self) -> &Hunt { &self.hunt }
++    pub fn mm_per_u(&self) -> f64 { self.mm_per_u }
++    pub fn body_mm(&self) -> f64 { self.hunt.motor().rig().body_length_u * self.mm_per_u }
++    pub fn center(&self) -> Vec2 { self.hunt.frame().body.origin.xy() * self.mm_per_u }
++    pub fn body_radius_mm(&self) -> f64 { self.hunt.motor().rig().body_extent * self.mm_per_u }
++    pub fn target(&self) -> Option<u64> { self.target }
++    pub fn vitality(&self) -> Vitality { self.vitality }
++    pub fn death_seconds(&self) -> Option<f64> { self.death_tick.map(|tick| tick as f64 * DT) }
++    pub fn meals(&self) -> u64 { self.hunt.meals() }
++    pub fn distance_mm(&self) -> f64 { self.distance_mm }
++    pub fn social_mode(&self) -> Mode { self.social.mode }
++    pub fn social_cue(&self) -> Option<Cue> { self.social.cue }
++    pub fn peer_meals(&self) -> u64 { self.peer_meals }
++    pub fn carcass_consumed(&self) -> bool { self.carcass_consumed }
+ }
+ 
+ #[derive(Clone, Debug, PartialEq)]
+@@ -109,6 +116,14 @@
+     pub carcasses: u64,
+     pub attempts: u64,
+     pub drinks: u64,
++    pub encounters: u64,
++    pub evades: u64,
++    pub displays: u64,
++    pub peer_attacks: u64,
++    pub peer_jumps: u64,
++    pub peer_bites: u64,
++    pub peer_kills: u64,
++    pub peer_meals: u64,
+ }
+ 
+ #[derive(Serialize, Deserialize)]
+@@ -155,10 +170,7 @@
+ }
+ 
+ fn free(state: PreyState) -> bool {
+-    matches!(
+-        state,
+-        PreyState::Free | PreyState::Escaped | PreyState::Detected | PreyState::Attacked
+-    )
++    matches!(state, PreyState::Free | PreyState::Escaped | PreyState::Detected | PreyState::Attacked)
+ }
+ 
+ impl SharedLife {
+@@ -173,125 +185,88 @@
+         let mut terrain_rng = Pcg32::new(config.seed, 0x5445_5252);
+         let mut points = Vec::new();
+         for _ in 0..200 {
+-            let p = Vec2::new(
+-                terrain_rng.range(-67.0, 67.0),
+-                terrain_rng.range(-43.0, 43.0),
+-            );
+-            if empty.clear(p, p, 20.0) && points.iter().all(|&q: &Vec2| p.dist(q) > 12.0) {
++            let p = Vec2::new(terrain_rng.range(-67.0, 67.0), terrain_rng.range(-43.0, 43.0));
++            if empty.clear(p, p, 20.0)
++                && points.iter().all(|&q: &Vec2| p.dist(q) > 12.0)
++            {
+                 points.push(p);
+-                if points.len() == 14 {
+-                    break;
+-                }
+-            }
+-        }
+-        if points.len() < 4 {
+-            return Err("too few exploration locations".into());
+-        }
++                if points.len() == 14 { break; }
++            }
++        }
++        if points.len() < 4 { return Err("too few exploration locations".into()); }
+         let arena = Arena::new(base, obstacles.clone(), points.clone())?;
+-        let mut animals = Vec::new();
+-        for (species, origin) in ACTIVE_SPECIES
+-            .into_iter()
+-            .zip([Vec2::new(-44.0, -13.0), Vec2::new(44.0, 22.0)])
+-        {
++        let mut animals: Vec<Animal> = Vec::new();
++        for (species, origin) in ACTIVE_SPECIES.into_iter().zip([
++            Vec2::new(-44.0, -13.0), Vec2::new(44.0, 22.0),
++        ]) {
+             let hunt = Hunt::load(root, species, Kind::Ant)?;
+             let mm_per_u = hunt.motor().rig().units.mm_to_u(1.0)?.recip();
+             let factor = mm_per_u.recip();
++            let first = species == Species::Phidippus;
++            let margin = hunt.motor().rig().r_max * mm_per_u;
++            let (origin, yaw, hunger) = match config.encounter {
++                Encounter::Normal => (origin, 0.0, 0.64),
++                Encounter::Face => (Vec2::new(if first {-12.0} else {12.0}, 0.0), if first {0.0} else {std::f64::consts::PI}, 0.55),
++                Encounter::Jump => (Vec2::new(if first {-14.0} else {14.0}, 0.0), 0.0, if first {0.97} else {0.48}),
++                Encounter::Wolf => (Vec2::new(if first {14.0} else {-14.0}, 0.0), 0.0, if first {0.48} else {0.97}),
++                Encounter::Corner if first => (Vec2::new(-WIDTH_MM/2.0+margin+0.15, -HEIGHT_MM/2.0+margin+0.15), std::f64::consts::FRAC_PI_4, 0.55),
++                Encounter::Corner => {
++                    let other=&animals[0];
++                    let distance=other.body_radius_mm()+hunt.motor().rig().body_extent*mm_per_u+0.8;
++                    (other.center()+Vec2::from_angle(std::f64::consts::FRAC_PI_4)*distance, -3.0*std::f64::consts::FRAC_PI_4, 0.55)
++                }
++            };
+             let local = Arena::new(
+                 scaled_rect(base, factor)?,
+-                obstacles
+-                    .iter()
+-                    .map(|&r| scaled_rect(r, factor))
+-                    .collect::<Result<_, _>>()?,
++                obstacles.iter().map(|&r| scaled_rect(r, factor)).collect::<Result<_, _>>()?,
+                 points.iter().map(|&p| p * factor).collect(),
+             )?;
+-            let hunt = hunt.in_shared_world(local, origin * factor, water.map(|p| p * factor))?;
++            let mut hunt = hunt.in_shared_world(local, origin * factor, water.map(|p| p * factor))?;
++            if config.encounter != Encounter::Normal { hunt.shared_initial_pose(yaw,hunger)?; }
+             let body_mm = hunt.motor().rig().body_length_u * mm_per_u;
+             animals.push(Animal {
+-                species,
+-                hunt,
+-                mm_per_u,
++                species, hunt, mm_per_u,
+                 sense: Perception::new(procedural_senses::profile(species), body_mm)?,
+-                target: None,
+-                cooldown: None,
+-                vitality: Vitality {
+-                    health: 1.0,
+-                    death: None,
+-                },
+-                death_tick: None,
+-                distance_mm: 0.0,
++                target: None, cooldown: None,
++                vitality: Vitality { health: 1.0, death: None },
++                death_tick: None, distance_mm: 0.0,
++                social: Social::default(), peer_meals: 0, carcass_consumed: false,
+             });
+         }
+         let mut world = Self {
+-            config,
+-            arena,
+-            water,
+-            water_ready: 0.0,
+-            animals,
+-            insects: Vec::new(),
+-            rng: Pcg32::new(config.seed, 0x5052_4559),
+-            next_id: 1,
+-            tick: 0,
+-            totals: Totals::default(),
++            config, arena, water, water_ready: 0.0, animals,
++            insects: Vec::new(), rng: Pcg32::new(config.seed, 0x5052_4559),
++            next_id: 1, tick: 0, totals: Totals::default(),
+         };
+         if config.prey {
+-            for _ in 0..START_POPULATION {
+-                world.spawn()?;
+-            }
++            for _ in 0..START_POPULATION { world.spawn()?; }
+         }
+         world.validate()?;
+         Ok(world)
+     }
+ 
+-    pub fn config(&self) -> Config {
+-        self.config
+-    }
+-    pub fn tick(&self) -> u64 {
+-        self.tick
+-    }
+-    pub fn elapsed(&self) -> f64 {
+-        self.tick as f64 * DT
+-    }
+-    pub fn arena(&self) -> &Arena {
+-        &self.arena
+-    }
+-    pub fn animals(&self) -> &[Animal] {
+-        &self.animals
+-    }
+-    pub fn insects(&self) -> &[Insect] {
+-        &self.insects
+-    }
+-    pub fn water(&self) -> Option<Vec2> {
+-        self.water
+-    }
+-    pub fn water_ready(&self) -> bool {
+-        self.water.is_some() && self.elapsed() >= self.water_ready
+-    }
+-    pub fn totals(&self) -> Totals {
+-        self.totals
+-    }
++    pub fn config(&self) -> Config { self.config }
++    pub fn tick(&self) -> u64 { self.tick }
++    pub fn elapsed(&self) -> f64 { self.tick as f64 * DT }
++    pub fn arena(&self) -> &Arena { &self.arena }
++    pub fn animals(&self) -> &[Animal] { &self.animals }
++    pub fn insects(&self) -> &[Insect] { &self.insects }
++    pub fn water(&self) -> Option<Vec2> { self.water }
++    pub fn water_ready(&self) -> bool { self.water.is_some() && self.elapsed() >= self.water_ready }
++    pub fn totals(&self) -> Totals { self.totals }
+ 
+     fn spawn(&mut self) -> Result<(), String> {
+-        if self.insects.len() >= POPULATION_CAP {
+-            return Ok(());
+-        }
++        if self.insects.len() >= POPULATION_CAP { return Ok(()); }
+         let kind = Kind::ALL[(self.rng.next_u32() as usize) % Kind::ALL.len()];
+         let (radius, _) = profile(kind);
+         for _ in 0..40 {
+             let p = Vec2::new(
+-                self.rng
+-                    .range(-WIDTH_MM / 2.0 + radius, WIDTH_MM / 2.0 - radius),
+-                self.rng
+-                    .range(-HEIGHT_MM / 2.0 + radius, HEIGHT_MM / 2.0 - radius),
++                self.rng.range(-WIDTH_MM / 2.0 + radius, WIDTH_MM / 2.0 - radius),
++                self.rng.range(-HEIGHT_MM / 2.0 + radius, HEIGHT_MM / 2.0 - radius),
+             );
+             if !self.arena.clear(p, p, radius)
+-                || self
+-                    .animals
+-                    .iter()
+-                    .any(|a| a.center().dist(p) < 1.3 * a.body_mm())
+-                || self
+-                    .insects
+-                    .iter()
+-                    .any(|i| i.prey.position.xy().dist(p) < radius + i.prey.radius())
++                || self.animals.iter().any(|a| !a.carcass_consumed && a.center().dist(p) < 1.3 * a.body_mm())
++                || self.insects.iter().any(|i| i.prey.position.xy().dist(p) < radius + i.prey.radius())
+             {
+                 continue;
+             }
+@@ -300,14 +275,9 @@
+             self.insects.push(Insect {
+                 id: self.next_id,
+                 prey: Prey::sized(kind, p, direction, radius),
+-                owner: None,
+-                turn_at,
+-                pulse: None,
++                owner: None, turn_at, pulse: None,
+             });
+-            self.next_id = self
+-                .next_id
+-                .checked_add(1)
+-                .ok_or("insect identity exhausted")?;
++            self.next_id = self.next_id.checked_add(1).ok_or("insect identity exhausted")?;
+             self.totals.spawned += 1;
+             break;
+         }
+@@ -319,30 +289,22 @@
+         let animals = &self.animals;
+         for insect in &mut self.insects {
+             insect.pulse = None;
+-            if !free(insect.prey.state) {
+-                continue;
+-            }
++            if !free(insect.prey.state) { continue; }
+             if self.tick >= insect.turn_at {
+                 let angle = self.rng.range(-1.15, 1.15);
+-                insect
+-                    .prey
+-                    .redirect(Vec2::from_angle(insect.prey.heading() + angle));
++                insect.prey.redirect(Vec2::from_angle(insect.prey.heading() + angle));
+                 insect.turn_at = self.tick + (self.rng.range(0.6, 3.2) / DT).ceil() as u64;
+             }
+             let p = insect.prey.position.xy();
+-            let hunter = animals
+-                .iter()
+-                .filter(|a| a.vitality.death.is_none())
++            let hunter = animals.iter().filter(|a| a.vitality.death.is_none())
+                 .map(Animal::center)
+                 .min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)))
+                 .unwrap_or(Vec2::new(1e6, 1e6));
+             let (radius, speed) = profile(insect.prey.kind);
+-            insect.pulse =
+-                insect
+-                    .prey
+-                    .advance_scaled(DT, hunter, speed / insect.prey.kind.speed(), |a, b| {
+-                        arena.clear(a, b, radius)
+-                    });
++            insect.pulse = insect.prey.advance_scaled(
++                DT, hunter, speed / insect.prey.kind.speed(),
++                |a, b| arena.clear(a, b, radius),
++            );
+         }
+     }
+ 
+@@ -350,60 +312,30 @@
+         let now = self.elapsed();
+         let arena = &self.arena;
+         let animal = &mut self.animals[index];
+-        let visual = self
+-            .insects
+-            .iter()
+-            .filter(|i| free(i.prey.state))
+-            .map(|i| Visual {
+-                id: i.id,
+-                position: i.prey.position,
+-                velocity: i.prey.velocity,
+-                class: procedural_senses::prey_class(i.prey.kind),
+-            })
+-            .collect::<Vec<_>>();
+-        let pulses = self
+-            .insects
+-            .iter()
+-            .filter(|i| i.pulse == Some(Event::Vibration))
+-            .map(|i| GroundPulse {
+-                id: i.id,
+-                position: i.prey.position.xy(),
+-                amplitude: 1.0,
+-            })
++        let visual = self.insects.iter().filter(|i| free(i.prey.state)).map(|i| Visual {
++            id: i.id, position: i.prey.position, velocity: i.prey.velocity,
++            class: procedural_senses::prey_class(i.prey.kind),
++        }).collect::<Vec<_>>();
++        let pulses = self.insects.iter().filter(|i| i.pulse == Some(Event::Vibration))
++            .map(|i| GroundPulse { id: i.id, position: i.prey.position.xy(), amplitude: 1.0 })
+             .collect::<Vec<_>>();
+         let observer = Observer {
+-            center: animal.center(),
+-            heading: animal.hunt.frame().body.yaw,
++            center: animal.center(), heading: animal.hunt.frame().body.yaw,
+         };
+-        animal
+-            .sense
+-            .sample(now, observer, &visual, &pulses, |a, b| {
+-                arena.clear(a, b, 0.0)
+-            })
++        animal.sense.sample(now, observer, &visual, &pulses, |a, b| arena.clear(a, b, 0.0))
+     }
+ 
+     fn acquire(&mut self, index: usize) {
+         let a = &self.animals[index];
+-        if a.target.is_some() || !matches!(a.hunt.phase(), HuntPhase::Observe | HuntPhase::Explore)
+-        {
+-            return;
+-        }
+-        let candidate = self
+-            .insects
+-            .iter()
+-            .enumerate()
+-            .filter(|(_, i)| {
+-                i.owner.is_none()
+-                    && free(i.prey.state)
+-                    && !a
+-                        .cooldown
+-                        .is_some_and(|(id, until)| id == i.id && self.tick < until)
+-            })
++        if a.target.is_some() || !matches!(
++            a.hunt.phase(), HuntPhase::Observe | HuntPhase::Explore
++        ) { return; }
++        let candidate = self.insects.iter().enumerate()
++            .filter(|(_, i)| i.owner.is_none() && free(i.prey.state)
++                && !a.cooldown.is_some_and(|(id, until)| id == i.id && self.tick < until))
+             .filter_map(|(slot, i)| {
+                 let cue = a.sense.live(i.id)?;
+-                if !a.hunt.hunt_motivation(cue) {
+-                    return None;
+-                }
++                if !a.hunt.hunt_motivation(cue) { return None; }
+                 // Rank only the sensed estimate, never the true unseen pose.
+                 let score = cue.confidence / (1.0 + cue.position.dist(a.center()) / a.body_mm());
+                 Some((slot, score))
+@@ -432,20 +364,300 @@
+         a.hunt.shared_target(None, None);
+     }
+ 
++    /// Perception of another spider is independent of the insect identity space.
++    /// Visual cues reveal approximate size/heading; vibrations reveal location
++    /// only. The near-field guard is a conservative contact/proximity proxy.
++    fn peer_cue(&self, index: usize, peer: usize) -> Option<Cue> {
++        let a = &self.animals[index];
++        let b = &self.animals[peer];
++        if b.carcass_consumed { return None; }
++        let delta = b.center() - a.center();
++        let l = a.body_mm();
++        let distance = delta.len();
++        let heading = Vec2::from_angle(a.hunt.frame().body.yaw);
++        let bearing = heading.cross(delta).atan2(heading.dot(delta)).abs();
++        let (range, half_angle, detail) = match a.species {
++            Species::Phidippus => (5.5, 150.0_f64, 3.4),
++            Species::Trochosa => (4.8, 112.0_f64, 2.6),
++            _ => (1.4, 91.0_f64, 0.75),
++        };
++        let visible = distance <= range * l && bearing <= half_angle.to_radians()
++            && self.arena.clear(a.center(), b.center(), 0.0);
++        let airborne = matches!(b.hunt.phase(), HuntPhase::Flight) || b.hunt.social_airborne();
++        let speed = b.hunt.motor().actual().velocity.len() * b.mm_per_u;
++        let near = distance <= a.body_radius_mm() + b.body_radius_mm() + 0.24 * l;
++        let (channel, cell, size_ratio, facing) = if visible {
++            let detailed = distance <= detail * l && bearing <= 0.8;
++            let facing = Vec2::from_angle(b.hunt.frame().body.yaw).dot(-delta.normalized_or_zero());
++            (Channel::Visual, if detailed {0.035*l} else {0.16*l},
++                detailed.then_some((b.body_mm()/l * 20.0).round()/20.0),
++                detailed.then_some(facing > 0.20))
++        } else if a.species == Species::Trochosa && !airborne && speed > 0.3
++            && distance < 3.6*l && self.arena.clear(a.center(), b.center(), 0.0) {
++            (Channel::Vibration, 0.40*l, None, None)
++        } else if near {
++            (Channel::Contact, 0.18*l, None, None)
++        } else { return None; };
++        let position = Vec2::new((b.center().x/cell).round()*cell, (b.center().y/cell).round()*cell);
++        Some(Cue { position, channel, size_ratio, facing,
++            airborne: visible && airborne, seen: self.tick })
++    }
++
++    fn escape_route_clear(&self,index:usize,peer:usize,goal:Vec2)->bool {
++        let a=&self.animals[index]; let b=&self.animals[peer];
++        let from=a.center();
++        let margin=a.hunt.motor().rig().r_max*a.mm_per_u;
++        if !self.arena.clear(from,goal,margin){return false;}
++        let gap=a.body_radius_mm()+b.body_radius_mm();
++        let (p,q)=b.hunt.shared_corridor(); let (p,q)=(p*b.mm_per_u,q*b.mm_per_u);
++        let dist=|v| spider_core::geometry::point_segment_distance(v,p,q);
++        let swept=spider_core::biomechanics::segment_distance(Vec3::from_xy(from,0.0),Vec3::from_xy(goal,0.0),Vec3::from_xy(p,0.0),Vec3::from_xy(q,0.0));
++        dist(goal)>dist(from)+0.1 && swept>=gap.min(dist(from))-1e-7
++    }
++
++    fn escape_goal(&self, index: usize, peer: usize, cue: Cue) -> Option<Vec2> {
++        let a=&self.animals[index]; let from=a.center();
++        let away=(from-cue.position).normalized_or_zero();
++        let away=if away.len()>0.0 {away} else {Vec2::from_angle(a.hunt.frame().body.yaw+std::f64::consts::PI)};
++        for length in [2.0,1.25,0.65,0.30] {
++            for degrees in [0.0_f64,40.0,-40.0,75.0,-75.0,100.0,-100.0] {
++                let goal=from+away.rotate(degrees.to_radians())*(length*a.body_mm());
++                if goal.dist(cue.position)>from.dist(cue.position)+0.1 && self.escape_route_clear(index,peer,goal) {return Some(goal);}
++            }
++        }
++        None
++    }
++
++    /// Update both intentions from the pre-action poses. No actor observes the
++    /// other actor's newly selected intention until the next world tick.
++    fn social_plan(&mut self) -> Result<(), String> {
++        let count = self.animals.len();
++        let mut planned = Vec::with_capacity(count);
++        for index in 0..count {
++            let a = &self.animals[index];
++            let peer = 1-index;
++            let b = &self.animals[peer];
++            let mut state = a.social;
++            if a.vitality.death.is_some() { state.mode = Mode::None; planned.push(state); continue; }
++            if a.hunt.social_airborne() { planned.push(state); continue; }
++            if b.vitality.death == Some(crate::procedural_life::Death::Predation)
++                && state.mode == Mode::Feed && !b.carcass_consumed && self.tick-state.since < 2880 {
++                planned.push(state); continue;
++            }
++            if !a.hunt.social_available() { planned.push(state); continue; }
++            if let Some(cue) = self.peer_cue(index,peer) { state.cue = Some(cue); }
++            let cue = state.cue.filter(|c| !b.carcass_consumed && self.tick.saturating_sub(c.seen) <= 240);
++            let mut mode = Mode::None;
++            let mut goal = None;
++            if let Some(cue) = cue.filter(|_| !b.carcass_consumed) {
++                let n = a.hunt.needs();
++                let gap_bl = ((a.center().dist(cue.position)-a.body_radius_mm()-b.body_radius_mm())/a.body_mm()).max(0.0);
++                let escape = if gap_bl < 2.2 || cue.airborne || state.mode != Mode::None { self.escape_goal(index,peer,cue) } else {None};
++                // A frontal display is only a threat when actually perceived.
++                let threatened = cue.channel == Channel::Visual && cue.facing == Some(true)
++                    && matches!(b.social.mode,Mode::Threat|Mode::Strike);
++                mode = social::decide(Assessment {species:a.species,hunger:n.hunger,energy:n.energy,
++                    fatigue:n.fatigue,fear:n.fear,cue,gap_bl,threatened,escape_available:escape.is_some()});
++                if b.vitality.death.is_some() {
++                    mode = if gap_bl < 0.72 {if escape.is_some() {Mode::Evade} else {Mode::Threat}} else {Mode::None};
++                }
++                if matches!(state.mode,Mode::Evade|Mode::Threat) && self.tick < state.until
++                    && gap_bl < 1.5 { mode = if escape.is_some() {Mode::Evade} else {Mode::Threat}; }
++                // The collision guard uses true geometry only for safety. It
++                // must not select an unseen prey, but does trigger a retreat.
++                if (cue.channel == Channel::Contact && gap_bl < 0.35)
++                    || (mode == Mode::None && a.center().dist(b.center()) < a.body_radius_mm()+b.body_radius_mm()+1.0) {
++                    mode = if escape.is_some() {Mode::Evade} else {Mode::Threat};
++                }
++                if mode == Mode::Evade {
++                    goal = state.goal.filter(|g| state.mode == Mode::Evade
++                        && a.center().dist(*g) > 1.0
++                        && g.dist(cue.position) > a.center().dist(cue.position)+0.1
++                        && self.escape_route_clear(index,peer,*g))
++                        .or(escape);
++                }
++                if matches!(mode,Mode::Stalk|Mode::Ambush)
++                    && gap_bl < 0.16 { mode = Mode::Strike; }
++                // Keep a strike briefly while sensory evidence is still valid;
++                // frontal reactions and flight can still abort it immediately.
++                if state.mode == Mode::Strike && matches!(mode,Mode::Stalk|Mode::Ambush) && gap_bl < 0.4 {mode=Mode::Strike;}
++                if state.mode == Mode::Strike && self.tick-state.since > 480 && self.tick > state.next_bite+240 {
++                    mode=if escape.is_some(){Mode::Evade}else{Mode::Threat};
++                    goal=escape;
++                }
++            }
++            if mode != state.mode {
++                if !matches!(state.mode,Mode::Stalk|Mode::Ambush|Mode::Strike)
++                    || !matches!(mode,Mode::Stalk|Mode::Ambush|Mode::Strike) { state.jumped=false; }
++                state.since=self.tick;
++                state.until=self.tick+180;
++            }
++            state.mode=mode;
++            state.goal=goal;
++            state.cue=cue;
++            planned.push(state);
++        }
++        for (index, next) in planned.into_iter().enumerate() {
++            let old=self.animals[index].social.mode;
++            if next.mode != old {
++                if old == Mode::None && next.mode != Mode::None { self.totals.encounters+=1; }
++                if next.mode == Mode::Evade {self.totals.evades+=1;}
++                if next.mode == Mode::Threat {self.totals.displays+=1;}
++                if matches!(next.mode,Mode::Stalk|Mode::Ambush|Mode::Strike) && !matches!(old,Mode::Stalk|Mode::Ambush|Mode::Strike) {self.totals.peer_attacks+=1;}
++                if next.mode != Mode::None && old == Mode::None {
++                    self.release(index);
++                    self.animals[index].hunt.social_begin(if matches!(next.mode,Mode::Evade|Mode::Threat) {0.28} else {0.0})?;
++                }
++            }
++            self.animals[index].social=next;
++        }
++        Ok(())
++    }
++
++    /// A geometric contact point on the other animal's body, not its center.
++    /// The ellipsoid radial projection is a reduced surface approximation.
++    fn contact_surface(&self, index: usize, peer: usize) -> Vec3 {
++        let a=&self.animals[index]; let b=&self.animals[peer];
++        let body=b.hunt.frame().body; let rig=b.hunt.motor().rig();
++        let from=a.center(); let s=b.mm_per_u;
++        [rig.prosoma,rig.abdomen].into_iter().map(|e| {
++            let center=body.transform(e.center)*s;
++            let d=(from-center.xy()).normalized_or_zero().rotate(-body.yaw);
++            let d=if d.len()>1e-9 {d} else {Vec2::new(1.0,0.0)};
++            let radius=((d.x/(e.radii.x*s)).powi(2)+(d.y/(e.radii.y*s)).powi(2)).sqrt().recip();
++            let p=center.xy()+d.rotate(body.yaw)*radius;
++            Vec3::from_xy(p,center.z)
++        }).min_by(|p,q| p.xy().dist(from).total_cmp(&q.xy().dist(from))).unwrap_or(Vec3::from_xy(b.center(),0.0))
++    }
++
++    fn social_motion(&mut self,index:usize) -> Result<(),String> {
++        let peer=1-index;
++        let a=&self.animals[index]; let b=&self.animals[peer];
++        let s=a.mm_per_u; let body=a.hunt.frame().body;
++        let mode=a.social.mode;
++        let cue=if mode==Mode::Feed {b.center()} else {a.social.cue.map_or(b.center(),|c| c.position)};
++        let from=a.center(); let toward=(cue-from).normalized_or_zero();
++        let profile=a.hunt.motor().profile();
++        let gap=a.body_radius_mm()+b.body_radius_mm();
++        let distance=from.dist(cue);
++        let health=a.vitality.health;
++        let max_speed=profile.max_speed*(0.45+0.55*health);
++        let mut velocity=Vec2::ZERO; let mut facing=toward;
++        let mut jump=None; let mut contact=None;
++        let mut burst=false;
++        let since=self.tick-a.social.since;
++        match mode {
++            Mode::Evade => {
++                if let Some(goal)=a.social.goal {
++                    let dir=(goal-from).normalized_or_zero();
++                    if a.species==Species::Trochosa { facing=dir; burst=true; }
++                    let facing_error=Vec2::from_angle(body.yaw).dot(facing);
++                    velocity=dir*max_speed*if a.species==Species::Trochosa {if facing_error>0.55 {0.95} else {0.25}} else {0.72};
++                    if a.species==Species::Phidippus && !a.social.jumped && since<60
++                        && distance < gap+0.5*a.body_mm() && a.hunt.needs().energy>0.35 {
++                        let offset=dir*(goal.dist(from).min(a.body_mm())/s);
++                        if offset.len()>=0.35*a.hunt.motor().rig().body_length_u {
++                            jump=Some(offset); velocity=Vec2::ZERO;
++                        }
++                    }
++                }
++            }
++            Mode::Stalk|Mode::Ambush|Mode::Strike|Mode::Feed => {
++                if mode==Mode::Feed { facing=(b.center()-from).normalized_or_zero(); }
++                let remaining=(distance-gap-0.25).max(0.0);
++                let forward=Vec2::from_angle(body.yaw).dot(facing);
++                let speed=if a.species==Species::Phidippus {
++                    if mode==Mode::Stalk && since%84>=64 {0.0} else {0.22}
++                } else {burst=true;0.90};
++                if forward>0.80 { velocity=facing*max_speed*speed*(remaining/3.0).min(1.0); }
++                if a.species==Species::Phidippus && mode==Mode::Stalk && !a.social.jumped
++                    && (48..132).contains(&since) && forward>0.95 && remaining>0.45*a.body_mm() {
++                    jump=Some(facing*(remaining.min(1.8*a.body_mm())/s)); velocity=Vec2::ZERO;
++                }
++                if matches!(mode,Mode::Strike|Mode::Feed) && from.dist(b.center())<gap+1.8
++                    && forward>0.87 {
++                    // The true surface is used ONLY for a close physical
++                    // contact request, not target discovery or long-range aim.
++                    contact=Some(self.contact_surface(index,peer)*s.recip());
++                    velocity=Vec2::ZERO;
++                }
++            }
++            Mode::Threat|Mode::None => {}
++        }
++        if self.tick < a.social.gripped_until && mode==Mode::Evade {velocity=velocity*0.48; jump=None;}
++        let error=Vec2::from_angle(body.yaw).cross(facing).atan2(Vec2::from_angle(body.yaw).dot(facing));
++        let yaw_rate=if error.abs()<0.04 {0.0} else {(error*5.0).clamp(-profile.max_yaw,profile.max_yaw)};
++        let command=GroundCommand {velocity,yaw_rate};
++        let before=from;
++        let (touched,launched)=self.animals[index].hunt.social_tick(command,mode==Mode::Threat,contact,jump,burst)?;
++        let a=&mut self.animals[index];
++        a.distance_mm+=before.dist(a.center());
++        if launched {a.social.jumped=true; self.totals.peer_jumps+=1;}
++        // The physical result is applied after BOTH motors have been advanced.
++        // Record intent/contact now and revalidate against the new target pose.
++        a.social.touch=if touched {contact.map(|p|p*s)} else {None};
++        Ok(())
++    }
++
++    fn resolve_social(&mut self) -> Result<(),String> {
++        for index in 0..self.animals.len() {
++            let peer=1-index;
++            let a=&self.animals[index]; let b=&self.animals[peer];
++            if a.vitality.death.is_some() {continue;}
++            let Some(touch)=a.social.touch else {continue;};
++            if touch.dist(self.contact_surface(index,peer))>0.7 {continue;}
++            let mode=a.social.mode;
++            if mode==Mode::Strike && b.vitality.death.is_none()
++                && !matches!(b.hunt.phase(),HuntPhase::Flight|HuntPhase::Impulse)
++                && !b.hunt.social_airborne() {
++                let frontal=Vec2::from_angle(b.hunt.frame().body.yaw).dot((a.center()-b.center()).normalized_or_zero())>0.35;
++                if frontal && matches!(b.social.mode,Mode::Threat|Mode::Strike) {continue;}
++                // Reduced grasp/venom mechanics: contact is required on each
++                // damage tick. Defensive turns and escape can interrupt it.
++                if self.tick>=a.social.next_bite {
++                    self.animals[index].social.next_bite=self.tick+36;
++                    self.totals.peer_bites+=1;
++                    let victim=&mut self.animals[peer];
++                    victim.social.gripped_until=self.tick+48;
++                    victim.vitality.health=(victim.vitality.health-0.085).max(0.0);
++                    if victim.vitality.health==0.0 {
++                        victim.vitality.death=Some(crate::procedural_life::Death::Predation);
++                        victim.death_tick=Some(self.tick);
++                        victim.social.mode=Mode::None;
++                        self.totals.peer_kills+=1;
++                        self.release(peer);
++                        let predator=&mut self.animals[index];
++                        predator.social.mode=Mode::Feed;
++                        predator.social.since=self.tick;
++                        predator.social.feed=0.0;
++                    }
++                }
++            } else if mode==Mode::Feed && b.vitality.death==Some(crate::procedural_life::Death::Predation) && !b.carcass_consumed {
++                let predator=&mut self.animals[index];
++                let portion=DT/4.0;
++                let amount=portion.min(1.0-predator.social.feed);
++                predator.hunt.social_meal(amount)?;
++                predator.social.feed+=amount;
++                if predator.social.feed>=1.0-1e-9 {
++                    predator.peer_meals+=1;
++                    predator.social.mode=Mode::None;
++                    self.animals[peer].carcass_consumed=true;
++                    self.totals.peer_meals+=1;
++                }
++            }
++        }
++        Ok(())
++    }
++
+     fn animal_step(&mut self, index: usize) -> Result<(), String> {
+-        if self.animals[index].vitality.death.is_some() {
+-            return Ok(());
+-        }
++        if self.animals[index].vitality.death.is_some() { return Ok(()); }
+         self.sample(index)?;
+-        self.acquire(index);
++        let social = self.animals[index].social.mode != Mode::None || self.animals[index].hunt.social_airborne();
++        if !social {self.acquire(index);}
+         let scale = self.animals[index].mm_per_u;
+         // Both animals share collision avoidance, including a planned leap corridor.
+         let own_radius = self.animals[index].body_radius_mm();
+-        let peers = self
+-            .animals
+-            .iter()
+-            .enumerate()
+-            .filter(|(id, _)| *id != index)
++        let peers = self.animals.iter().enumerate().filter(|(id, other)| *id != index && !other.carcass_consumed)
+             .map(|(_, other)| {
+                 let gap = (own_radius + other.body_radius_mm()) / scale;
+                 if other.vitality.death.is_some() {
+@@ -453,27 +665,26 @@
+                     (p, p, gap)
+                 } else {
+                     let (p, q) = other.hunt.shared_corridor();
+-                    (
+-                        p * (other.mm_per_u / scale),
+-                        q * (other.mm_per_u / scale),
+-                        gap,
+-                    )
+-                }
+-            })
+-            .collect();
+-        let slot = self.animals[index]
+-            .target
+-            .and_then(|id| self.insects.iter().position(|i| i.id == id));
++                    (p * (other.mm_per_u / scale), q * (other.mm_per_u / scale), gap)
++                }
++            }).collect();
++        self.animals[index].hunt.shared_peers(peers);
++        if social {
++            self.social_motion(index)?;
++            let a=&mut self.animals[index];
++            a.vitality.advance(a.hunt.needs(), DT * SHARED_METABOLISM);
++            if a.vitality.death.is_some() {a.death_tick=Some(self.tick); self.release(index);}
++            return Ok(());
++        }
++        self.animals[index].social.touch=None;
++        let slot = self.animals[index].target.and_then(|id| self.insects.iter().position(|i| i.id == id));
+         let source = slot.map(|s| self.insects[s].prey.rescaled(scale.recip()));
+         let pulse = slot.and_then(|s| self.insects[s].pulse);
+         let a = &mut self.animals[index];
+         let before = a.center();
+-        a.hunt.shared_peers(peers);
+         a.hunt.shared_water(self.water_ready);
+         a.hunt.shared_target(source, pulse);
+-        a.hunt
+-            .step()
+-            .map_err(|e| format!("{} tick {}: {e}", a.species.id(), self.tick))?;
++        a.hunt.step().map_err(|e| format!("{} tick {}: {e}", a.species.id(), self.tick))?;
+         a.distance_mm += before.dist(a.center());
+         if let Some(ready) = a.hunt.shared_water_ready() {
+             if ready > self.water_ready + 1e-8 {
+@@ -490,15 +701,11 @@
+             if let Some(local) = a.hunt.prey().first() {
+                 let i = &mut self.insects[slot];
+                 let old = i.prey.state;
+-                if matches!(
+-                    local.state,
+-                    PreyState::Held | PreyState::Immobilized | PreyState::Consumed
+-                ) || !free(old) && local.state == PreyState::Escaped
++                if matches!(local.state, PreyState::Held | PreyState::Immobilized | PreyState::Consumed)
++                    || !free(old) && local.state == PreyState::Escaped
+                 {
+                     i.prey = local.rescaled(scale);
+-                    if free(old) && !free(local.state) {
+-                        self.totals.captures += 1;
+-                    }
++                    if free(old) && !free(local.state) { self.totals.captures += 1; }
+                     if old != PreyState::Escaped && local.state == PreyState::Escaped {
+                         self.totals.escapes += 1;
+                         release = true;
+@@ -516,91 +723,70 @@
+             release = true;
+         }
+         // Do not abandon a flight mid-air, even if its prey escapes.
+-        if (release
+-            && !matches!(
+-                a.hunt.phase(),
+-                HuntPhase::Prepare | HuntPhase::Impulse | HuntPhase::Flight | HuntPhase::Land
+-            ))
+-            || a.vitality.death.is_some()
+-        {
++        if (release && !matches!(
++            a.hunt.phase(), HuntPhase::Prepare | HuntPhase::Impulse | HuntPhase::Flight | HuntPhase::Land
++        )) || a.vitality.death.is_some() {
+             self.release(index);
+         }
+         Ok(())
+     }
+ 
+     pub fn step(&mut self) -> Result<(), String> {
+-        if self.tick >= MAX_TICKS {
+-            return Err("shared world replay checkpoint limit reached (3600 s)".into());
+-        }
++        if self.tick >= MAX_TICKS { return Err("shared world replay checkpoint limit reached (3600 s)".into()); }
+         self.tick += 1;
+         let interval = 12 * TICKS_PER_SECOND * u64::from(self.config.prey_spacing);
+-        if self.config.prey && self.tick.is_multiple_of(interval) {
+-            self.spawn()?;
+-        }
++        if self.config.prey && self.tick.is_multiple_of(interval) { self.spawn()?; }
+         self.move_insects();
++        self.social_plan()?;
+         // Rotate arbitration priority each tick; independent of call batching.
+         let count = self.animals.len();
+         let first = (self.tick % count as u64) as usize;
+         for offset in 0..count {
+             self.animal_step((first + offset) % count)?;
+         }
++        self.resolve_social()?;
+         self.insects.retain(|i| {
+             let carcass = i.owner.is_none() && i.prey.state == PreyState::Immobilized;
+-            if carcass {
+-                self.totals.carcasses += 1;
+-            }
++            if carcass { self.totals.carcasses += 1; }
+             !carcass && i.prey.state != PreyState::Consumed
+         });
+         self.validate()
+     }
+ 
+     pub fn advance_ticks(&mut self, ticks: u64) -> Result<(), String> {
+-        if ticks > MAX_TICKS - self.tick {
+-            return Err("shared world tick limit exceeded".into());
+-        }
+-        for _ in 0..ticks {
+-            self.step()?;
+-        }
++        if ticks > MAX_TICKS - self.tick { return Err("shared world tick limit exceeded".into()); }
++        for _ in 0..ticks { self.step()?; }
+         Ok(())
+     }
+ 
+     /// World invariants; a failed skill/geometry is never converted to food.
+     pub fn validate(&self) -> Result<(), String> {
+         if self.insects.len() > POPULATION_CAP
+-            || self.totals.spawned
+-                != self.insects.len() as u64 + self.totals.consumed + self.totals.carcasses
++            || self.totals.spawned != self.insects.len() as u64 + self.totals.consumed + self.totals.carcasses
+         {
+             return Err("population conservation failed".into());
+         }
++        if self.totals.peer_meals > self.totals.peer_kills
++            || self.totals.peer_kills != self.animals.iter().filter(|a| a.vitality.death==Some(crate::procedural_life::Death::Predation)).count() as u64
++            || self.totals.peer_meals != self.animals.iter().map(|a| a.peer_meals).sum::<u64>()
++            || self.animals.iter().any(|a| !(0.0..=1.0).contains(&a.vitality.health)) {
++            return Err("invalid social conservation".into());
++        }
+         for (index, a) in self.animals.iter().enumerate() {
+-            if !a.center().is_finite()
+-                || !a.hunt.frame().issues.is_empty()
++            if !a.center().is_finite() || !a.hunt.frame().issues.is_empty()
+                 || !self.arena.clear(a.center(), a.center(), 0.0)
+             {
+                 return Err(format!("invalid shared pose for {}", a.species.id()));
+             }
+-            if self
+-                .insects
+-                .iter()
+-                .filter(|i| i.owner == Some(index))
+-                .count()
+-                != usize::from(a.target.is_some())
+-                || a.target.is_some_and(|id| {
+-                    !self
+-                        .insects
+-                        .iter()
+-                        .any(|i| i.id == id && i.owner == Some(index))
+-                })
++            if self.insects.iter().filter(|i| i.owner == Some(index)).count() != usize::from(a.target.is_some())
++                || a.target.is_some_and(|id| !self.insects.iter().any(|i| i.id == id && i.owner == Some(index)))
+             {
+                 return Err("inconsistent target reservation".into());
+             }
+         }
+         for i in &self.insects {
+-            if !i.prey.position.is_finite()
+-                || i.prey.position.z < 0.0
+-                || !self
+-                    .arena
+-                    .clear(i.prey.position.xy(), i.prey.position.xy(), 0.0)
++            if !i.prey.position.is_finite() || i.prey.position.z < 0.0
++                || !self.arena.clear(i.prey.position.xy(), i.prey.position.xy(), 0.0)
+                 || !free(i.prey.state) && i.owner.is_none()
+             {
+                 return Err("invalid shared insect pose or ownership".into());
+@@ -608,7 +794,7 @@
+         }
+         for (i, a) in self.animals.iter().enumerate() {
+             for b in &self.animals[i + 1..] {
+-                if a.center().dist(b.center()) + 1e-6 < a.body_radius_mm() + b.body_radius_mm() {
++                if !a.carcass_consumed && !b.carcass_consumed && a.center().dist(b.center()) + 1e-6 < a.body_radius_mm() + b.body_radius_mm() {
+                     return Err("shared body clearance violated".into());
+                 }
+             }
+@@ -619,62 +805,31 @@
+     /// Fingerprint visible physical state, ecology, needs and learned outcomes.
+     /// Reconstruction additionally replays hidden motor/sense/RNG state.
+     pub fn fingerprint(&self) -> u64 {
+-        let mut text = format!(
+-            "{:?}|{}|{:?}|{}|{}|{:?}|{:?}",
+-            self.config,
+-            self.tick,
+-            self.totals,
+-            self.water_ready,
+-            self.next_id,
+-            self.rng,
+-            self.insects
+-        );
++        let mut text = format!("{:?}|{}|{:?}|{}|{}|{:?}|{:?}", self.config,
++            self.tick, self.totals, self.water_ready, self.next_id, self.rng, self.insects);
+         use std::fmt::Write as _;
+         for a in &self.animals {
+-            write!(
+-                &mut text,
+-                "|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}",
+-                a.species,
+-                a.target,
+-                a.cooldown,
+-                a.vitality,
+-                a.death_tick,
+-                a.hunt.needs(),
+-                a.hunt.brain().experience(),
+-                a.meals(),
+-                a.distance_mm,
+-                a.hunt.phase(),
+-                a.hunt.frame()
+-            )
+-            .expect("write to String");
+-        }
+-        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+-            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+-        })
++            write!(&mut text, "|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}",
++                a.species, a.target, a.cooldown, a.vitality, a.death_tick,
++                a.hunt.needs(), a.hunt.brain().experience(), a.meals(), a.distance_mm,
++                a.hunt.phase(), a.hunt.frame()).expect("write to String");
++            write!(&mut text,"|{:?}|{}|{}",a.social,a.peer_meals,a.carcass_consumed).expect("write social state");
++        }
++        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+     }
+ 
+     pub fn save(&self, path: &Path) -> Result<(), String> {
+         let data = ron::to_string(&Save {
+-            version: CHECKPOINT_VERSION,
+-            config: self.config,
+-            tick: self.tick,
++            version: CHECKPOINT_VERSION, config: self.config, tick: self.tick,
+             fingerprint: self.fingerprint(),
+-        })
+-        .map_err(|e| e.to_string())?;
++        }).map_err(|e| e.to_string())?;
+         let mut name = path.as_os_str().to_owned();
+         name.push(format!(".{}.tmp", std::process::id()));
+-        let mut file = fs::OpenOptions::new()
+-            .write(true)
+-            .create_new(true)
+-            .open(&name)
++        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&name)
+             .map_err(|e| e.to_string())?;
+-        let result = file
+-            .write_all(data.as_bytes())
+-            .and_then(|()| file.sync_all())
++        let result = file.write_all(data.as_bytes()).and_then(|()| file.sync_all())
+             .and_then(|()| fs::rename(&name, path));
+-        if result.is_err() {
+-            let _ = fs::remove_file(&name);
+-        }
++        if result.is_err() { let _ = fs::remove_file(&name); }
+         result.map_err(|e| e.to_string())
+     }
+ 
+@@ -692,3 +847,40 @@
+         Ok(world)
+     }
+ }
++
++#[cfg(test)]
++mod social_contact_tests {
++    use super::*;
++
++    // An immobile rear-facing target is ONLY a mechanical test fixture. No
++    // production encounter suppresses a living animal's perception or motor.
++    #[test]
++    fn real_anterior_contact_can_damage_and_feed_but_no_contact_cannot() {
++        let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
++        let mut w=SharedLife::new(&root,Config {encounter:Encounter::Jump,prey:false,water:false,..Config::default()}).unwrap();
++        let gap=w.animals[0].body_radius_mm()+w.animals[1].body_radius_mm();
++        let desired=w.animals[1].center()-Vec2::new(gap+0.08,0.0);
++        let shift=(desired-w.animals[0].center())*w.animals[0].mm_per_u.recip();
++        w.animals[0].hunt.social_test_shift(shift);
++        w.animals[0].social.mode=Mode::Strike;
++        w.resolve_social().unwrap();
++        assert_eq!(w.animals[1].vitality.health,1.0);
++        assert_eq!(w.totals.peer_bites,0);
++        let mut contacts=0;
++        for _ in 0..240*9 {
++            w.tick+=1;
++            let point=w.contact_surface(0,1);
++            let scale=w.animals[0].mm_per_u;
++            let (touch,_)=w.animals[0].hunt.social_tick(GroundCommand::default(),false,Some(point*scale.recip()),None,false).unwrap();
++            w.animals[0].social.touch=touch.then_some(point);
++            contacts+=u64::from(touch);
++            w.resolve_social().unwrap();
++            w.validate().unwrap();
++            if w.totals.peer_meals>0 {break;}
++        }
++        assert!(contacts>0,"no geometrically feasible contact at rear surface");
++        assert_eq!(w.totals.peer_kills,1,"contact did not produce predation");
++        assert_eq!(w.totals.peer_meals,1,"carcass not consumed by actual contact");
++        assert_eq!(w.totals.consumed,0,"peer meals must not modify insect accounting");
++    }
++}
+diff --git a/crates/spider-bridge/examples/procedural_world.rs b/crates/spider-bridge/examples/procedural_world.rs
+--- a/crates/spider-bridge/examples/procedural_world.rs
++++ b/crates/spider-bridge/examples/procedural_world.rs
+@@ -1,11 +1,8 @@
+ //! Run the integrated flat habitat, or resume an exact deterministic checkpoint.
+-use spider_bridge::shared_life::{Config, SharedLife, HEIGHT_MM, WIDTH_MM};
++use spider_bridge::shared_life::{Config, Encounter, SharedLife, HEIGHT_MM, WIDTH_MM};
+ use spider_core::vec3::Vec3;
+ use std::{
+-    env,
+-    fs::{self, File},
+-    io::{BufWriter, Write},
+-    path::{Path, PathBuf},
++    env, fs::{self, File}, io::{BufWriter, Write}, path::{Path, PathBuf},
+ };
+ 
+ fn point(out: &mut impl Write, p: Vec3) -> std::io::Result<()> {
+@@ -13,14 +10,8 @@
+ }
+ 
+ fn frame(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
+-    write!(
+-        out,
+-        "{{\"tick\":{},\"seconds\":{:.6},\"bounds\":[{},{}],\"water\":",
+-        world.tick(),
+-        world.elapsed(),
+-        WIDTH_MM,
+-        HEIGHT_MM
+-    )?;
++    write!(out, "{{\"tick\":{},\"seconds\":{:.6},\"bounds\":[{},{}],\"water\":",
++        world.tick(), world.elapsed(), WIDTH_MM, HEIGHT_MM)?;
+     if let Some(p) = world.water() {
+         write!(out, "[{},{},{}]", p.x, p.y, u8::from(world.water_ready()))?;
+     } else {
+@@ -28,20 +19,12 @@
+     }
+     write!(out, ",\"obstacles\":[")?;
+     for (i, rect) in world.arena().obstacles().iter().enumerate() {
+-        if i > 0 {
+-            write!(out, ",")?;
+-        }
+-        write!(
+-            out,
+-            "[{},{},{},{}]",
+-            rect.min.x, rect.min.y, rect.max.x, rect.max.y
+-        )?;
++        if i > 0 { write!(out, ",")?; }
++        write!(out, "[{},{},{},{}]", rect.min.x, rect.min.y, rect.max.x, rect.max.y)?;
+     }
+     write!(out, "],\"animals\":[")?;
+     for (index, a) in world.animals().iter().enumerate() {
+-        if index > 0 {
+-            write!(out, ",")?;
+-        }
++        if index > 0 { write!(out, ",")?; }
+         let hunt = a.hunt();
+         let pose = hunt.frame();
+         let rig = hunt.motor().rig();
+@@ -52,18 +35,16 @@
+             index, a.species().id(), hunt.phase(), a.body_mm(), v.health, n.hunger,
+             n.energy, n.fatigue, n.hydration, n.curiosity, n.fear, a.meals(),
+             a.distance_mm(), pose.body.yaw, v.death.is_some())?;
+-        if let Some(id) = a.target() {
+-            write!(out, "{id}")?;
+-        } else {
+-            write!(out, "null")?;
+-        }
++        if let Some(id) = a.target() { write!(out, "{id}")?; } else { write!(out, "null")?; }
++        write!(out, ",\"social\":\"{:?}\",\"peerMeals\":{},\"carcassConsumed\":{},\"cue\":", a.social_mode(), a.peer_meals(), a.carcass_consumed())?;
++        if let Some(cue) = a.social_cue() {
++            write!(out,"{{\"channel\":\"{:?}\",\"point\":[{:.4},{:.4}]}}",cue.channel,cue.position.x,cue.position.y)?;
++        } else {write!(out,"null")?;}
+         write!(out, ",\"center\":")?;
+         point(out, pose.body.origin * s)?;
+         write!(out, ",\"bodies\":[")?;
+         for (j, ellipse) in [rig.prosoma, rig.abdomen].into_iter().enumerate() {
+-            if j > 0 {
+-                write!(out, ",")?;
+-            }
++            if j > 0 { write!(out, ",")?; }
+             write!(out, "[")?;
+             point(out, pose.body.transform(ellipse.center) * s)?;
+             write!(out, ",")?;
+@@ -72,16 +53,12 @@
+         }
+         write!(out, "],\"legs\":[")?;
+         for (j, leg) in pose.legs.iter().enumerate() {
+-            if j > 0 {
+-                write!(out, ",")?;
+-            }
++            if j > 0 { write!(out, ",")?; }
+             write!(out, "{{\"stance\":{},\"joints\":", leg.stance)?;
+             if let Ok(geometry) = &leg.geometry {
+                 write!(out, "[")?;
+                 for (k, joint) in geometry.joints.iter().enumerate() {
+-                    if k > 0 {
+-                        write!(out, ",")?;
+-                    }
++                    if k > 0 { write!(out, ",")?; }
+                     point(out, *joint * s)?;
+                 }
+                 write!(out, "]")?;
+@@ -94,24 +71,18 @@
+     }
+     write!(out, "],\"insects\":[")?;
+     for (i, insect) in world.insects().iter().enumerate() {
+-        if i > 0 {
+-            write!(out, ",")?;
+-        }
++        if i > 0 { write!(out, ",")?; }
+         let p = &insect.prey;
+         write!(out, "{{\"id\":{},\"kind\":\"{}\",\"state\":\"{:?}\",\"radius\":{},\"heading\":{:.6},\"position\":",
+             insect.id, p.kind.id(), p.state, p.radius(), p.heading())?;
+         point(out, p.position)?;
+         write!(out, ",\"owner\":")?;
+-        if let Some(id) = insect.owner {
+-            write!(out, "{id}")?;
+-        } else {
+-            write!(out, "null")?;
+-        }
++        if let Some(id) = insect.owner { write!(out, "{id}")?; } else { write!(out, "null")?; }
+         write!(out, "}}")?;
+     }
+     let t = world.totals();
+-    writeln!(out, "],\"totals\":{{\"spawned\":{},\"captures\":{},\"escapes\":{},\"consumed\":{},\"carcasses\":{},\"attempts\":{},\"drinks\":{}}}}}",
+-        t.spawned,t.captures,t.escapes,t.consumed,t.carcasses,t.attempts,t.drinks)
++    writeln!(out, "],\"totals\":{{\"spawned\":{},\"captures\":{},\"escapes\":{},\"consumed\":{},\"carcasses\":{},\"attempts\":{},\"drinks\":{},\"encounters\":{},\"evades\":{},\"displays\":{},\"peerAttacks\":{},\"peerJumps\":{},\"peerBites\":{},\"peerKills\":{},\"peerMeals\":{}}}}}",
++        t.spawned,t.captures,t.escapes,t.consumed,t.carcasses,t.attempts,t.drinks,t.encounters,t.evades,t.displays,t.peer_attacks,t.peer_jumps,t.peer_bites,t.peer_kills,t.peer_meals)
+ }
+ 
+ fn report(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
+@@ -119,10 +90,10 @@
+     for a in world.animals() {
+         let n = a.hunt().needs();
+         let v = a.vitality();
+-        writeln!(out, "{:.3}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.3}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}",
++        writeln!(out, "{:.3}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.3}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+             world.elapsed(), a.species().id(), v.health, n.hunger, n.energy, n.fatigue,
+             n.hydration, a.meals(), a.distance_mm(), v.death, world.insects().len(),
+-            t.spawned, t.captures, t.escapes, t.consumed, t.carcasses, t.attempts, t.drinks, a.hunt().phase())?;
++            t.spawned, t.captures, t.escapes, t.consumed, t.carcasses, t.attempts, t.drinks, a.hunt().phase(),a.social_mode(),a.peer_meals(),t.encounters,t.evades,t.displays,t.peer_attacks,t.peer_jumps,t.peer_bites,t.peer_kills,t.peer_meals)?;
+     }
+     Ok(())
+ }
+@@ -130,11 +101,9 @@
+ fn main() -> Result<(), Box<dyn std::error::Error>> {
+     let mut args = env::args().skip(1);
+     let output = PathBuf::from(args.next().ok_or(
+-        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay]")?);
++        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay] [--encounter face|jump|wolf|corner]")?);
+     let seconds = args.next().ok_or("missing seconds")?.parse::<u64>()?;
+-    if !(1..=3600).contains(&seconds) {
+-        return Err("seconds must be 1–3600".into());
+-    }
++    if !(1..=3600).contains(&seconds) { return Err("seconds must be 1–3600".into()); }
+     let mut config = Config::default();
+     let mut configured = false;
+     let mut resume = None;
+@@ -142,31 +111,23 @@
+     while let Some(arg) = args.next() {
+         match arg.as_str() {
+             "--replay" => replay = true,
+-            "--seed" => {
+-                config.seed = args.next().ok_or("missing seed")?.parse()?;
+-                configured = true;
++            "--encounter" => {
++                config.encounter = match args.next().as_deref() {
++                    Some("face")=>Encounter::Face,Some("jump")=>Encounter::Jump,
++                    Some("wolf")=>Encounter::Wolf,Some("corner")=>Encounter::Corner,
++                    _=>return Err("unknown encounter fixture".into()),
++                };
++                configured=true;
+             }
+-            "--no-prey" => {
+-                config.prey = false;
+-                configured = true;
+-            }
+-            "--no-water" => {
+-                config.water = false;
+-                configured = true;
+-            }
+-            "--prey-spacing" => {
+-                config.prey_spacing = args.next().ok_or("missing spacing")?.parse()?;
+-                configured = true;
+-            }
+-            "--resume" if resume.is_none() => {
+-                resume = Some(PathBuf::from(args.next().ok_or("missing checkpoint")?));
+-            }
++            "--seed" => { config.seed = args.next().ok_or("missing seed")?.parse()?; configured = true; }
++            "--no-prey" => { config.prey = false; configured = true; }
++            "--no-water" => { config.water = false; configured = true; }
++            "--prey-spacing" => { config.prey_spacing = args.next().ok_or("missing spacing")?.parse()?; configured = true; }
++            "--resume" if resume.is_none() => { resume = Some(PathBuf::from(args.next().ok_or("missing checkpoint")?)); }
+             _ => return Err(format!("unknown option {arg}").into()),
+         }
+     }
+-    if configured && resume.is_some() {
+-        return Err("resume uses saved configuration".into());
+-    }
++    if configured && resume.is_some() { return Err("resume uses saved configuration".into()); }
+     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+     let mut world = if let Some(path) = resume {
+         SharedLife::load(&root, &path)?
+@@ -175,40 +136,20 @@
+     };
+     fs::create_dir_all(&output)?;
+     let mut timeline = BufWriter::new(File::create(output.join("survival.tsv"))?);
+-    writeln!(timeline, "seconds\tspecies\thealth\thunger\tenergy\tfatigue\thydration\tmeals\tdistance_mm\tdeath\tpopulation\tspawned\tcaptures\tescapes\tconsumed\tcarcasses\tattempts\tdrinks\tphase")?;
+-    let mut trace = if replay {
+-        Some(BufWriter::new(File::create(output.join("world.jsonl"))?))
+-    } else {
+-        None
+-    };
++    writeln!(timeline, "seconds\tspecies\thealth\thunger\tenergy\tfatigue\thydration\tmeals\tdistance_mm\tdeath\tpopulation\tspawned\tcaptures\tescapes\tconsumed\tcarcasses\tattempts\tdrinks\tphase\tsocial\tpeer_meals_individual\tencounters\tevades\tdisplays\tpeer_attacks\tpeer_jumps\tpeer_bites\tpeer_kills\tpeer_meals")?;
++    let mut trace = if replay { Some(BufWriter::new(File::create(output.join("world.jsonl"))?)) } else { None };
+     let stride = if replay { 4 } else { 240 };
+     report(&mut timeline, &world)?;
+-    if let Some(out) = &mut trace {
+-        frame(out, &world)?;
+-    }
++    if let Some(out) = &mut trace { frame(out, &world)?; }
+     for offset in 1..=seconds * 240 / stride {
+         world.advance_ticks(stride)?;
+-        if let Some(out) = &mut trace {
+-            frame(out, &world)?;
+-        }
+-        if (offset * stride).is_multiple_of(240) {
+-            report(&mut timeline, &world)?;
+-        }
++        if let Some(out) = &mut trace { frame(out, &world)?; }
++        if (offset * stride).is_multiple_of(240) { report(&mut timeline, &world)?; }
+     }
+     timeline.flush()?;
+-    if let Some(out) = &mut trace {
+-        out.flush()?;
+-    }
++    if let Some(out) = &mut trace { out.flush()?; }
+     world.save(&output.join("world.ron"))?;
+-    fs::write(
+-        output.join("fingerprint.txt"),
+-        format!("{:016x}\n", world.fingerprint()),
+-    )?;
+-    println!(
+-        "seed={} seconds={:.3} {:?}",
+-        world.config().seed,
+-        world.elapsed(),
+-        world.totals()
+-    );
++    fs::write(output.join("fingerprint.txt"), format!("{:016x}\n", world.fingerprint()))?;
++    println!("seed={} seconds={:.3} {:?}", world.config().seed, world.elapsed(), world.totals());
+     Ok(())
+ }
+diff --git a/tools/shared_world_viewer.py b/tools/shared_world_viewer.py
+--- a/tools/shared_world_viewer.py
++++ b/tools/shared_world_viewer.py
+@@ -31,6 +31,7 @@
+ $('play').onclick=()=>{if(cursor>=data.length-1)cursor=0;playing=!playing;$('play').textContent=playing?'Pausar':'Reproduzir';last=null};
+ $('seek').oninput=()=>{cursor=Number($('seek').value);playing=false;$('play').textContent='Reproduzir';last=null};
+ const names={phidippus_regius:'Phidippus',trochosa_ruricola:'Trochosa'}, colors=['#314c62','#75513b'];
++const socialNames={None:'',Evade:'evadir',Threat:'defesa',Stalk:'espreitar',Ambush:'emboscar',Strike:'agarrar',Feed:'alimentar-se da aranha'};
+ const preyColors={ant:'#604030',fly:'#446d74',cricket:'#65783b',caterpillar:'#9e8131'};
+ const mix=(a,b,t)=>a+(b-a)*t, vec=(a,b,t)=>a.map((v,i)=>mix(v,b[i],t));
+ const angle=(a,b,t)=>a+Math.atan2(Math.sin(b-a),Math.cos(b-a))*t;
+@@ -62,14 +63,16 @@
+     if(diag){ctx.fillStyle='#374151';ctx.font='1.8px system-ui';ctx.fillText(`${p.id} ${p.state} z=${z.toFixed(1)}`,x+1,y-1)}
+   }
+   for(const a of f.animals){
++    if(a.carcassConsumed)continue;
+     const color=colors[a.id%colors.length];ctx.globalAlpha=a.dead?.4:1;
++    if(diag && a.cue && a.social && a.social!=='None'){ctx.strokeStyle='#98612a';ctx.lineWidth=.25;ctx.setLineDash([1,1]);ctx.beginPath();ctx.moveTo(a.center[0],a.center[1]);ctx.lineTo(...a.cue.point);ctx.stroke();ctx.setLineDash([]);}
+     for(const l of a.legs){
+       if(!l.joints)continue;ctx.strokeStyle=diag?(l.stance?'#24734c':'#bf7d20'):color;ctx.lineWidth=.46;ctx.beginPath();
+       for(let j=0;j<l.joints.length;j++){const p=l.joints[j],y=p[1]-p[2]*.12;j?ctx.lineTo(p[0],y):ctx.moveTo(p[0],y)}ctx.stroke();
+       if(diag){const p=l.joints.at(-1);ctx.fillStyle=ctx.strokeStyle;ctx.beginPath();ctx.arc(p[0],p[1],.3,0,Math.PI*2);ctx.fill()}
+     }
+     for(const [center,r] of a.bodies){ctx.fillStyle=color;ctx.beginPath();ctx.ellipse(center[0],center[1]-center[2]*.12,r[0],r[1],a.yaw,0,Math.PI*2);ctx.fill()}
+-    if(diag){ctx.fillStyle=color;ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} ${a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
++    if(diag){ctx.fillStyle=color;ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} ${socialNames[a.social]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
+     ctx.globalAlpha=1;
+   }
+   ctx.fillStyle='#555';ctx.font='2px system-ui';ctx.fillText('10 mm',-f.bounds[0]/2+3,f.bounds[1]/2-5);ctx.lineWidth=.4;ctx.beginPath();ctx.moveTo(-f.bounds[0]/2+3,f.bounds[1]/2-3);ctx.lineTo(-f.bounds[0]/2+13,f.bounds[1]/2-3);ctx.strokeStyle='#555';ctx.stroke();
+@@ -82,8 +85,8 @@
+   draw(f);
+   if(i!==previous){
+     $('seek').value=i;
+-    $('status').textContent=`${f.seconds.toFixed(2)} s · ${f.insects.length} insetos · ${f.totals.consumed} refeições · ${f.totals.drinks} bebidas`;
+-    $('animals').textContent=f.animals.map(a=>`${names[a.species]}: ${a.dead?'morta':a.phase} · fome ${(a.hunger*100).toFixed(0)}% · energia ${(a.energy*100).toFixed(0)}% · água ${(a.hydration*100).toFixed(0)}% · saúde ${(a.health*100).toFixed(0)}% · ${a.meals} refeições`).join(' | ');
++    $('status').textContent=`${f.seconds.toFixed(2)} s · ${f.insects.length} insetos · ${f.totals.consumed} refeições · ${f.totals.drinks} bebidas · ${f.totals.encounters??0} encontros · ${f.totals.peerBites??0} contatos ofensivos`;
++    $('animals').textContent=f.animals.map(a=>`${names[a.species]}: ${a.dead?'morta':(socialNames[a.social]||a.phase)} · fome ${(a.hunger*100).toFixed(0)}% · energia ${(a.energy*100).toFixed(0)}% · água ${(a.hydration*100).toFixed(0)}% · saúde ${(a.health*100).toFixed(0)}% · ${a.meals} insetos · ${a.peerMeals??0} presas aranhas`).join(' | ');
+     previous=i;
+   }
+   requestAnimationFrame(loop);
+diff --git a/crates/spider-bridge/src/lib.rs b/crates/spider-bridge/src/lib.rs
+--- a/crates/spider-bridge/src/lib.rs
++++ b/crates/spider-bridge/src/lib.rs
+@@ -34,6 +34,7 @@
+ pub mod research_rig;
+ pub mod scale;
+ pub mod shared_life;
++pub mod social;
+ pub mod spatial_audit;
+ pub mod spatial_guard;
+ pub mod spatial_runtime;
+diff --git a/crates/spider-bridge/src/procedural_life.rs b/crates/spider-bridge/src/procedural_life.rs
+--- a/crates/spider-bridge/src/procedural_life.rs
++++ b/crates/spider-bridge/src/procedural_life.rs
+@@ -14,6 +14,7 @@
+     Dehydration,
+     Starvation,
+     Exhaustion,
++    Predation,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+diff --git a/crates/spider-bridge/src/procedural_hunt.rs b/crates/spider-bridge/src/procedural_hunt.rs
+--- a/crates/spider-bridge/src/procedural_hunt.rs
++++ b/crates/spider-bridge/src/procedural_hunt.rs
+@@ -64,6 +64,8 @@
+     visits: Vec<f64>,
+     goal: Option<usize>,
+     peers: Vec<(Vec2, Vec2, f64)>,
++    social_air: Option<f64>,
++    social_display: f64,
+ }
+ 
+ pub struct Hunt {
+@@ -555,6 +557,8 @@
+             visits: vec![-100.0; self.arena.interests().len()],
+             goal: None,
+             peers: Vec::new(),
++            social_air: None,
++            social_display: 0.0,
+         });
+         Ok(self)
+     }
+@@ -625,6 +629,167 @@
+         let before = spider_core::geometry::point_segment_distance(a, p, q);
+         let after = spider_core::geometry::point_segment_distance(b, p, q);
+         gap >= radius || (before < radius && after > before + 1e-9 && gap >= before - 1e-8)
++    }
++
++    /// Social skills use the same gait, IK and leap trajectory as insect hunting.
++    pub(crate) fn social_available(&self) -> bool {
++        self.shared.as_ref().is_some_and(|s| s.social_air.is_some())
++            || (self.leap.is_none() && !matches!(self.phase, HuntPhase::Prepare | HuntPhase::Impulse | HuntPhase::Flight | HuntPhase::Land | HuntPhase::Lunge))
++    }
++
++    pub(crate) fn social_airborne(&self) -> bool {
++        self.shared.as_ref().is_some_and(|s| s.social_air.is_some())
++    }
++
++    pub(crate) fn social_begin(&mut self, alarm: f64) -> Result<(), String> {
++        self.brain.finish(false, 0.0);
++        self.enter(HuntPhase::Observe);
++        self.physiology.alarm(alarm)?;
++        if let Some(s) = &mut self.shared {
++            if let Some(goal) = s.goal.take() {
++                s.visits[goal] = self.tick as f64 * self.motor.lab_tick_seconds();
++            }
++        }
++        self.travel_time = 0.0;
++        Ok(())
++    }
++
++    pub(crate) fn social_meal(&mut self, portion: f64) -> Result<(), String> {
++        self.physiology.meal(portion)
++    }
++
++    pub(crate) fn shared_initial_pose(&mut self, yaw: f64, hunger: f64) -> Result<(), String> {
++        self.motor.rotate_settled_ground(yaw);
++        self.frame = self.motor.frame().clone();
++        let mut needs = self.needs();
++        needs.hunger = hunger;
++        self.physiology.restore(needs)
++    }
++
++    /// Raise anterior legs or reach toward a real contact point. The other
++    /// feet are anchored. Reject a display if IK, clearance or support fails.
++    fn social_posture(&mut self, level: f64, contact: Option<Vec3>) -> bool {
++        if level <= 1e-4 || !self.settled() { return false; }
++        let rig = self.motor.rig();
++        let base = self.frame.clone();
++        let body = base.body;
++        let l = rig.body_length_u;
++        // If a two-leg reach conflicts with anatomy, try either leg singly.
++        // All nonparticipating feet remain on their actual support points.
++        for mask in [3_u8, 1, 2] {
++            let mut pose = base.clone();
++            for (leg, model) in pose.legs.iter_mut().zip(&rig.legs) {
++                let bit = if model.home.y < 0.0 { 1 } else { 2 };
++                if model.pair != 0 || mask & bit == 0 { continue; }
++                let target = if let Some(at) = contact {
++                    let side = model.home.y.signum();
++                    at + Vec3::from_xy(Vec2::new(0.0, side * 0.018 * l).rotate(body.yaw), 0.0)
++                } else {
++                    leg.target + Vec3::new(0.0, 0.0, 0.14 * l)
++                };
++                leg.target = leg.target + (target - leg.target) * level;
++                leg.stance = false;
++            }
++            let feet = pose.legs.iter().filter(|p| p.stance).map(|p| p.target.xy()).collect::<Vec<_>>();
++            let hull = spider_core::geometry::convex_hull(&feet);
++            let com = body.origin.xy() + rig.com.rotate(body.yaw);
++            if !spider_core::geometry::point_in_convex_polygon(com, &hull, 1e-8) { continue; }
++            let Ok(checked) = self.solve_posture(pose) else { continue; };
++            let touched = contact.is_some_and(|at| checked.legs.iter().zip(&rig.legs).any(|(leg, model)| {
++                model.pair == 0 && !leg.stance && leg.geometry.as_ref().is_ok_and(|g| g.joints[7].dist(at) <= 0.035 * l)
++            }));
++            self.frame = checked;
++            return touched;
++        }
++        false
++    }
++
++    /// One social tick; returns (contact verified, jump launched).
++    pub(crate) fn social_tick(&mut self, command: GroundCommand, display: bool,
++        contact: Option<Vec3>, jump: Option<Vec2>, burst: bool) -> Result<(bool, bool), String> {
++        let dt = self.motor.lab_tick_seconds();
++        self.tick += 1;
++        self.phase_time += dt;
++        self.events.clear();
++        let before = self.frame.body;
++        let mut launched = false;
++        let mut touched = false;
++        let air = self.shared.as_ref().and_then(|s| s.social_air);
++        if let Some(elapsed) = air {
++            let leap = self.leap.as_ref().ok_or("missing social jump")?;
++            let time = (elapsed + dt).min(leap.duration);
++            let progress = time / leap.duration;
++            let offset = leap.offset * progress;
++            let height = 0.5 * leap.gravity * time * (leap.duration - time);
++            let landed = progress >= 1.0;
++            // The rigid translated base is a conservative fallback if folding
++            // the legs is not feasible in this particular launch posture.
++            if self.leap_pose(offset, height, 0.0, (!landed).then_some(progress)).is_err() {
++                let mut frame = self.leap.as_ref().ok_or("missing social jump base")?.base.clone();
++                let delta = Vec3::from_xy(offset, height);
++                frame.body.origin = frame.body.origin + delta;
++                for leg in &mut frame.legs {
++                    leg.target = leg.target + delta;
++                    leg.stance = landed;
++                    if let Ok(g) = &mut leg.geometry { g.joints = g.joints.map(|p| p + delta); }
++                }
++                self.frame = frame;
++            }
++            if landed {
++                self.motor.translate_ground(offset);
++                self.frame = self.motor.frame().clone();
++                self.leap = None;
++                self.shared.as_mut().ok_or("missing social context")?.social_air = None;
++                self.enter(HuntPhase::Recover);
++            } else {
++                self.shared.as_mut().ok_or("missing social context")?.social_air = Some(time);
++            }
++        } else {
++            let may_jump = jump.filter(|offset| {
++                self.species == Species::Phidippus && self.settled()
++                    && offset.len() >= 0.35 * self.motor.rig().body_length_u
++                    && offset.len() <= 2.5 * self.motor.rig().body_length_u
++                    && self.leap_duration(offset.len()).is_some()
++                    && self.arena.clear(before.origin.xy(), before.origin.xy() + *offset, self.motor.rig().r_max)
++                    && Self::peers_clear(self.shared.as_ref().map_or(&[][..], |s| s.peers.as_slice()), before.origin.xy(), before.origin.xy() + *offset)
++            });
++            if let Some(offset) = may_jump {
++                self.leap = Some(Leap { base: self.motor.frame().clone(), offset,
++                    duration: self.leap_duration(offset.len()).ok_or("invalid social jump")?,
++                    gravity: self.motor.rig().units.mm_to_u(9806.65)? });
++                self.shared.as_mut().ok_or("missing social context")?.social_air = Some(0.0);
++                self.enter(HuntPhase::Flight);
++                launched = true;
++            } else {
++                if burst {
++                    let clearance = self.motor.rig().r_max;
++                    let arena = &self.arena;
++                    let peers = self.shared.as_ref().map_or(&[][..], |s| s.peers.as_slice());
++                    self.frame = self.motor.step_skill_in(command, LUNGE_ACCELERATION, |a, b| {
++                        arena.clear(a, b, clearance) && Self::peers_clear(peers, a, b)
++                    })?.clone();
++                } else { self.ground(command)?; }
++                self.enter(HuntPhase::Observe);
++                let level = {
++                    let s = self.shared.as_mut().ok_or("missing social context")?;
++                    let target = if display || contact.is_some() { 1.0 } else { 0.0 };
++                    s.social_display += (target - s.social_display) * (1.0 - (-dt / 0.055).exp());
++                    s.social_display
++                };
++                if display || contact.is_some() || level > 0.01 { touched = self.social_posture(level, contact); }
++            }
++        }
++        let effort = procedural_needs::effort(&self.motor, before, self.frame.body)
++            .max(if launched || air.is_some() { 0.5 } else if contact.is_some() || display { 0.12 } else { 0.0 });
++        self.physiology.advance(dt * SHARED_METABOLISM, effort, false)?;
++        self.frame.tick = self.tick;
++        Ok((touched, launched))
++    }
++
++    #[cfg(test)]
++    pub(crate) fn social_test_shift(&mut self, offset: Vec2) {
++        self.motor.translate_ground(offset);
++        self.frame=self.motor.frame().clone();
+     }
+ 
+     pub(crate) fn shared_water(&mut self, ready_at: f64) {
+diff --git a/crates/spider-bridge/src/procedural_gait.rs b/crates/spider-bridge/src/procedural_gait.rs
+--- a/crates/spider-bridge/src/procedural_gait.rs
++++ b/crates/spider-bridge/src/procedural_gait.rs
+@@ -288,6 +288,18 @@
+             if let Ok(geometry) = &mut leg.geometry {
+                 geometry.joints = geometry.joints.map(|joint| joint + translation);
+             }
++        }
++    }
++
++    /// Rigid transform for initialization of controlled encounter fixtures only.
++    pub(crate) fn rotate_settled_ground(&mut self, yaw: f64) {
++        let origin = self.frame.body.origin;
++        let delta = yaw - self.frame.body.yaw;
++        let rotate = |p: Vec3| origin + (p - origin).rotate(0.0, 0.0, delta);
++        self.frame.body.yaw = yaw;
++        for leg in &mut self.frame.legs {
++            leg.target = rotate(leg.target);
++            if let Ok(geometry) = &mut leg.geometry { geometry.joints = geometry.joints.map(rotate); }
+         }
+     }
+ 
+diff --git a/crates/spider-bridge/src/social.rs b/crates/spider-bridge/src/social.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/spider-bridge/src/social.rs
+@@ -0,0 +1,95 @@
++//! Reduced interspecific policy. No motor authority and no insect target IDs.
++use crate::procedural_gait::Species;
++use spider_core::Vec2;
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Mode {
++    #[default]
++    None,
++    Evade,
++    Threat,
++    Stalk,
++    Ambush,
++    Strike,
++    Feed,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Channel { Visual, Vibration, Contact }
++
++#[derive(Clone, Copy, Debug)]
++pub struct Cue {
++    pub position: Vec2,
++    pub channel: Channel,
++    pub size_ratio: Option<f64>,
++    /// Is the other animal facing us? Unknown for vibration/contact.
++    pub facing: Option<bool>,
++    pub airborne: bool,
++    pub seen: u64,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Assessment {
++    pub species: Species,
++    pub hunger: f64,
++    pub energy: f64,
++    pub fatigue: f64,
++    pub fear: f64,
++    pub cue: Cue,
++    pub gap_bl: f64,
++    pub threatened: bool,
++    pub escape_available: bool,
++}
++
++pub(crate) fn decide(a: Assessment) -> Mode {
++    let hungry = a.hunger >= 0.84 && a.energy > 0.32 && a.fatigue < 0.65 && a.fear < 0.65;
++    if a.gap_bl > (if hungry { 2.1 } else { 0.72 }) && !a.threatened && !a.cue.airborne { return Mode::None; }
++    if a.cue.airborne || a.threatened {
++        return if a.escape_available { Mode::Evade } else { Mode::Threat };
++    }
++    let favourable = a.cue.facing == Some(false)
++        && a.cue.size_ratio.is_some_and(|r| r <= 1.06);
++    if hungry {
++        match a.species {
++            Species::Phidippus if a.cue.channel == Channel::Visual && favourable => return Mode::Stalk,
++            Species::Trochosa if a.cue.channel == Channel::Vibration || favourable => return Mode::Ambush,
++            _ => {}
++        }
++    }
++    if a.escape_available { Mode::Evade } else { Mode::Threat }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn assessment(species: Species) -> Assessment {
++        Assessment { species, hunger: 0.55, energy: 0.8, fatigue: 0.1, fear: 0.0,
++            cue: Cue { position: Vec2::new(20.0, 0.0), channel: Channel::Visual,
++                size_ratio: Some(1.0), facing: Some(true), airborne: false, seen: 1 },
++            gap_bl: 0.5, threatened: false, escape_available: true }
++    }
++    #[test]
++    fn social_choices_are_contextual() {
++        for species in [Species::Phidippus, Species::Trochosa] {
++            let mut a = assessment(species);
++            assert_eq!(decide(a), Mode::Evade);
++            a.escape_available = false;
++            assert_eq!(decide(a), Mode::Threat);
++            a.escape_available = true;
++            a.hunger = 0.97;
++            assert_eq!(decide(a), Mode::Evade);
++            a.cue.facing = Some(false);
++            assert_eq!(decide(a), if species == Species::Phidippus {Mode::Stalk} else {Mode::Ambush});
++            a.threatened = true;
++            assert_eq!(decide(a), Mode::Evade);
++        }
++        let mut wolf = assessment(Species::Trochosa);
++        wolf.hunger = 0.95;
++        wolf.cue.channel = Channel::Vibration;
++        wolf.cue.facing = None;
++        wolf.cue.size_ratio = None;
++        assert_eq!(decide(wolf), Mode::Ambush);
++        wolf.cue.airborne = true;
++        assert_eq!(decide(wolf), Mode::Evade);
++    }
++}
+diff --git a/crates/spider-bridge/tests/social_interactions.rs b/crates/spider-bridge/tests/social_interactions.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/spider-bridge/tests/social_interactions.rs
+@@ -0,0 +1,73 @@
++use spider_bridge::{shared_life::{Config, Encounter, SharedLife}, social::Mode};
++use std::path::{Path, PathBuf};
++fn root() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("../..") }
++fn fixture(encounter: Encounter) -> SharedLife {
++    SharedLife::new(&root(), Config { encounter, prey: false, water: false, ..Config::default() }).unwrap()
++}
++
++#[test]
++fn face_to_face_evades_without_damage() {
++    let mut world=fixture(Encounter::Face);
++    let initial=world.animals()[0].center().dist(world.animals()[1].center());
++    let mut max_distance=initial;
++    for _ in 0..1440 {
++        world.step().unwrap();
++        max_distance=max_distance.max(world.animals()[0].center().dist(world.animals()[1].center()));
++    }
++    assert!(max_distance>initial+5.0,"failed to separate: {max_distance} from {initial}");
++    assert!(world.totals().evades>=2);
++    assert_eq!(world.totals().peer_bites,0);
++    assert_eq!(world.totals().peer_kills,0);
++    assert!(world.animals().iter().all(|a| a.vitality().health==1.0));
++}
++
++#[test]
++fn hungry_hunters_select_distinct_peer_skills() {
++    let mut jump=fixture(Encounter::Jump);
++    jump.step().unwrap();
++    assert_eq!(jump.animals()[0].social_mode(),Mode::Stalk);
++    let mut wolf=fixture(Encounter::Wolf);
++    wolf.step().unwrap();
++    assert_eq!(wolf.animals()[1].social_mode(),Mode::Ambush);
++    for w in [&mut jump,&mut wolf] {
++        w.advance_ticks(240*6).unwrap();
++        assert!(w.totals().peer_attacks>0);
++        assert_eq!(w.totals().consumed,0);
++        w.validate().unwrap();
++    }
++}
++
++#[test]
++fn cornered_spider_selects_defensive_display() {
++    let mut world=fixture(Encounter::Corner);
++    let mut displayed=false;
++    let mut raised=false;
++    for _ in 0..960 {
++        world.step().unwrap();
++        let a=&world.animals()[0];
++        if a.social_mode()==Mode::Threat {
++            displayed=true;
++            raised |= a.hunt().frame().legs.iter().zip(&a.hunt().motor().rig().legs)
++                .any(|(leg,model)| model.pair==0 && !leg.stance && leg.target.z>0.5);
++        }
++    }
++    assert!(displayed,"no defensive choice at corner");
++    assert!(raised,"no checked anterior-leg elevation during defensive display");
++    assert_eq!(world.totals().peer_bites,0);
++}
++
++#[test]
++fn social_checkpoint_reconstructs_encounter() {
++    let mut world=fixture(Encounter::Jump);
++    world.advance_ticks(137).unwrap();
++    let path=std::env::temp_dir().join(format!("aranhapet-social-{}.ron",std::process::id()));
++    world.save(&path).unwrap();
++    let mut resumed=SharedLife::load(&root(),&path).unwrap();
++    std::fs::remove_file(path).unwrap();
++    assert_eq!(world.fingerprint(),resumed.fingerprint());
++    for _ in 0..4 {
++        world.advance_ticks(240).unwrap();
++        resumed.advance_ticks(240).unwrap();
++        assert_eq!(world.fingerprint(),resumed.fingerprint());
++    }
++}
+diff --git a/docs/NATURALIDADE_I31.md b/docs/NATURALIDADE_I31.md
+new file mode 100644
+--- /dev/null
++++ b/docs/NATURALIDADE_I31.md
+@@ -0,0 +1,13 @@
++# I3.1 — interações interespecíficas
++
++Base I3 aprovada sobre 4f3cc131. Phidippus e Trochosa não são mais somente obstáculos uma para a outra. A política distingue visão (posição aproximada, tamanho e orientação quando há detalhe), vibração (posição sem identidade/orientação precisa) e proximidade conservadora (reflexo de segurança, não sensor tátil calibrado). O estado social é atualizado antes dos motores, a partir das poses anteriores, e preserva memória curta e histerese.
++
++- Fome moderada: afastamento; Phidippus mantém a orientação para o outro, recua ou salta quando a trajetória permite; Trochosa gira e corre. Sem rota, tentativa de exibição defensiva com elevação do par anterior validada por IK e suporte.
++- Fome elevada: Phidippus pode espreitar com pausas e saltar em direção a um alvo percebido de costas, sem penetrar seu corpo; Trochosa pode investir sobre alvo favorável ou por vibração. A reação frontal/voo pode cancelar o ataque.
++- A mordida é uma abstração de dano por contato de pata anterior com superfície corporal aproximada. Não há dinâmica literal das quelíceras, veneno, luta corporal tridimensional, imobilização garantida nem salto dorsal sobreposto. Dano é progressivo e pode ser interrompido; um contato real pode causar redução breve da velocidade de fuga. A alimentação de uma aranha morta por predação exige contato e consome uma reserva única, contabilizada separadamente dos insetos.
++- Todas as constantes sociais são hipóteses de engenharia orientadas pela especificação do usuário, sem alegação de calibração biológica. O controlador é determinístico, sem resultados garantidos ou ajuste de fome para produzir mortes. Os cenários `--encounter` configuram apenas a condição inicial; as duas aranhas continuam autônomas.
++- O checkpoint I3.1 é versão 2. A versão 1 não pode ser reconstruída sob uma política nova; permanece utilizável com o código anterior. O método de replay e seu limite de tempo não mudaram.
++- O laboratório da viúva e os motores científicos ficam preservados. Sem skins, reprodução ou espécies novas.
++
++## Validação
++`bash tools/run_social_i31_checks.sh`. Testes unitários da decisão, contato mecânico isolado com alvo imóvel (somente teste), encontros autônomos, população, colisões corporais e retomada. Relatório de proximidade e duração do bloqueio mutuamente inconsciente. Não há obrigação de matar outra aranha em cenário livre. As métricas de predação são separadas das de alimentação por insetos; escassez pode incluir predação e não é um cenário sem qualquer alimento.
+diff --git a/tools/social_i31_report.py b/tools/social_i31_report.py
+new file mode 100644
+--- /dev/null
++++ b/tools/social_i31_report.py
+@@ -0,0 +1,50 @@
++#!/usr/bin/env python3
++import csv, json, math, sys
++from pathlib import Path
++root=Path(sys.argv[1])
++names=['seed45','seed913','seed2731','scarcity','resume','uninterrupted','face','jump','wolf','corner']
++records={}
++for name in names:
++    with (root/name/'survival.tsv').open() as f:
++        rows=list(csv.DictReader(f,delimiter='\t'))
++    records[name]={r['species']:r for r in rows}
++    if len(records[name])!=2: raise ValueError(f'{name}: incomplete world')
++with (root/'summary.tsv').open('w') as f:
++    fieldnames=['scenario',*next(iter(records['seed45'].values())).keys()]
++    out=csv.DictWriter(f,fieldnames=fieldnames,delimiter='\t');out.writeheader()
++    for name,group in records.items():
++        for r in group.values():out.writerow({'scenario':name,**r})
++for name,group in records.items():
++    a,b=group.values()
++    n=lambda r,k:int(r[k])
++    if n(a,'spawned')!=n(a,'population')+n(a,'consumed')+n(a,'carcasses'):raise ValueError(f'{name}: insect population')
++    if n(a,'consumed')!=n(a,'meals')+n(b,'meals'):raise ValueError(f'{name}: insect meals')
++    if n(a,'peer_meals')!=n(a,'peer_meals_individual')+n(b,'peer_meals_individual'):raise ValueError(f'{name}: social meals')
++    if n(a,'peer_meals')>n(a,'peer_kills') or n(a,'peer_kills')!=sum(r['death']=='Some(Predation)' for r in (a,b)):raise ValueError(f'{name}: social conservation')
++    if name in ['face','jump','wolf','corner','scarcity'] and (n(a,'spawned') or n(a,'consumed')):raise ValueError(f'{name}: fabricated insect food')
++for species in records['seed45']:
++    if sum(int(records[name][species]['meals']) for name in names[:3])<1:raise ValueError(f'{species}: no spontaneous insect feeding across seeds')
++    if not all(float(records[name][species]['distance_mm'])>1 for name in names[:3]):raise ValueError(f'{species}: motion stopped')
++if (root/'resume/fingerprint.txt').read_text()!=(root/'uninterrupted/fingerprint.txt').read_text():raise ValueError('checkpoint diverged')
++if not any(r['death']!='None' for r in records['scarcity'].values()):raise ValueError('scarcity failed to produce mortality')
++# Quantify the original symptom: mutual unawareness at the body guard.
++# A deliberate threat display or an actual strike is not a blind lock.
++with (root/'encounter_metrics.tsv').open('w') as f:
++    print('scenario\tmin_distance_mm\tmax_close_s\tmax_blind_lock_s\tmax_separation_mm\tevades\tdisplays\tpeer_attacks\tpeer_jumps\tpeer_bites',file=f)
++    for name in ['seed45','seed913','seed2731','face','jump','wolf','corner']:
++        frames=[json.loads(line) for line in (root/name/'world.jsonl').open()]
++        distances=[];close=blind=long_close=long_blind=0
++        previous=None
++        for frame in frames:
++            a,b=frame['animals'];p,q=a['center'],b['center'];d=math.dist(p[:2],q[:2]);distances.append(d)
++            live=not a['dead'] and not b['dead'];near=live and d<20
++            close=close+1 if near else 0;long_close=max(close,long_close)
++            stopped=previous is not None and all(math.dist(x['center'][:2],y['center'][:2])<0.005 for x,y in zip(frame['animals'],previous['animals']))
++            unaware=all(x.get('social','None')=='None' for x in (a,b))
++            blind=blind+1 if near and stopped and unaware else 0;long_blind=max(long_blind,blind);previous=frame
++        t=frames[-1]['totals'];print(f'{name}\t{min(distances):.3f}\t{long_close/60:.3f}\t{long_blind/60:.3f}\t{max(distances):.3f}\t{t["evades"]}\t{t["displays"]}\t{t["peerAttacks"]}\t{t["peerJumps"]}\t{t["peerBites"]}',file=f)
++        if name=='face' and (max(distances)<distances[0]+5 or t['peerBites']):raise ValueError('face encounter did not separate safely')
++        if name in ['jump','wolf'] and t['peerAttacks']==0:raise ValueError(f'{name}: no interspecific attack intent')
++        if name=='corner' and t['displays']==0:raise ValueError('corner encounter did not trigger defense')
++        if long_blind>120:raise ValueError(f'{name}: blind lock lasts over two seconds')
++print('Shared social world gates PASS')
+diff --git a/tools/run_social_i31_checks.sh b/tools/run_social_i31_checks.sh
+new file mode 100644
+--- /dev/null
++++ b/tools/run_social_i31_checks.sh
+@@ -0,0 +1,48 @@
++#!/usr/bin/env bash
++set -uo pipefail
++cd "$(dirname "$0")/.."
++out=${1:-out/naturalidade-i31}
++mkdir -p "$out"
++out=$(cd "$out" && pwd)
++logs="$out/logs"; mkdir -p "$logs"; : > "$out/status.tsv"
++{ git rev-parse HEAD; git status --short; rustc --version; cargo --version; } > "$out/provenance.txt" 2>&1
++run() {
++    local name=$1; shift
++    printf '\n=== %s ===\n' "$name"
++    "$@" > "$logs/$name.log" 2>&1
++    local result=$?
++    if (( result == 0 )); then printf '%s\tPASS\n' "$name" | tee -a "$out/status.tsv"
++    else printf '%s\tFAIL (%s)\n' "$name" "$result" | tee -a "$out/status.tsv"; tail -n 80 "$logs/$name.log"; fi
++}
++run fmt cargo fmt --all -- --check
++run clippy cargo clippy --locked --workspace --all-targets -- -D warnings
++run shared-tests cargo test --locked --release -p spider-bridge --test shared_life --test social_interactions
++run legacy-tests cargo test --locked --release -p spider-bridge --lib --test procedural_hunt --test procedural_gait --test procedural_web --test planar_web
++run build cargo build --locked --release -p spider-bridge --example procedural_world
++bin=target/release/examples/procedural_world
++if [[ -x "$bin" ]] && grep -q $'^build\tPASS$' "$out/status.tsv"; then
++    for seed in 45 913 2731; do run "seed$seed" "$bin" "$out/seed$seed" 120 --seed "$seed" --replay; done
++    run scarcity "$bin" "$out/scarcity" 900 --no-prey --no-water
++    run resume "$bin" "$out/resume" 15 --resume "$out/seed45/world.ron"
++    run uninterrupted "$bin" "$out/uninterrupted" 135 --seed 45
++    for case in face jump wolf corner; do
++        run "$case" "$bin" "$out/$case" 8 --no-prey --no-water --encounter "$case" --replay
++        if [[ -s "$out/$case/world.jsonl" ]]; then run "html-$case" python3 tools/shared_world_viewer.py "$out/$case/world.jsonl" "$out/$case.html"; fi
++    done
++    run html python3 tools/shared_world_viewer.py "$out/seed45/world.jsonl" "$out/world.html"
++    run report python3 tools/social_i31_report.py "$out"
++fi
++(
++    cd "$out" || exit 1
++    python3 - <<'PY'
++from pathlib import Path
++from zipfile import ZipFile, ZIP_DEFLATED
++name='aranhapet-naturalidade-i31-resultados.zip'
++with ZipFile(name,'w',ZIP_DEFLATED,compresslevel=5) as z:
++    for p in sorted(Path('.').rglob('*')):
++        if p.is_file() and p.name!=name and p.suffix!='.jsonl':z.write(p,p.as_posix())
++PY
++)
++cat "$out/status.tsv"
++printf '\nResultados: %s/aranhapet-naturalidade-i31-resultados.zip\n' "$out"
++if grep -q $'\tFAIL' "$out/status.tsv"; then exit 1; fi

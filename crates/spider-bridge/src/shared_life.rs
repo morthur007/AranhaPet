@@ -1,14 +1,15 @@
 //! I3: one authoritative physical arena, multiple independent hunters.
 //! Canonical rigs stay unchanged. All ecology positions are millimetres.
 use crate::{
-    procedural_gait::{Species, DT},
+    procedural_gait::{GroundCommand, Species, DT},
     procedural_hunt::{Hunt, HuntPhase, SHARED_METABOLISM},
     procedural_life::Vitality,
     procedural_senses,
+    social::{self, Assessment, Channel, Cue, Mode},
 };
 use serde::{Deserialize, Serialize};
 use spider_brain::senses::{GroundPulse, Observer, Perception, Visual};
-use spider_core::{rng::Pcg32, Vec2};
+use spider_core::{rng::Pcg32, vec3::Vec3, Vec2};
 use spider_eco::ground::{Event, Kind, Prey, PreyState};
 use spider_world::{arena::Arena, Rect};
 use std::{fs, io::Write, path::Path};
@@ -19,9 +20,19 @@ pub const ACTIVE_SPECIES: [Species; 2] = [Species::Phidippus, Species::Trochosa]
 const POPULATION_CAP: usize = 18;
 const START_POPULATION: usize = 10;
 const TICKS_PER_SECOND: u64 = 240;
-const CHECKPOINT_VERSION: u32 = 1;
+const CHECKPOINT_VERSION: u32 = 2;
 // Replay-based persistence is exact within this version, but bounded.
 const MAX_TICKS: u64 = 240 * 3600;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Encounter {
+    #[default]
+    Normal,
+    Face,
+    Jump,
+    Wolf,
+    Corner,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
@@ -29,6 +40,8 @@ pub struct Config {
     pub prey: bool,
     pub water: bool,
     pub prey_spacing: u8,
+    #[serde(default)]
+    pub encounter: Encounter,
 }
 
 impl Default for Config {
@@ -38,8 +51,23 @@ impl Default for Config {
             prey: true,
             water: true,
             prey_spacing: 1,
+            encounter: Encounter::Normal,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Social {
+    mode: Mode,
+    cue: Option<Cue>,
+    goal: Option<Vec2>,
+    since: u64,
+    until: u64,
+    jumped: bool,
+    touch: Option<Vec3>,
+    next_bite: u64,
+    gripped_until: u64,
+    feed: f64,
 }
 
 pub struct Animal {
@@ -52,6 +80,9 @@ pub struct Animal {
     vitality: Vitality,
     death_tick: Option<u64>,
     distance_mm: f64,
+    social: Social,
+    peer_meals: u64,
+    carcass_consumed: bool,
 }
 
 impl Animal {
@@ -88,6 +119,18 @@ impl Animal {
     pub fn distance_mm(&self) -> f64 {
         self.distance_mm
     }
+    pub fn social_mode(&self) -> Mode {
+        self.social.mode
+    }
+    pub fn social_cue(&self) -> Option<Cue> {
+        self.social.cue
+    }
+    pub fn peer_meals(&self) -> u64 {
+        self.peer_meals
+    }
+    pub fn carcass_consumed(&self) -> bool {
+        self.carcass_consumed
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +152,14 @@ pub struct Totals {
     pub carcasses: u64,
     pub attempts: u64,
     pub drinks: u64,
+    pub encounters: u64,
+    pub evades: u64,
+    pub displays: u64,
+    pub peer_attacks: u64,
+    pub peer_jumps: u64,
+    pub peer_bites: u64,
+    pub peer_kills: u64,
+    pub peer_meals: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -188,7 +239,7 @@ impl SharedLife {
             return Err("too few exploration locations".into());
         }
         let arena = Arena::new(base, obstacles.clone(), points.clone())?;
-        let mut animals = Vec::new();
+        let mut animals: Vec<Animal> = Vec::new();
         for (species, origin) in ACTIVE_SPECIES
             .into_iter()
             .zip([Vec2::new(-44.0, -13.0), Vec2::new(44.0, 22.0)])
@@ -196,6 +247,44 @@ impl SharedLife {
             let hunt = Hunt::load(root, species, Kind::Ant)?;
             let mm_per_u = hunt.motor().rig().units.mm_to_u(1.0)?.recip();
             let factor = mm_per_u.recip();
+            let first = species == Species::Phidippus;
+            let margin = hunt.motor().rig().r_max * mm_per_u;
+            let (origin, yaw, hunger) = match config.encounter {
+                Encounter::Normal => (origin, 0.0, 0.64),
+                Encounter::Face => (
+                    Vec2::new(if first { -12.0 } else { 12.0 }, 0.0),
+                    if first { 0.0 } else { std::f64::consts::PI },
+                    0.55,
+                ),
+                Encounter::Jump => (
+                    Vec2::new(if first { -14.0 } else { 14.0 }, 0.0),
+                    0.0,
+                    if first { 0.97 } else { 0.48 },
+                ),
+                Encounter::Wolf => (
+                    Vec2::new(if first { 14.0 } else { -14.0 }, 0.0),
+                    0.0,
+                    if first { 0.48 } else { 0.97 },
+                ),
+                Encounter::Corner if first => (
+                    Vec2::new(
+                        -WIDTH_MM / 2.0 + margin + 0.15,
+                        -HEIGHT_MM / 2.0 + margin + 0.15,
+                    ),
+                    std::f64::consts::FRAC_PI_4,
+                    0.55,
+                ),
+                Encounter::Corner => {
+                    let other = &animals[0];
+                    let distance =
+                        other.body_radius_mm() + hunt.motor().rig().body_extent * mm_per_u + 0.8;
+                    (
+                        other.center() + Vec2::from_angle(std::f64::consts::FRAC_PI_4) * distance,
+                        -3.0 * std::f64::consts::FRAC_PI_4,
+                        0.55,
+                    )
+                }
+            };
             let local = Arena::new(
                 scaled_rect(base, factor)?,
                 obstacles
@@ -204,7 +293,11 @@ impl SharedLife {
                     .collect::<Result<_, _>>()?,
                 points.iter().map(|&p| p * factor).collect(),
             )?;
-            let hunt = hunt.in_shared_world(local, origin * factor, water.map(|p| p * factor))?;
+            let mut hunt =
+                hunt.in_shared_world(local, origin * factor, water.map(|p| p * factor))?;
+            if config.encounter != Encounter::Normal {
+                hunt.shared_initial_pose(yaw, hunger)?;
+            }
             let body_mm = hunt.motor().rig().body_length_u * mm_per_u;
             animals.push(Animal {
                 species,
@@ -219,6 +312,9 @@ impl SharedLife {
                 },
                 death_tick: None,
                 distance_mm: 0.0,
+                social: Social::default(),
+                peer_meals: 0,
+                carcass_consumed: false,
             });
         }
         let mut world = Self {
@@ -287,7 +383,7 @@ impl SharedLife {
                 || self
                     .animals
                     .iter()
-                    .any(|a| a.center().dist(p) < 1.3 * a.body_mm())
+                    .any(|a| !a.carcass_consumed && a.center().dist(p) < 1.3 * a.body_mm())
                 || self
                     .insects
                     .iter()
@@ -432,12 +528,531 @@ impl SharedLife {
         a.hunt.shared_target(None, None);
     }
 
+    /// Perception of another spider is independent of the insect identity space.
+    /// Visual cues reveal approximate size/heading; vibrations reveal location
+    /// only. The near-field guard is a conservative contact/proximity proxy.
+    fn peer_cue(&self, index: usize, peer: usize) -> Option<Cue> {
+        let a = &self.animals[index];
+        let b = &self.animals[peer];
+        if b.carcass_consumed {
+            return None;
+        }
+        let delta = b.center() - a.center();
+        let l = a.body_mm();
+        let distance = delta.len();
+        let heading = Vec2::from_angle(a.hunt.frame().body.yaw);
+        let bearing = heading.cross(delta).atan2(heading.dot(delta)).abs();
+        let (range, half_angle, detail) = match a.species {
+            Species::Phidippus => (5.5, 150.0_f64, 3.4),
+            Species::Trochosa => (4.8, 112.0_f64, 2.6),
+            _ => (1.4, 91.0_f64, 0.75),
+        };
+        let visible = distance <= range * l
+            && bearing <= half_angle.to_radians()
+            && self.arena.clear(a.center(), b.center(), 0.0);
+        let airborne = matches!(b.hunt.phase(), HuntPhase::Flight) || b.hunt.social_airborne();
+        let speed = b.hunt.motor().actual().velocity.len() * b.mm_per_u;
+        let near = distance <= a.body_radius_mm() + b.body_radius_mm() + 0.24 * l;
+        let (channel, cell, size_ratio, facing) = if visible {
+            let detailed = distance <= detail * l && bearing <= 0.8;
+            let facing = Vec2::from_angle(b.hunt.frame().body.yaw).dot(-delta.normalized_or_zero());
+            (
+                Channel::Visual,
+                if detailed { 0.035 * l } else { 0.16 * l },
+                detailed.then_some((b.body_mm() / l * 20.0).round() / 20.0),
+                detailed.then_some(facing > 0.20),
+            )
+        } else if a.species == Species::Trochosa
+            && !airborne
+            && speed > 0.3
+            && distance < 3.6 * l
+            && self.arena.clear(a.center(), b.center(), 0.0)
+        {
+            (Channel::Vibration, 0.40 * l, None, None)
+        } else if near {
+            (Channel::Contact, 0.18 * l, None, None)
+        } else {
+            return None;
+        };
+        let position = Vec2::new(
+            (b.center().x / cell).round() * cell,
+            (b.center().y / cell).round() * cell,
+        );
+        Some(Cue {
+            position,
+            channel,
+            size_ratio,
+            facing,
+            airborne: visible && airborne,
+            seen: self.tick,
+        })
+    }
+
+    fn escape_route_clear(&self, index: usize, peer: usize, goal: Vec2) -> bool {
+        let a = &self.animals[index];
+        let b = &self.animals[peer];
+        let from = a.center();
+        let margin = a.hunt.motor().rig().r_max * a.mm_per_u;
+        if !self.arena.clear(from, goal, margin) {
+            return false;
+        }
+        let gap = a.body_radius_mm() + b.body_radius_mm();
+        let (p, q) = b.hunt.shared_corridor();
+        let (p, q) = (p * b.mm_per_u, q * b.mm_per_u);
+        let dist = |v| spider_core::geometry::point_segment_distance(v, p, q);
+        let swept = spider_core::biomechanics::segment_distance(
+            Vec3::from_xy(from, 0.0),
+            Vec3::from_xy(goal, 0.0),
+            Vec3::from_xy(p, 0.0),
+            Vec3::from_xy(q, 0.0),
+        );
+        dist(goal) > dist(from) + 0.1 && swept >= gap.min(dist(from)) - 1e-7
+    }
+
+    fn escape_goal(&self, index: usize, peer: usize, cue: Cue) -> Option<Vec2> {
+        let a = &self.animals[index];
+        let from = a.center();
+        let away = (from - cue.position).normalized_or_zero();
+        let away = if away.len() > 0.0 {
+            away
+        } else {
+            Vec2::from_angle(a.hunt.frame().body.yaw + std::f64::consts::PI)
+        };
+        for length in [2.0, 1.25, 0.65, 0.30] {
+            for degrees in [0.0_f64, 40.0, -40.0, 75.0, -75.0, 100.0, -100.0] {
+                let goal = from + away.rotate(degrees.to_radians()) * (length * a.body_mm());
+                if goal.dist(cue.position) > from.dist(cue.position) + 0.1
+                    && self.escape_route_clear(index, peer, goal)
+                {
+                    return Some(goal);
+                }
+            }
+        }
+        None
+    }
+
+    /// Update both intentions from the pre-action poses. No actor observes the
+    /// other actor's newly selected intention until the next world tick.
+    fn social_plan(&mut self) -> Result<(), String> {
+        let count = self.animals.len();
+        let mut planned = Vec::with_capacity(count);
+        for index in 0..count {
+            let a = &self.animals[index];
+            let peer = 1 - index;
+            let b = &self.animals[peer];
+            let mut state = a.social;
+            if a.vitality.death.is_some() {
+                state.mode = Mode::None;
+                planned.push(state);
+                continue;
+            }
+            if a.hunt.social_airborne() {
+                planned.push(state);
+                continue;
+            }
+            if b.vitality.death == Some(crate::procedural_life::Death::Predation)
+                && state.mode == Mode::Feed
+                && !b.carcass_consumed
+                && self.tick - state.since < 2880
+            {
+                planned.push(state);
+                continue;
+            }
+            if !a.hunt.social_available() {
+                planned.push(state);
+                continue;
+            }
+            if let Some(cue) = self.peer_cue(index, peer) {
+                state.cue = Some(cue);
+            }
+            let cue = state
+                .cue
+                .filter(|c| !b.carcass_consumed && self.tick.saturating_sub(c.seen) <= 240);
+            let mut mode = Mode::None;
+            let mut goal = None;
+            if let Some(cue) = cue.filter(|_| !b.carcass_consumed) {
+                let n = a.hunt.needs();
+                let gap_bl =
+                    ((a.center().dist(cue.position) - a.body_radius_mm() - b.body_radius_mm())
+                        / a.body_mm())
+                    .max(0.0);
+                let escape = if gap_bl < 2.2 || cue.airborne || state.mode != Mode::None {
+                    self.escape_goal(index, peer, cue)
+                } else {
+                    None
+                };
+                // A frontal display is only a threat when actually perceived.
+                let threatened = cue.channel == Channel::Visual
+                    && cue.facing == Some(true)
+                    && matches!(b.social.mode, Mode::Threat | Mode::Strike);
+                mode = social::decide(Assessment {
+                    species: a.species,
+                    hunger: n.hunger,
+                    energy: n.energy,
+                    fatigue: n.fatigue,
+                    fear: n.fear,
+                    cue,
+                    gap_bl,
+                    threatened,
+                    escape_available: escape.is_some(),
+                });
+                if b.vitality.death.is_some() {
+                    mode = if gap_bl < 0.72 {
+                        if escape.is_some() {
+                            Mode::Evade
+                        } else {
+                            Mode::Threat
+                        }
+                    } else {
+                        Mode::None
+                    };
+                }
+                if matches!(state.mode, Mode::Evade | Mode::Threat)
+                    && self.tick < state.until
+                    && gap_bl < 1.5
+                {
+                    mode = if escape.is_some() {
+                        Mode::Evade
+                    } else {
+                        Mode::Threat
+                    };
+                }
+                // The collision guard uses true geometry only for safety. It
+                // must not select an unseen prey, but does trigger a retreat.
+                if (cue.channel == Channel::Contact && gap_bl < 0.35)
+                    || (mode == Mode::None
+                        && a.center().dist(b.center())
+                            < a.body_radius_mm() + b.body_radius_mm() + 1.0)
+                {
+                    mode = if escape.is_some() {
+                        Mode::Evade
+                    } else {
+                        Mode::Threat
+                    };
+                }
+                if mode == Mode::Evade {
+                    goal = state
+                        .goal
+                        .filter(|g| {
+                            state.mode == Mode::Evade
+                                && a.center().dist(*g) > 1.0
+                                && g.dist(cue.position) > a.center().dist(cue.position) + 0.1
+                                && self.escape_route_clear(index, peer, *g)
+                        })
+                        .or(escape);
+                }
+                if matches!(mode, Mode::Stalk | Mode::Ambush) && gap_bl < 0.16 {
+                    mode = Mode::Strike;
+                }
+                // Keep a strike briefly while sensory evidence is still valid;
+                // frontal reactions and flight can still abort it immediately.
+                if state.mode == Mode::Strike
+                    && matches!(mode, Mode::Stalk | Mode::Ambush)
+                    && gap_bl < 0.4
+                {
+                    mode = Mode::Strike;
+                }
+                if state.mode == Mode::Strike
+                    && self.tick - state.since > 480
+                    && self.tick > state.next_bite + 240
+                {
+                    mode = if escape.is_some() {
+                        Mode::Evade
+                    } else {
+                        Mode::Threat
+                    };
+                    goal = escape;
+                }
+            }
+            if mode != state.mode {
+                if !matches!(state.mode, Mode::Stalk | Mode::Ambush | Mode::Strike)
+                    || !matches!(mode, Mode::Stalk | Mode::Ambush | Mode::Strike)
+                {
+                    state.jumped = false;
+                }
+                state.since = self.tick;
+                state.until = self.tick + 180;
+            }
+            state.mode = mode;
+            state.goal = goal;
+            state.cue = cue;
+            planned.push(state);
+        }
+        for (index, next) in planned.into_iter().enumerate() {
+            let old = self.animals[index].social.mode;
+            if next.mode != old {
+                if old == Mode::None && next.mode != Mode::None {
+                    self.totals.encounters += 1;
+                }
+                if next.mode == Mode::Evade {
+                    self.totals.evades += 1;
+                }
+                if next.mode == Mode::Threat {
+                    self.totals.displays += 1;
+                }
+                if matches!(next.mode, Mode::Stalk | Mode::Ambush | Mode::Strike)
+                    && !matches!(old, Mode::Stalk | Mode::Ambush | Mode::Strike)
+                {
+                    self.totals.peer_attacks += 1;
+                }
+                if next.mode != Mode::None && old == Mode::None {
+                    self.release(index);
+                    self.animals[index].hunt.social_begin(
+                        if matches!(next.mode, Mode::Evade | Mode::Threat) {
+                            0.28
+                        } else {
+                            0.0
+                        },
+                    )?;
+                }
+            }
+            self.animals[index].social = next;
+        }
+        Ok(())
+    }
+
+    /// A geometric contact point on the other animal's body, not its center.
+    /// The ellipsoid radial projection is a reduced surface approximation.
+    fn contact_surface(&self, index: usize, peer: usize) -> Vec3 {
+        let a = &self.animals[index];
+        let b = &self.animals[peer];
+        let body = b.hunt.frame().body;
+        let rig = b.hunt.motor().rig();
+        let from = a.center();
+        let s = b.mm_per_u;
+        [rig.prosoma, rig.abdomen]
+            .into_iter()
+            .map(|e| {
+                let center = body.transform(e.center) * s;
+                let d = (from - center.xy()).normalized_or_zero().rotate(-body.yaw);
+                let d = if d.len() > 1e-9 {
+                    d
+                } else {
+                    Vec2::new(1.0, 0.0)
+                };
+                let radius = ((d.x / (e.radii.x * s)).powi(2) + (d.y / (e.radii.y * s)).powi(2))
+                    .sqrt()
+                    .recip();
+                let p = center.xy() + d.rotate(body.yaw) * radius;
+                Vec3::from_xy(p, center.z)
+            })
+            .min_by(|p, q| p.xy().dist(from).total_cmp(&q.xy().dist(from)))
+            .unwrap_or(Vec3::from_xy(b.center(), 0.0))
+    }
+
+    fn social_motion(&mut self, index: usize) -> Result<(), String> {
+        let peer = 1 - index;
+        let a = &self.animals[index];
+        let b = &self.animals[peer];
+        let s = a.mm_per_u;
+        let body = a.hunt.frame().body;
+        let mode = a.social.mode;
+        let cue = if mode == Mode::Feed {
+            b.center()
+        } else {
+            a.social.cue.map_or(b.center(), |c| c.position)
+        };
+        let from = a.center();
+        let toward = (cue - from).normalized_or_zero();
+        let profile = a.hunt.motor().profile();
+        let gap = a.body_radius_mm() + b.body_radius_mm();
+        let distance = from.dist(cue);
+        let health = a.vitality.health;
+        let max_speed = profile.max_speed * (0.45 + 0.55 * health);
+        let mut velocity = Vec2::ZERO;
+        let mut facing = toward;
+        let mut jump = None;
+        let mut contact = None;
+        let mut burst = false;
+        let since = self.tick - a.social.since;
+        match mode {
+            Mode::Evade => {
+                if let Some(goal) = a.social.goal {
+                    let dir = (goal - from).normalized_or_zero();
+                    if a.species == Species::Trochosa {
+                        facing = dir;
+                        burst = true;
+                    }
+                    let facing_error = Vec2::from_angle(body.yaw).dot(facing);
+                    velocity = dir
+                        * max_speed
+                        * if a.species == Species::Trochosa {
+                            if facing_error > 0.55 {
+                                0.95
+                            } else {
+                                0.25
+                            }
+                        } else {
+                            0.72
+                        };
+                    if a.species == Species::Phidippus
+                        && !a.social.jumped
+                        && since < 60
+                        && distance < gap + 0.5 * a.body_mm()
+                        && a.hunt.needs().energy > 0.35
+                    {
+                        let offset = dir * (goal.dist(from).min(a.body_mm()) / s);
+                        if offset.len() >= 0.35 * a.hunt.motor().rig().body_length_u {
+                            jump = Some(offset);
+                            velocity = Vec2::ZERO;
+                        }
+                    }
+                }
+            }
+            Mode::Stalk | Mode::Ambush | Mode::Strike | Mode::Feed => {
+                if mode == Mode::Feed {
+                    facing = (b.center() - from).normalized_or_zero();
+                }
+                let remaining = (distance - gap - 0.25).max(0.0);
+                let forward = Vec2::from_angle(body.yaw).dot(facing);
+                let speed = if a.species == Species::Phidippus {
+                    if mode == Mode::Stalk && since % 84 >= 64 {
+                        0.0
+                    } else {
+                        0.22
+                    }
+                } else {
+                    burst = true;
+                    0.90
+                };
+                if forward > 0.80 {
+                    velocity = facing * max_speed * speed * (remaining / 3.0).min(1.0);
+                }
+                if a.species == Species::Phidippus
+                    && mode == Mode::Stalk
+                    && !a.social.jumped
+                    && (48..132).contains(&since)
+                    && forward > 0.95
+                    && remaining > 0.45 * a.body_mm()
+                {
+                    jump = Some(facing * (remaining.min(1.8 * a.body_mm()) / s));
+                    velocity = Vec2::ZERO;
+                }
+                if matches!(mode, Mode::Strike | Mode::Feed)
+                    && from.dist(b.center()) < gap + 1.8
+                    && forward > 0.87
+                {
+                    // The true surface is used ONLY for a close physical
+                    // contact request, not target discovery or long-range aim.
+                    contact = Some(self.contact_surface(index, peer) * s.recip());
+                    velocity = Vec2::ZERO;
+                }
+            }
+            Mode::Threat | Mode::None => {}
+        }
+        if self.tick < a.social.gripped_until && mode == Mode::Evade {
+            velocity = velocity * 0.48;
+            jump = None;
+        }
+        let error = Vec2::from_angle(body.yaw)
+            .cross(facing)
+            .atan2(Vec2::from_angle(body.yaw).dot(facing));
+        let yaw_rate = if error.abs() < 0.04 {
+            0.0
+        } else {
+            (error * 5.0).clamp(-profile.max_yaw, profile.max_yaw)
+        };
+        let command = GroundCommand { velocity, yaw_rate };
+        let before = from;
+        let (touched, launched) = self.animals[index].hunt.social_tick(
+            command,
+            mode == Mode::Threat,
+            contact,
+            jump,
+            burst,
+        )?;
+        let a = &mut self.animals[index];
+        a.distance_mm += before.dist(a.center());
+        if launched {
+            a.social.jumped = true;
+            self.totals.peer_jumps += 1;
+        }
+        // The physical result is applied after BOTH motors have been advanced.
+        // Record intent/contact now and revalidate against the new target pose.
+        a.social.touch = if touched {
+            contact.map(|p| p * s)
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    fn resolve_social(&mut self) -> Result<(), String> {
+        for index in 0..self.animals.len() {
+            let peer = 1 - index;
+            let a = &self.animals[index];
+            let b = &self.animals[peer];
+            if a.vitality.death.is_some() {
+                continue;
+            }
+            let Some(touch) = a.social.touch else {
+                continue;
+            };
+            if touch.dist(self.contact_surface(index, peer)) > 0.7 {
+                continue;
+            }
+            let mode = a.social.mode;
+            if mode == Mode::Strike
+                && b.vitality.death.is_none()
+                && !matches!(b.hunt.phase(), HuntPhase::Flight | HuntPhase::Impulse)
+                && !b.hunt.social_airborne()
+            {
+                let frontal = Vec2::from_angle(b.hunt.frame().body.yaw)
+                    .dot((a.center() - b.center()).normalized_or_zero())
+                    > 0.35;
+                if frontal && matches!(b.social.mode, Mode::Threat | Mode::Strike) {
+                    continue;
+                }
+                // Reduced grasp/venom mechanics: contact is required on each
+                // damage tick. Defensive turns and escape can interrupt it.
+                if self.tick >= a.social.next_bite {
+                    self.animals[index].social.next_bite = self.tick + 36;
+                    self.totals.peer_bites += 1;
+                    let victim = &mut self.animals[peer];
+                    victim.social.gripped_until = self.tick + 48;
+                    victim.vitality.health = (victim.vitality.health - 0.085).max(0.0);
+                    if victim.vitality.health == 0.0 {
+                        victim.vitality.death = Some(crate::procedural_life::Death::Predation);
+                        victim.death_tick = Some(self.tick);
+                        victim.social.mode = Mode::None;
+                        self.totals.peer_kills += 1;
+                        self.release(peer);
+                        let predator = &mut self.animals[index];
+                        predator.social.mode = Mode::Feed;
+                        predator.social.since = self.tick;
+                        predator.social.feed = 0.0;
+                    }
+                }
+            } else if mode == Mode::Feed
+                && b.vitality.death == Some(crate::procedural_life::Death::Predation)
+                && !b.carcass_consumed
+            {
+                let predator = &mut self.animals[index];
+                let portion = DT / 4.0;
+                let amount = portion.min(1.0 - predator.social.feed);
+                predator.hunt.social_meal(amount)?;
+                predator.social.feed += amount;
+                if predator.social.feed >= 1.0 - 1e-9 {
+                    predator.peer_meals += 1;
+                    predator.social.mode = Mode::None;
+                    self.animals[peer].carcass_consumed = true;
+                    self.totals.peer_meals += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn animal_step(&mut self, index: usize) -> Result<(), String> {
         if self.animals[index].vitality.death.is_some() {
             return Ok(());
         }
         self.sample(index)?;
-        self.acquire(index);
+        let social = self.animals[index].social.mode != Mode::None
+            || self.animals[index].hunt.social_airborne();
+        if !social {
+            self.acquire(index);
+        }
         let scale = self.animals[index].mm_per_u;
         // Both animals share collision avoidance, including a planned leap corridor.
         let own_radius = self.animals[index].body_radius_mm();
@@ -445,7 +1060,7 @@ impl SharedLife {
             .animals
             .iter()
             .enumerate()
-            .filter(|(id, _)| *id != index)
+            .filter(|(id, other)| *id != index && !other.carcass_consumed)
             .map(|(_, other)| {
                 let gap = (own_radius + other.body_radius_mm()) / scale;
                 if other.vitality.death.is_some() {
@@ -461,6 +1076,18 @@ impl SharedLife {
                 }
             })
             .collect();
+        self.animals[index].hunt.shared_peers(peers);
+        if social {
+            self.social_motion(index)?;
+            let a = &mut self.animals[index];
+            a.vitality.advance(a.hunt.needs(), DT * SHARED_METABOLISM);
+            if a.vitality.death.is_some() {
+                a.death_tick = Some(self.tick);
+                self.release(index);
+            }
+            return Ok(());
+        }
+        self.animals[index].social.touch = None;
         let slot = self.animals[index]
             .target
             .and_then(|id| self.insects.iter().position(|i| i.id == id));
@@ -468,7 +1095,6 @@ impl SharedLife {
         let pulse = slot.and_then(|s| self.insects[s].pulse);
         let a = &mut self.animals[index];
         let before = a.center();
-        a.hunt.shared_peers(peers);
         a.hunt.shared_water(self.water_ready);
         a.hunt.shared_target(source, pulse);
         a.hunt
@@ -538,12 +1164,14 @@ impl SharedLife {
             self.spawn()?;
         }
         self.move_insects();
+        self.social_plan()?;
         // Rotate arbitration priority each tick; independent of call batching.
         let count = self.animals.len();
         let first = (self.tick % count as u64) as usize;
         for offset in 0..count {
             self.animal_step((first + offset) % count)?;
         }
+        self.resolve_social()?;
         self.insects.retain(|i| {
             let carcass = i.owner.is_none() && i.prey.state == PreyState::Immobilized;
             if carcass {
@@ -571,6 +1199,21 @@ impl SharedLife {
                 != self.insects.len() as u64 + self.totals.consumed + self.totals.carcasses
         {
             return Err("population conservation failed".into());
+        }
+        if self.totals.peer_meals > self.totals.peer_kills
+            || self.totals.peer_kills
+                != self
+                    .animals
+                    .iter()
+                    .filter(|a| a.vitality.death == Some(crate::procedural_life::Death::Predation))
+                    .count() as u64
+            || self.totals.peer_meals != self.animals.iter().map(|a| a.peer_meals).sum::<u64>()
+            || self
+                .animals
+                .iter()
+                .any(|a| !(0.0..=1.0).contains(&a.vitality.health))
+        {
+            return Err("invalid social conservation".into());
         }
         for (index, a) in self.animals.iter().enumerate() {
             if !a.center().is_finite()
@@ -608,7 +1251,10 @@ impl SharedLife {
         }
         for (i, a) in self.animals.iter().enumerate() {
             for b in &self.animals[i + 1..] {
-                if a.center().dist(b.center()) + 1e-6 < a.body_radius_mm() + b.body_radius_mm() {
+                if !a.carcass_consumed
+                    && !b.carcass_consumed
+                    && a.center().dist(b.center()) + 1e-6 < a.body_radius_mm() + b.body_radius_mm()
+                {
                     return Err("shared body clearance violated".into());
                 }
             }
@@ -647,6 +1293,12 @@ impl SharedLife {
                 a.hunt.frame()
             )
             .expect("write to String");
+            write!(
+                &mut text,
+                "|{:?}|{}|{}",
+                a.social, a.peer_meals, a.carcass_consumed
+            )
+            .expect("write social state");
         }
         text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
@@ -690,5 +1342,71 @@ impl SharedLife {
             return Err("checkpoint replay mismatch: code/rig/config changed".into());
         }
         Ok(world)
+    }
+}
+
+#[cfg(test)]
+mod social_contact_tests {
+    use super::*;
+
+    // An immobile rear-facing target is ONLY a mechanical test fixture. No
+    // production encounter suppresses a living animal's perception or motor.
+    #[test]
+    fn real_anterior_contact_can_damage_and_feed_but_no_contact_cannot() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut w = SharedLife::new(
+            &root,
+            Config {
+                encounter: Encounter::Jump,
+                prey: false,
+                water: false,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let gap = w.animals[0].body_radius_mm() + w.animals[1].body_radius_mm();
+        let desired = w.animals[1].center() - Vec2::new(gap + 0.08, 0.0);
+        let shift = (desired - w.animals[0].center()) * w.animals[0].mm_per_u.recip();
+        w.animals[0].hunt.social_test_shift(shift);
+        w.animals[0].social.mode = Mode::Strike;
+        w.resolve_social().unwrap();
+        assert_eq!(w.animals[1].vitality.health, 1.0);
+        assert_eq!(w.totals.peer_bites, 0);
+        let mut contacts = 0;
+        for _ in 0..240 * 9 {
+            w.tick += 1;
+            let point = w.contact_surface(0, 1);
+            let scale = w.animals[0].mm_per_u;
+            let (touch, _) = w.animals[0]
+                .hunt
+                .social_tick(
+                    GroundCommand::default(),
+                    false,
+                    Some(point * scale.recip()),
+                    None,
+                    false,
+                )
+                .unwrap();
+            w.animals[0].social.touch = touch.then_some(point);
+            contacts += u64::from(touch);
+            w.resolve_social().unwrap();
+            w.validate().unwrap();
+            if w.totals.peer_meals > 0 {
+                break;
+            }
+        }
+        assert!(
+            contacts > 0,
+            "no geometrically feasible contact at rear surface"
+        );
+        assert_eq!(w.totals.peer_kills, 1, "contact did not produce predation");
+        assert_eq!(
+            w.totals.peer_meals, 1,
+            "carcass not consumed by actual contact"
+        );
+        assert_eq!(
+            w.totals.consumed, 0,
+            "peer meals must not modify insect accounting"
+        );
     }
 }
