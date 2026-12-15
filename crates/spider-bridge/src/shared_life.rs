@@ -1,6 +1,7 @@
 //! I3: one authoritative physical arena, multiple independent hunters.
 //! Canonical rigs stay unchanged. All ecology positions are millimetres.
 use crate::{
+    cognition::{Cognition, Personality, DECISION_TICKS, VIBRATION_TICKS, VISUAL_TICKS},
     procedural_gait::{GroundCommand, Species, DT},
     procedural_hunt::{Hunt, HuntPhase, SHARED_METABOLISM},
     procedural_life::Vitality,
@@ -20,7 +21,11 @@ pub const ACTIVE_SPECIES: [Species; 2] = [Species::Phidippus, Species::Trochosa]
 const POPULATION_CAP: usize = 18;
 const START_POPULATION: usize = 10;
 const TICKS_PER_SECOND: u64 = 240;
-const CHECKPOINT_VERSION: u32 = 2;
+const CHECKPOINT_VERSION: u32 = 3;
+pub const MAX_ANIMALS: usize = 8;
+fn one() -> u8 {
+    1
+}
 // Replay-based persistence is exact within this version, but bounded.
 const MAX_TICKS: u64 = 240 * 3600;
 
@@ -42,6 +47,10 @@ pub struct Config {
     pub prey_spacing: u8,
     #[serde(default)]
     pub encounter: Encounter,
+    #[serde(default = "one")]
+    pub phidippus: u8,
+    #[serde(default = "one")]
+    pub trochosa: u8,
 }
 
 impl Default for Config {
@@ -52,6 +61,8 @@ impl Default for Config {
             water: true,
             prey_spacing: 1,
             encounter: Encounter::Normal,
+            phidippus: 1,
+            trochosa: 1,
         }
     }
 }
@@ -59,6 +70,7 @@ impl Default for Config {
 #[derive(Clone, Copy, Debug, Default)]
 struct Social {
     mode: Mode,
+    peer: Option<usize>,
     cue: Option<Cue>,
     goal: Option<Vec2>,
     since: u64,
@@ -81,6 +93,8 @@ pub struct Animal {
     death_tick: Option<u64>,
     distance_mm: f64,
     social: Social,
+    cognition: Cognition,
+    peer_cues: Vec<Option<Cue>>,
     peer_meals: u64,
     carcass_consumed: bool,
 }
@@ -121,6 +135,12 @@ impl Animal {
     }
     pub fn social_mode(&self) -> Mode {
         self.social.mode
+    }
+    pub fn social_peer(&self) -> Option<usize> {
+        self.social.peer
+    }
+    pub fn cognition(&self) -> &Cognition {
+        &self.cognition
     }
     pub fn social_cue(&self) -> Option<Cue> {
         self.social.cue
@@ -217,6 +237,16 @@ impl SharedLife {
         if !(1..=6).contains(&config.prey_spacing) {
             return Err("prey spacing must be 1–6".into());
         }
+        let population = usize::from(config.phidippus) + usize::from(config.trochosa);
+        if !(1..=MAX_ANIMALS).contains(&population)
+            || (config.encounter != Encounter::Normal
+                && (config.phidippus != 1 || config.trochosa != 1))
+        {
+            return Err(
+                "shared population must be 1–8; encounter fixtures require one of each species"
+                    .into(),
+            );
+        }
         let base = bounds()?;
         let obstacles = vec![Rect::new(Vec2::new(13.0, -52.0), Vec2::new(27.0, -38.0))?];
         let empty = Arena::new(base, obstacles.clone(), Vec::new())?;
@@ -240,17 +270,68 @@ impl SharedLife {
         }
         let arena = Arena::new(base, obstacles.clone(), points.clone())?;
         let mut animals: Vec<Animal> = Vec::new();
-        for (species, origin) in ACTIVE_SPECIES
-            .into_iter()
-            .zip([Vec2::new(-44.0, -13.0), Vec2::new(44.0, 22.0)])
-        {
+        // Stable IDs are slots; dead/consumed spiders are never removed or reused.
+        let mut species_list = Vec::with_capacity(population);
+        for round in 0..config.phidippus.max(config.trochosa) {
+            if round < config.phidippus {
+                species_list.push(Species::Phidippus);
+            }
+            if round < config.trochosa {
+                species_list.push(Species::Trochosa);
+            }
+        }
+        for (id, species) in species_list.into_iter().enumerate() {
+            let origin = if species == Species::Phidippus {
+                Vec2::new(-44.0, -13.0)
+            } else {
+                Vec2::new(44.0, 22.0)
+            };
             let hunt = Hunt::load(root, species, Kind::Ant)?;
             let mm_per_u = hunt.motor().rig().units.mm_to_u(1.0)?.recip();
             let factor = mm_per_u.recip();
             let first = species == Species::Phidippus;
             let margin = hunt.motor().rig().r_max * mm_per_u;
+            let radius = hunt.motor().rig().body_extent * mm_per_u;
+            let spawn_clear = |p: Vec2| {
+                arena.clear(p, p, margin)
+                    && animals
+                        .iter()
+                        .all(|a| a.center().dist(p) > a.body_radius_mm() + radius + 5.0)
+            };
             let (origin, yaw, hunger) = match config.encounter {
-                Encounter::Normal => (origin, 0.0, 0.64),
+                Encounter::Normal => {
+                    let point = if spawn_clear(origin) {
+                        origin
+                    } else {
+                        // Maximin placement on legal world coordinates, not a relocation after birth.
+                        (-8..=8)
+                            .flat_map(|x| {
+                                (-5..=5).map(move |y| {
+                                    Vec2::new(f64::from(x) * 10.0, f64::from(y) * 10.0)
+                                })
+                            })
+                            .filter(|p| spawn_clear(*p))
+                            .max_by(|a, b| {
+                                let separation = |p: Vec2| {
+                                    animals
+                                        .iter()
+                                        .map(|q| q.center().dist(p))
+                                        .fold(f64::INFINITY, f64::min)
+                                };
+                                separation(*a).total_cmp(&separation(*b))
+                            })
+                            .ok_or("arena has no legal spawn for requested population")?
+                    };
+                    (
+                        point,
+                        if id < 2 {
+                            0.0
+                        } else {
+                            terrain_rng.range(-std::f64::consts::PI, std::f64::consts::PI)
+                        },
+                        0.64,
+                    )
+                }
                 Encounter::Face => (
                     Vec2::new(if first { -12.0 } else { 12.0 }, 0.0),
                     if first { 0.0 } else { std::f64::consts::PI },
@@ -295,9 +376,14 @@ impl SharedLife {
             )?;
             let mut hunt =
                 hunt.in_shared_world(local, origin * factor, water.map(|p| p * factor))?;
-            if config.encounter != Encounter::Normal {
+            if yaw != 0.0 || config.encounter != Encounter::Normal {
                 hunt.shared_initial_pose(yaw, hunger)?;
             }
+            let traits = if config.encounter == Encounter::Normal {
+                Personality::seeded(config.seed, id)
+            } else {
+                Personality::default()
+            };
             let body_mm = hunt.motor().rig().body_length_u * mm_per_u;
             animals.push(Animal {
                 species,
@@ -313,6 +399,8 @@ impl SharedLife {
                 death_tick: None,
                 distance_mm: 0.0,
                 social: Social::default(),
+                cognition: Cognition::new(traits),
+                peer_cues: vec![None; population],
                 peer_meals: 0,
                 carcass_consumed: false,
             });
@@ -501,7 +589,9 @@ impl SharedLife {
                     return None;
                 }
                 // Rank only the sensed estimate, never the true unseen pose.
-                let score = cue.confidence / (1.0 + cue.position.dist(a.center()) / a.body_mm());
+                let risk = a.cognition.risk(cue.position, self.tick);
+                let score = cue.confidence / (1.0 + cue.position.dist(a.center()) / a.body_mm())
+                    * (1.0 - 0.45 * risk);
                 Some((slot, score))
             })
             .max_by(|(ia, sa), (ib, sb)| sa.total_cmp(sb).then_with(|| ib.cmp(ia)));
@@ -516,6 +606,25 @@ impl SharedLife {
     fn release(&mut self, index: usize) {
         let a = &mut self.animals[index];
         if let Some(id) = a.target.take() {
+            let fed = self
+                .insects
+                .iter()
+                .any(|i| i.id == id && i.prey.state == PreyState::Consumed);
+            let attempts = a.cognition.learning.hunt.attempts;
+            a.cognition.finish_hunt(fed);
+            if fed {
+                a.cognition.food(
+                    a.hunt.frame().body.origin.xy() * a.mm_per_u,
+                    self.tick,
+                    0.65,
+                );
+            } else if a.cognition.learning.hunt.attempts > attempts {
+                a.cognition.food(
+                    a.hunt.frame().body.origin.xy() * a.mm_per_u,
+                    self.tick,
+                    -0.12,
+                );
+            }
             a.cooldown = Some((id, self.tick + 2 * TICKS_PER_SECOND));
             if let Some(i) = self.insects.iter_mut().find(|i| i.id == id) {
                 i.owner = None;
@@ -606,7 +715,23 @@ impl SharedLife {
             Vec3::from_xy(p, 0.0),
             Vec3::from_xy(q, 0.0),
         );
-        dist(goal) > dist(from) + 0.1 && swept >= gap.min(dist(from)) - 1e-7
+        dist(goal) > dist(from) + 0.1
+            && swept >= gap.min(dist(from)) - 1e-7
+            && self.animals.iter().enumerate().all(|(id, other)| {
+                if id == index || id == peer || other.carcass_consumed {
+                    return true;
+                }
+                let (p, q) = other.hunt.shared_corridor();
+                let (p, q) = (p * other.mm_per_u, q * other.mm_per_u);
+                let min = spider_core::geometry::point_segment_distance(from, p, q);
+                let swept = spider_core::biomechanics::segment_distance(
+                    Vec3::from_xy(from, 0.0),
+                    Vec3::from_xy(goal, 0.0),
+                    Vec3::from_xy(p, 0.0),
+                    Vec3::from_xy(q, 0.0),
+                );
+                swept >= (a.body_radius_mm() + other.body_radius_mm()).min(min) - 1e-7
+            })
     }
 
     fn escape_goal(&self, index: usize, peer: usize, cue: Cue) -> Option<Vec2> {
@@ -618,31 +743,116 @@ impl SharedLife {
         } else {
             Vec2::from_angle(a.hunt.frame().body.yaw + std::f64::consts::PI)
         };
+        let mut best: Option<(Vec2, f64)> = None;
         for length in [2.0, 1.25, 0.65, 0.30] {
             for degrees in [0.0_f64, 40.0, -40.0, 75.0, -75.0, 100.0, -100.0] {
                 let goal = from + away.rotate(degrees.to_radians()) * (length * a.body_mm());
                 if goal.dist(cue.position) > from.dist(cue.position) + 0.1
                     && self.escape_route_clear(index, peer, goal)
                 {
-                    return Some(goal);
+                    let score =
+                        length - 0.004 * degrees.abs() - 1.15 * a.cognition.risk(goal, self.tick);
+                    if best.is_none_or(|(_, old)| score > old) {
+                        best = Some((goal, score));
+                    }
                 }
             }
         }
-        None
+        best.map(|(goal, _)| goal)
+    }
+
+    fn refresh_peers(&mut self) {
+        let count = self.animals.len();
+        let visual = self.tick == 1 || self.tick.is_multiple_of(VISUAL_TICKS);
+        let vibration = self.tick == 1 || self.tick.is_multiple_of(VIBRATION_TICKS);
+        for index in 0..count {
+            if self.animals[index].vitality.death.is_some() {
+                continue;
+            }
+            for peer in 0..count {
+                if peer == index {
+                    continue;
+                }
+                let a = &self.animals[index];
+                let b = &self.animals[peer];
+                let close = a.center().dist(b.center())
+                    < a.body_radius_mm() + b.body_radius_mm() + 0.24 * a.body_mm();
+                let old = a.peer_cues[peer];
+                let cue = if b.carcass_consumed {
+                    None
+                } else if visual || vibration || close {
+                    let sampled = self.peer_cue(index, peer).filter(|c| match c.channel {
+                        Channel::Visual => visual,
+                        Channel::Vibration => vibration,
+                        Channel::Contact => close,
+                    });
+                    sampled
+                        .or_else(|| old.filter(|c| self.tick.saturating_sub(c.seen) <= 240))
+                        .or_else(|| {
+                            close.then(|| {
+                                let cell = 0.18 * a.body_mm();
+                                let p = b.center();
+                                Cue {
+                                    position: Vec2::new(
+                                        (p.x / cell).round() * cell,
+                                        (p.y / cell).round() * cell,
+                                    ),
+                                    channel: Channel::Contact,
+                                    size_ratio: None,
+                                    facing: None,
+                                    airborne: false,
+                                    seen: self.tick,
+                                }
+                            })
+                        })
+                } else {
+                    old.filter(|c| self.tick.saturating_sub(c.seen) <= 240)
+                };
+                self.animals[index].peer_cues[peer] = cue;
+            }
+        }
+    }
+
+    fn select_peer(&self, index: usize) -> Option<usize> {
+        let a = &self.animals[index];
+        a.peer_cues
+            .iter()
+            .enumerate()
+            .filter_map(|(peer, cue)| {
+                let c = (*cue)?;
+                let b = &self.animals[peer];
+                if peer == index || b.carcass_consumed {
+                    return None;
+                }
+                let gap = (a.center().dist(c.position) - a.body_radius_mm() - b.body_radius_mm())
+                    .max(0.0)
+                    / a.body_mm();
+                let score = 3.0 / (0.3 + gap)
+                    + if c.airborne { 2.0 } else { 0.0 }
+                    + if a.social.peer == Some(peer) && a.social.mode != Mode::None {
+                        0.4
+                    } else {
+                        0.0
+                    };
+                Some((peer, score))
+            })
+            .max_by(|(a, x), (b, y)| x.total_cmp(y).then_with(|| b.cmp(a)))
+            .map(|(peer, _)| peer)
     }
 
     /// Update both intentions from the pre-action poses. No actor observes the
     /// other actor's newly selected intention until the next world tick.
     fn social_plan(&mut self) -> Result<(), String> {
+        self.refresh_peers();
         let count = self.animals.len();
         let mut planned = Vec::with_capacity(count);
         for index in 0..count {
             let a = &self.animals[index];
-            let peer = 1 - index;
-            let b = &self.animals[peer];
             let mut state = a.social;
             if a.vitality.death.is_some() {
                 state.mode = Mode::None;
+                state.peer = None;
+                state.cue = None;
                 planned.push(state);
                 continue;
             }
@@ -650,9 +860,11 @@ impl SharedLife {
                 planned.push(state);
                 continue;
             }
-            if b.vitality.death == Some(crate::procedural_life::Death::Predation)
-                && state.mode == Mode::Feed
-                && !b.carcass_consumed
+            if state.mode == Mode::Feed
+                && state.peer.is_some_and(|p| {
+                    self.animals[p].vitality.death == Some(crate::procedural_life::Death::Predation)
+                        && !self.animals[p].carcass_consumed
+                })
                 && self.tick - state.since < 2880
             {
                 planned.push(state);
@@ -662,12 +874,36 @@ impl SharedLife {
                 planned.push(state);
                 continue;
             }
-            if let Some(cue) = self.peer_cue(index, peer) {
-                state.cue = Some(cue);
+            let reflex = self.animals.iter().enumerate().any(|(p, b)| {
+                p != index
+                    && !b.carcass_consumed
+                    && a.center().dist(b.center()) < a.body_radius_mm() + b.body_radius_mm() + 1.5
+            });
+            if self.tick != 1 && !self.tick.is_multiple_of(DECISION_TICKS) && !reflex {
+                planned.push(state);
+                continue;
             }
-            let cue = state
-                .cue
-                .filter(|c| !b.carcass_consumed && self.tick.saturating_sub(c.seen) <= 240);
+            let Some(peer) = self.select_peer(index) else {
+                state.mode = Mode::None;
+                state.peer = None;
+                state.cue = None;
+                state.goal = None;
+                planned.push(state);
+                continue;
+            };
+            let b = &self.animals[peer];
+            if state.peer != Some(peer) {
+                state.mode = Mode::None;
+                state.goal = None;
+                state.jumped = false;
+                state.since = self.tick;
+                state.until = 0;
+                state.touch = None;
+                state.next_bite = 0;
+                state.feed = 0.0;
+            }
+            state.peer = Some(peer);
+            let cue = a.peer_cues[peer];
             let mut mode = Mode::None;
             let mut goal = None;
             if let Some(cue) = cue.filter(|_| !b.carcass_consumed) {
@@ -687,7 +923,9 @@ impl SharedLife {
                     && matches!(b.social.mode, Mode::Threat | Mode::Strike);
                 mode = social::decide(Assessment {
                     species: a.species,
-                    hunger: n.hunger,
+                    hunger: (n.hunger + a.cognition.hunger_bias()
+                        - a.cognition.peer_caution(peer) * 0.35)
+                        .clamp(0.0, 1.0),
                     energy: n.energy,
                     fatigue: n.fatigue,
                     fear: n.fear,
@@ -771,17 +1009,60 @@ impl SharedLife {
                     state.jumped = false;
                 }
                 state.since = self.tick;
-                state.until = self.tick + 180;
+                let probability = if mode == Mode::Threat {
+                    a.cognition.learning.defend.probability()
+                } else {
+                    a.cognition.learning.evade.probability()
+                };
+                let hold = (180.0
+                    + if mode == Mode::Threat {
+                        120.0 * (probability - 0.5)
+                    } else {
+                        120.0 * (0.5 - probability)
+                    })
+                .clamp(120.0, 240.0) as u64;
+                state.until = self.tick + hold;
             }
             state.mode = mode;
             state.goal = goal;
             state.cue = cue;
+            if mode == Mode::None {
+                state.peer = None;
+                state.touch = None;
+            }
             planned.push(state);
         }
         for (index, next) in planned.into_iter().enumerate() {
-            let old = self.animals[index].social.mode;
-            if next.mode != old {
-                if old == Mode::None && next.mode != Mode::None {
+            let previous = self.animals[index].social;
+            let old = previous.mode;
+            let changed = next.mode != old || next.peer != previous.peer;
+            let offensive =
+                |mode| matches!(mode, Mode::Stalk | Mode::Ambush | Mode::Strike | Mode::Feed);
+            let same_trial = next.peer == previous.peer
+                && (next.mode == old || offensive(next.mode) && offensive(old));
+            if !same_trial {
+                let health = self.animals[index].vitality.health;
+                let center = self.animals[index].center();
+                if let Some(peer) = previous.peer {
+                    let separation = center.dist(self.animals[peer].center());
+                    self.animals[index]
+                        .cognition
+                        .finish_social(peer, health, separation, false);
+                }
+                if let Some(peer) = next.peer.filter(|_| next.mode != Mode::None) {
+                    let separation = center.dist(self.animals[peer].center());
+                    let memory = &mut self.animals[index].cognition;
+                    memory.begin_social(peer, next.mode, health, separation);
+                    if matches!(next.mode, Mode::Evade | Mode::Threat) {
+                        memory.danger(center, self.tick, 0.48);
+                        if let Some(c) = next.cue {
+                            memory.danger(c.position, self.tick, 0.55);
+                        }
+                    }
+                }
+            }
+            if changed {
+                if next.mode != Mode::None && (old == Mode::None || next.peer != previous.peer) {
                     self.totals.encounters += 1;
                 }
                 if next.mode == Mode::Evade {
@@ -841,7 +1122,9 @@ impl SharedLife {
     }
 
     fn social_motion(&mut self, index: usize) -> Result<(), String> {
-        let peer = 1 - index;
+        let Some(peer) = self.animals[index].social.peer else {
+            return Err("active social motion without peer".into());
+        };
         let a = &self.animals[index];
         let b = &self.animals[peer];
         let s = a.mm_per_u;
@@ -979,7 +1262,9 @@ impl SharedLife {
 
     fn resolve_social(&mut self) -> Result<(), String> {
         for index in 0..self.animals.len() {
-            let peer = 1 - index;
+            let Some(peer) = self.animals[index].social.peer else {
+                continue;
+            };
             let a = &self.animals[index];
             let b = &self.animals[peer];
             if a.vitality.death.is_some() {
@@ -1009,6 +1294,9 @@ impl SharedLife {
                     self.animals[index].social.next_bite = self.tick + 36;
                     self.totals.peer_bites += 1;
                     let victim = &mut self.animals[peer];
+                    let at = victim.center();
+                    victim.cognition.danger(at, self.tick, 0.85);
+                    victim.cognition.bitten_by(index);
                     victim.social.gripped_until = self.tick + 48;
                     victim.vitality.health = (victim.vitality.health - 0.085).max(0.0);
                     if victim.vitality.health == 0.0 {
@@ -1017,7 +1305,16 @@ impl SharedLife {
                         victim.social.mode = Mode::None;
                         self.totals.peer_kills += 1;
                         self.release(peer);
+                        let separation = self.animals[index]
+                            .center()
+                            .dist(self.animals[peer].center());
                         let predator = &mut self.animals[index];
+                        predator.cognition.finish_social(
+                            peer,
+                            predator.vitality.health,
+                            separation,
+                            true,
+                        );
                         predator.social.mode = Mode::Feed;
                         predator.social.since = self.tick;
                         predator.social.feed = 0.0;
@@ -1034,7 +1331,10 @@ impl SharedLife {
                 predator.social.feed += amount;
                 if predator.social.feed >= 1.0 - 1e-9 {
                     predator.peer_meals += 1;
+                    let at = predator.center();
+                    predator.cognition.food(at, self.tick, 0.8);
                     predator.social.mode = Mode::None;
+                    predator.social.peer = None;
                     self.animals[peer].carcass_consumed = true;
                     self.totals.peer_meals += 1;
                 }
@@ -1050,7 +1350,7 @@ impl SharedLife {
         self.sample(index)?;
         let social = self.animals[index].social.mode != Mode::None
             || self.animals[index].hunt.social_airborne();
-        if !social {
+        if !social && (self.tick == 1 || self.tick.is_multiple_of(DECISION_TICKS)) {
             self.acquire(index);
         }
         let scale = self.animals[index].mm_per_u;
@@ -1077,9 +1377,50 @@ impl SharedLife {
             })
             .collect();
         self.animals[index].hunt.shared_peers(peers);
+        if self.tick == 1 || self.tick.is_multiple_of(DECISION_TICKS) {
+            let a = &mut self.animals[index];
+            let at = a.center();
+            let n = a.hunt.needs();
+            let scale = a.mm_per_u;
+            a.cognition
+                .visit(at, self.tick, a.social.mode == Mode::None && n.fear < 0.25);
+            let scores = self
+                .arena
+                .interests()
+                .iter()
+                .map(|&p| {
+                    a.cognition.preference(p, self.tick, n.hunger)
+                        - 0.45 * a.cognition.risk(at.lerp(p, 0.5), self.tick)
+                })
+                .collect();
+            let shelter = a
+                .cognition
+                .places(self.tick)
+                .filter(|p| {
+                    p.visits >= 2
+                        && p.safety > 0.05
+                        && p.risk < 0.25
+                        && at.dist(p.position) < 2.5 * a.body_mm()
+                        && at.dist(p.position) > 0.35 * a.body_mm()
+                        && self.arena.clear(
+                            p.position,
+                            p.position,
+                            a.hunt.motor().rig().r_max * scale,
+                        )
+                })
+                .max_by(|a, b| (a.safety - a.risk).total_cmp(&(b.safety - b.risk)))
+                .map(|p| p.position * scale.recip());
+            a.hunt.shared_cognition(
+                a.cognition.traits,
+                scores,
+                shelter,
+                a.cognition.approach_bias(),
+            );
+        }
         if social {
             self.social_motion(index)?;
             let a = &mut self.animals[index];
+            a.cognition.observe_routine(crate::cognition::Routine::None);
             a.vitality.advance(a.hunt.needs(), DT * SHARED_METABOLISM);
             if a.vitality.death.is_some() {
                 a.death_tick = Some(self.tick);
@@ -1100,10 +1441,17 @@ impl SharedLife {
         a.hunt
             .step()
             .map_err(|e| format!("{} tick {}: {e}", a.species.id(), self.tick))?;
+        if a.hunt.events().contains(&Event::Attacked) {
+            a.cognition.attacked_insect();
+        }
+        a.cognition.observe_routine(a.hunt.routine());
         a.distance_mm += before.dist(a.center());
         if let Some(ready) = a.hunt.shared_water_ready() {
             if ready > self.water_ready + 1e-8 {
                 self.totals.drinks += 1;
+                if let Some(point) = self.water {
+                    a.cognition.water(point);
+                }
                 self.water_ready = ready;
             }
         }
@@ -1216,6 +1564,14 @@ impl SharedLife {
             return Err("invalid social conservation".into());
         }
         for (index, a) in self.animals.iter().enumerate() {
+            if a.peer_cues.len() != self.animals.len()
+                || a.social
+                    .peer
+                    .is_some_and(|p| p == index || p >= self.animals.len())
+                || a.social.mode != Mode::None && a.social.peer.is_none()
+            {
+                return Err("invalid peer identity".into());
+            }
             if !a.center().is_finite()
                 || !a.hunt.frame().issues.is_empty()
                 || !self.arena.clear(a.center(), a.center(), 0.0)
@@ -1295,8 +1651,13 @@ impl SharedLife {
             .expect("write to String");
             write!(
                 &mut text,
-                "|{:?}|{}|{}",
-                a.social, a.peer_meals, a.carcass_consumed
+                "|{:?}|{}|{}|{:?}|{:?}|{}",
+                a.social,
+                a.peer_meals,
+                a.carcass_consumed,
+                a.cognition,
+                a.peer_cues,
+                a.hunt.shared_digest()
             )
             .expect("write social state");
         }
@@ -1369,6 +1730,7 @@ mod social_contact_tests {
         let shift = (desired - w.animals[0].center()) * w.animals[0].mm_per_u.recip();
         w.animals[0].hunt.social_test_shift(shift);
         w.animals[0].social.mode = Mode::Strike;
+        w.animals[0].social.peer = Some(1);
         w.resolve_social().unwrap();
         assert_eq!(w.animals[1].vitality.health, 1.0);
         assert_eq!(w.totals.peer_bites, 0);

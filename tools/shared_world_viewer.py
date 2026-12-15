@@ -31,6 +31,7 @@ $('seek').max=data.length-1;
 $('play').onclick=()=>{if(cursor>=data.length-1)cursor=0;playing=!playing;$('play').textContent=playing?'Pausar':'Reproduzir';last=null};
 $('seek').oninput=()=>{cursor=Number($('seek').value);playing=false;$('play').textContent='Reproduzir';last=null};
 const names={phidippus_regius:'Phidippus',trochosa_ruricola:'Trochosa'}, colors=['#314c62','#75513b'];
+const routineNames={None:'',Groom:'limpeza',Inspect:'inspeção',Shelter:'buscar repouso'};
 const socialNames={None:'',Evade:'evadir',Threat:'defesa',Stalk:'espreitar',Ambush:'emboscar',Strike:'agarrar',Feed:'alimentar-se da aranha'};
 const preyColors={ant:'#604030',fly:'#446d74',cricket:'#65783b',caterpillar:'#9e8131'};
 const mix=(a,b,t)=>a+(b-a)*t, vec=(a,b,t)=>a.map((v,i)=>mix(v,b[i],t));
@@ -64,7 +65,7 @@ function draw(f){
   }
   for(const a of f.animals){
     if(a.carcassConsumed)continue;
-    const color=colors[a.id%colors.length];ctx.globalAlpha=a.dead?.4:1;
+    const color=colors[a.species==='phidippus_regius'?0:1];ctx.globalAlpha=a.dead?.4:1;
     if(diag && a.cue && a.social && a.social!=='None'){ctx.strokeStyle='#98612a';ctx.lineWidth=.25;ctx.setLineDash([1,1]);ctx.beginPath();ctx.moveTo(a.center[0],a.center[1]);ctx.lineTo(...a.cue.point);ctx.stroke();ctx.setLineDash([]);}
     for(const l of a.legs){
       if(!l.joints)continue;ctx.strokeStyle=diag?(l.stance?'#24734c':'#bf7d20'):color;ctx.lineWidth=.46;ctx.beginPath();
@@ -72,7 +73,7 @@ function draw(f){
       if(diag){const p=l.joints.at(-1);ctx.fillStyle=ctx.strokeStyle;ctx.beginPath();ctx.arc(p[0],p[1],.3,0,Math.PI*2);ctx.fill()}
     }
     for(const [center,r] of a.bodies){ctx.fillStyle=color;ctx.beginPath();ctx.ellipse(center[0],center[1]-center[2]*.12,r[0],r[1],a.yaw,0,Math.PI*2);ctx.fill()}
-    if(diag){ctx.fillStyle=color;ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} ${socialNames[a.social]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
+    if(diag){ctx.fillStyle=color;ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
     ctx.globalAlpha=1;
   }
   ctx.fillStyle='#555';ctx.font='2px system-ui';ctx.fillText('10 mm',-f.bounds[0]/2+3,f.bounds[1]/2-5);ctx.lineWidth=.4;ctx.beginPath();ctx.moveTo(-f.bounds[0]/2+3,f.bounds[1]/2-3);ctx.lineTo(-f.bounds[0]/2+13,f.bounds[1]/2-3);ctx.strokeStyle='#555';ctx.stroke();
@@ -86,7 +87,7 @@ function loop(now){
   if(i!==previous){
     $('seek').value=i;
     $('status').textContent=`${f.seconds.toFixed(2)} s · ${f.insects.length} insetos · ${f.totals.consumed} refeições · ${f.totals.drinks} bebidas · ${f.totals.encounters??0} encontros · ${f.totals.peerBites??0} contatos ofensivos`;
-    $('animals').textContent=f.animals.map(a=>`${names[a.species]}: ${a.dead?'morta':(socialNames[a.social]||a.phase)} · fome ${(a.hunger*100).toFixed(0)}% · energia ${(a.energy*100).toFixed(0)}% · água ${(a.hydration*100).toFixed(0)}% · saúde ${(a.health*100).toFixed(0)}% · ${a.meals} insetos · ${a.peerMeals??0} presas aranhas`).join(' | ');
+    $('animals').textContent=f.animals.map(a=>`${names[a.species]} #${a.id}: ${a.dead?'morta':(socialNames[a.social]||routineNames[a.routine]||a.phase)} · fome ${(a.hunger*100).toFixed(0)}% · energia ${(a.energy*100).toFixed(0)}% · água ${(a.hydration*100).toFixed(0)}% · saúde ${(a.health*100).toFixed(0)}% · ${a.meals} insetos · ${a.peerMeals??0} presas aranhas · memória ${a.knownCells??0} células · risco ${((a.risk??0)*100).toFixed(0)}%`).join(' | ');
     previous=i;
   }
   requestAnimationFrame(loop);
@@ -97,6 +98,7 @@ requestAnimationFrame(loop);
 def load_trace(path):
     frames = []
     previous = None
+    identity = None
     with path.open(encoding="utf-8") as source:
         for line in source:
             frame = json.loads(line)
@@ -104,8 +106,16 @@ def load_trace(path):
             if previous is not None and tick - previous != 4:
                 raise ValueError("shared replay must be sampled every four ticks")
             previous = tick
-            if frame["bounds"] != [200, 140] or len(frame["animals"]) != 2:
+            if frame["bounds"] != [200, 140] or not 1 <= len(frame["animals"]) <= 8:
                 raise ValueError("invalid shared arena")
+            current = [(a["id"], a["species"]) for a in frame["animals"]]
+            if len({a[0] for a in current}) != len(current) or (identity is not None and current != identity):
+                raise ValueError("animal identities changed during replay")
+            identity = current
+            for a in frame["animals"]:
+                peer = a.get("socialPeer")
+                if peer is not None and (peer == a["id"] or peer not in {x[0] for x in identity}):
+                    raise ValueError("invalid social peer identity")
             ids = [p["id"] for p in frame["insects"]]
             if len(set(ids)) != len(ids):
                 raise ValueError("duplicate prey ID")

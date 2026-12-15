@@ -73,6 +73,14 @@ fn frame(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
         } else {
             write!(out, "null")?;
         }
+        let cognition = a.cognition();
+        let t = cognition.traits;
+        write!(out,",\"routine\":\"{:?}\",\"traits\":[{:.3},{:.3},{:.3},{:.3}],\"risk\":{:.4},\"knownCells\":{},\"socialPeer\":",hunt.routine(),t.boldness,t.curiosity,t.activity,t.aggression,cognition.risk(a.center(),world.tick()),cognition.places(world.tick()).count())?;
+        if let Some(peer) = a.social_peer() {
+            write!(out, "{peer}")?;
+        } else {
+            write!(out, "null")?;
+        }
         write!(out, ",\"center\":")?;
         point(out, pose.body.origin * s)?;
         write!(out, ",\"bodies\":[")?;
@@ -132,13 +140,13 @@ fn frame(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
 
 fn report(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
     let t = world.totals();
-    for a in world.animals() {
+    for (id, a) in world.animals().iter().enumerate() {
         let n = a.hunt().needs();
         let v = a.vitality();
-        writeln!(out, "{:.3}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.3}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        writeln!(out, "{:.3}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.3}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}",
             world.elapsed(), a.species().id(), v.health, n.hunger, n.energy, n.fatigue,
             n.hydration, a.meals(), a.distance_mm(), v.death, world.insects().len(),
-            t.spawned, t.captures, t.escapes, t.consumed, t.carcasses, t.attempts, t.drinks, a.hunt().phase(),a.social_mode(),a.peer_meals(),t.encounters,t.evades,t.displays,t.peer_attacks,t.peer_jumps,t.peer_bites,t.peer_kills,t.peer_meals)?;
+            t.spawned, t.captures, t.escapes, t.consumed, t.carcasses, t.attempts, t.drinks, a.hunt().phase(),a.social_mode(),a.peer_meals(),t.encounters,t.evades,t.displays,t.peer_attacks,t.peer_jumps,t.peer_bites,t.peer_kills,t.peer_meals,id,a.hunt().routine(),a.cognition().places(world.tick()).count(),a.cognition().routine_entries[0],a.cognition().routine_entries[1],a.cognition().routine_entries[2],a.cognition().learning.hunt.attempts,a.cognition().learning.attack.attempts)?;
     }
     Ok(())
 }
@@ -146,7 +154,7 @@ fn report(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let output = PathBuf::from(args.next().ok_or(
-        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay] [--encounter face|jump|wolf|corner]")?);
+        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay] [--encounter face|jump|wolf|corner] [--phidippus N] [--trochosa N]")?);
     let seconds = args.next().ok_or("missing seconds")?.parse::<u64>()?;
     if !(1..=3600).contains(&seconds) {
         return Err("seconds must be 1–3600".into());
@@ -158,6 +166,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--replay" => replay = true,
+            "--phidippus" => {
+                config.phidippus = args.next().ok_or("missing Phidippus count")?.parse()?;
+                configured = true;
+            }
+            "--trochosa" => {
+                config.trochosa = args.next().ok_or("missing Trochosa count")?.parse()?;
+                configured = true;
+            }
             "--encounter" => {
                 config.encounter = match args.next().as_deref() {
                     Some("face") => Encounter::Face,
@@ -201,7 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     fs::create_dir_all(&output)?;
     let mut timeline = BufWriter::new(File::create(output.join("survival.tsv"))?);
-    writeln!(timeline, "seconds\tspecies\thealth\thunger\tenergy\tfatigue\thydration\tmeals\tdistance_mm\tdeath\tpopulation\tspawned\tcaptures\tescapes\tconsumed\tcarcasses\tattempts\tdrinks\tphase\tsocial\tpeer_meals_individual\tencounters\tevades\tdisplays\tpeer_attacks\tpeer_jumps\tpeer_bites\tpeer_kills\tpeer_meals")?;
+    writeln!(timeline, "seconds\tspecies\thealth\thunger\tenergy\tfatigue\thydration\tmeals\tdistance_mm\tdeath\tpopulation\tspawned\tcaptures\tescapes\tconsumed\tcarcasses\tattempts\tdrinks\tphase\tsocial\tpeer_meals_individual\tencounters\tevades\tdisplays\tpeer_attacks\tpeer_jumps\tpeer_bites\tpeer_kills\tpeer_meals\tid\troutine\tknown_cells\tgrooms\tinspections\tshelters\tlearned_hunts\tlearned_attacks")?;
     let mut trace = if replay {
         Some(BufWriter::new(File::create(output.join("world.jsonl"))?))
     } else {
@@ -225,6 +241,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(out) = &mut trace {
         out.flush()?;
     }
+    let mut memory = BufWriter::new(File::create(output.join("memory.tsv"))?);
+    writeln!(
+        memory,
+        "id\tspecies\tx_mm\ty_mm\tvisits\trisk\tfood\twater\tsafety"
+    )?;
+    let mut learning = BufWriter::new(File::create(output.join("learning.tsv"))?);
+    writeln!(learning,"id\tspecies\tboldness\tcuriosity\tactivity\taggression\tskill\tattempts\tsuccesses\tprobability")?;
+    let mut peers = BufWriter::new(File::create(output.join("peer_memory.tsv"))?);
+    writeln!(peers,"id\tpeer\tencounters\tbites_received\tevade_attempts\tevade_successes\tdefend_attempts\tdefend_successes\tattack_attempts\tattack_successes")?;
+    for (id, a) in world.animals().iter().enumerate() {
+        let c = a.cognition();
+        let t = c.traits;
+        for (peer, r) in c.peer_history() {
+            writeln!(
+                peers,
+                "{id}\t{peer}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                r.encounters,
+                r.bites_received,
+                r.evade.attempts,
+                r.evade.successes,
+                r.defend.attempts,
+                r.defend.successes,
+                r.attack.attempts,
+                r.attack.successes
+            )?;
+        }
+        for p in c.places(world.tick()) {
+            writeln!(
+                memory,
+                "{id}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{:.6}",
+                a.species().id(),
+                p.position.x,
+                p.position.y,
+                p.visits,
+                p.risk,
+                p.food,
+                p.water,
+                p.safety
+            )?;
+        }
+        for (skill, r) in [
+            ("evade", c.learning.evade),
+            ("defend", c.learning.defend),
+            ("attack", c.learning.attack),
+            ("hunt", c.learning.hunt),
+        ] {
+            writeln!(
+                learning,
+                "{id}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{skill}\t{}\t{}\t{:.6}",
+                a.species().id(),
+                t.boldness,
+                t.curiosity,
+                t.activity,
+                t.aggression,
+                r.attempts,
+                r.successes,
+                r.probability()
+            )?;
+        }
+    }
+    memory.flush()?;
+    learning.flush()?;
+    peers.flush()?;
     world.save(&output.join("world.ron"))?;
     fs::write(
         output.join("fingerprint.txt"),

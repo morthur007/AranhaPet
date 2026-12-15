@@ -59,7 +59,17 @@ struct Leap {
     gravity: f64,
 }
 
+#[derive(Debug)]
 struct SharedContext {
+    traits: crate::cognition::Personality,
+    preferences: Vec<f64>,
+    shelter: Option<Vec2>,
+    rest_goal: Option<Vec2>,
+    routine: crate::cognition::Routine,
+    routine_since: f64,
+    next_routine: f64,
+    routine_cycle: u64,
+    approach_bias: f64,
     event: Option<Event>,
     visits: Vec<f64>,
     goal: Option<usize>,
@@ -553,6 +563,15 @@ impl Hunt {
         self.continuous = true;
         self.water = water.map(Water::new);
         self.shared = Some(SharedContext {
+            traits: crate::cognition::Personality::default(),
+            preferences: vec![0.0; self.arena.interests().len()],
+            shelter: None,
+            rest_goal: None,
+            routine: crate::cognition::Routine::None,
+            routine_since: 0.0,
+            next_routine: 5.0,
+            routine_cycle: 0,
+            approach_bias: 0.0,
             event: None,
             visits: vec![-100.0; self.arena.interests().len()],
             goal: None,
@@ -566,6 +585,10 @@ impl Hunt {
     pub(crate) fn shared_target(&mut self, source: Option<Prey>, event: Option<Event>) {
         if let Some(shared) = &mut self.shared {
             shared.event = event;
+            if source.is_some() {
+                shared.routine = crate::cognition::Routine::None;
+                shared.rest_goal = None;
+            }
         }
         if let Some(mut prey) = source {
             if let Some(local) = self.prey.first() {
@@ -654,6 +677,8 @@ impl Hunt {
         self.enter(HuntPhase::Observe);
         self.physiology.alarm(alarm)?;
         if let Some(s) = &mut self.shared {
+            s.routine = crate::cognition::Routine::None;
+            s.rest_goal = None;
             if let Some(goal) = s.goal.take() {
                 s.visits[goal] = self.tick as f64 * self.motor.lab_tick_seconds();
             }
@@ -1010,6 +1035,152 @@ impl Hunt {
         Ok(())
     }
 
+    /// The world owns spatial evidence. The skill controller only receives
+    /// preferences for known waypoints, not the true position of unseen prey.
+    pub(crate) fn shared_cognition(
+        &mut self,
+        traits: crate::cognition::Personality,
+        scores: Vec<f64>,
+        shelter: Option<Vec2>,
+        approach_bias: f64,
+    ) {
+        if let Some(s) = &mut self.shared {
+            s.traits = traits;
+            if s.preferences.len() == scores.len() {
+                // Abandon a newly dangerous destination, without resetting
+                // already-running motor or attack skills.
+                if s.goal
+                    .is_some_and(|id| scores[id] < -0.60 && scores[id] < s.preferences[id] - 0.15)
+                {
+                    s.goal = None;
+                    self.travel_time = 0.0;
+                }
+                s.preferences = scores;
+            }
+            s.shelter = shelter;
+            s.approach_bias = approach_bias;
+        }
+    }
+
+    pub fn routine(&self) -> crate::cognition::Routine {
+        self.shared
+            .as_ref()
+            .map_or(crate::cognition::Routine::None, |s| s.routine)
+    }
+    pub(crate) fn shared_digest(&self) -> String {
+        format!("{:?}", self.shared)
+    }
+    fn approach_bias(&self) -> f64 {
+        self.shared.as_ref().map_or(0.0, |s| s.approach_bias)
+    }
+
+    /// A small, reversible single-leg cleaning gesture with seven anchors.
+    /// The scientific rig, body clearance and support checks remain active.
+    fn groom_pose(&mut self, elapsed: f64, length: f64) {
+        if !self.settled() {
+            return;
+        }
+        let rig = self.motor.rig();
+        let base = self.frame.clone();
+        let body = base.body;
+        let side = if elapsed < 0.75 { -1.0 } else { 1.0 };
+        let t = (elapsed.rem_euclid(0.75) / 0.75).clamp(0.0, 1.0);
+        let lift = (PI * t).sin().powi(2);
+        if lift < 1e-5 {
+            return;
+        }
+        for amplitude in [1.0, 0.5, 0.25] {
+            let mut pose = base.clone();
+            if let Some((leg, _)) = pose
+                .legs
+                .iter_mut()
+                .zip(&rig.legs)
+                .find(|(_, m)| m.pair == 0 && m.home.y.signum() == side)
+            {
+                let toward = (body.origin.xy() + rig.mouth.rotate(body.yaw) - leg.target.xy())
+                    .normalized_or_zero();
+                leg.target = leg.target
+                    + Vec3::from_xy(
+                        toward * (length * 0.075 * lift * amplitude),
+                        length * 0.12 * lift * amplitude,
+                    );
+                leg.stance = false;
+            } else {
+                return;
+            }
+            let feet = pose
+                .legs
+                .iter()
+                .filter(|leg| leg.stance)
+                .map(|leg| leg.target.xy())
+                .collect::<Vec<_>>();
+            let hull = spider_core::geometry::convex_hull(&feet);
+            if !spider_core::geometry::point_in_convex_polygon(
+                body.origin.xy() + rig.com.rotate(body.yaw),
+                &hull,
+                1e-8,
+            ) {
+                continue;
+            }
+            if let Ok(checked) = self.solve_posture(pose) {
+                self.frame = checked;
+                return;
+            }
+        }
+    }
+
+    /// Low-priority routine. Threats, thirst, exhaustion and real prey
+    /// take precedence; no food/health bonus is assigned to a gesture.
+    fn maintenance(&mut self, now: f64, hunter: Vec2, l: f64) -> Result<bool, String> {
+        use crate::cognition::Routine;
+        let n = self.needs();
+        let s = self.shared.as_mut().ok_or("missing shared routine")?;
+        if n.hunger > 0.81 || n.fear > 0.38 || n.hydration < 0.40 || !self.prey.is_empty() {
+            s.routine = Routine::None;
+            return Ok(false);
+        }
+        if s.routine == Routine::None && now >= s.next_routine {
+            s.routine = if s.routine_cycle.is_multiple_of(3) {
+                Routine::Inspect
+            } else {
+                Routine::Groom
+            };
+            s.routine_cycle += 1;
+            s.routine_since = now;
+            s.next_routine = now + 9.0 + 9.0 * (1.0 - s.traits.activity);
+        }
+        let mode = s.routine;
+        let age = now - s.routine_since;
+        if mode == Routine::Shelter {
+            return Ok(false);
+        }
+        if (mode == Routine::Groom && age >= 2.15) || (mode == Routine::Inspect && age >= 0.85) {
+            s.routine = Routine::None;
+            return Ok(false);
+        }
+        if mode == Routine::None {
+            return Ok(false);
+        }
+        self.phase = HuntPhase::Observe;
+        let yaw_rate = if mode == Routine::Inspect {
+            0.70 * if (hunter.x / l).sin() > 0.0 {
+                1.0
+            } else {
+                -1.0
+            }
+        } else {
+            0.0
+        };
+        self.ground(GroundCommand {
+            velocity: Vec2::ZERO,
+            yaw_rate,
+        })?;
+        if mode == Routine::Groom && (0.50..2.0).contains(&age) {
+            self.groom_pose(age - 0.50, l);
+        }
+        Ok(true)
+    }
+
     fn idle_shared(&mut self, now: f64, dt: f64, hunter: Vec2, l: f64) -> Result<(), String> {
         let before = self.frame.body;
         let n = self.needs();
@@ -1018,15 +1189,24 @@ impl Hunt {
             .as_ref()
             .filter(|w| n.hydration < 0.55 && w.available(now))
             .map(|w| w.point);
+        use crate::cognition::Routine;
+        let traits = self.shared.as_ref().ok_or("missing shared context")?.traits;
         let rest = 0.65 * n.fatigue + 0.35 * (1.0 - n.energy);
-        let explore =
-            (0.30 * n.curiosity + 0.50 * n.hunger + 0.12 * n.energy) * (1.0 - 0.6 * n.fear);
+        let explore = (0.30 * n.curiosity + 0.50 * n.hunger + 0.12 * n.energy)
+            * (1.0 - 0.6 * n.fear)
+            * (0.90 + 0.20 * traits.curiosity + 0.16 * (traits.activity - 0.5));
         if self.physiology.needs_rest()
             || (self.phase == HuntPhase::Rest && !self.physiology.rested())
         {
+            let s = self.shared.as_mut().expect("shared context");
+            s.routine = Routine::None;
+            s.rest_goal = None;
             self.phase = HuntPhase::Rest;
             self.ground(GroundCommand::default())?;
         } else if let Some(point) = drinking {
+            let s = self.shared.as_mut().expect("shared context");
+            s.routine = Routine::None;
+            s.rest_goal = None;
             self.phase = HuntPhase::Drink;
             self.drive(point, 0.48, 0.10 * l)?;
             if self.frame.body.origin.xy().dist(point) < 0.23 * l {
@@ -1034,8 +1214,36 @@ impl Hunt {
                 self.physiology.drink(portion)?;
                 self.enter(HuntPhase::Observe);
             }
+        } else if let Some(point) = self
+            .shared
+            .as_ref()
+            .and_then(|s| s.rest_goal.or(s.shelter))
+            .filter(|p| {
+                n.fatigue > 0.43
+                    && n.hunger < 0.72
+                    && n.fear < 0.45
+                    && self
+                        .arena
+                        .waypoint(hunter, *p, self.motor.rig().r_max)
+                        .is_some()
+            })
+        {
+            let s = self.shared.as_mut().expect("shared context");
+            s.routine = Routine::Shelter;
+            s.rest_goal = Some(point);
+            self.phase = HuntPhase::Explore;
+            if hunter.dist(point) < 0.45 * l {
+                self.phase = HuntPhase::Rest;
+                self.ground(GroundCommand::default())?;
+            } else {
+                self.drive(point, 0.18, 0.30 * l)?;
+            }
+        } else if self.maintenance(now, hunter, l)? {
+            // The routine already executed one checked motor tick.
         } else if explore > rest.max(0.22) {
             let shared = self.shared.as_mut().ok_or("missing shared exploration")?;
+            shared.routine = Routine::None;
+            shared.rest_goal = None;
             if let Some(id) = shared.goal {
                 let goal = self.arena.interests()[id];
                 if hunter.dist(goal) < 0.38 * l || self.travel_time > 9.0 {
@@ -1062,6 +1270,7 @@ impl Hunt {
                     .max_by(|(a, pa), (b, pb)| {
                         let score = |id: usize, p: Vec2| {
                             ((now - shared.visits[id]) / 25.0).min(2.0) - 0.10 * hunter.dist(p) / l
+                                + shared.preferences[id]
                         };
                         score(*a, **pa).total_cmp(&score(*b, **pb))
                     })
@@ -1085,10 +1294,19 @@ impl Hunt {
                 self.ground(GroundCommand::default())?;
             }
         } else {
+            let s = self.shared.as_mut().expect("shared context");
+            s.routine = Routine::None;
+            s.rest_goal = None;
             self.phase = HuntPhase::Observe;
             self.ground(GroundCommand::default())?;
         }
-        let effort = procedural_needs::effort(&self.motor, before, self.frame.body);
+        let effort = procedural_needs::effort(&self.motor, before, self.frame.body).max(
+            if self.routine() == Routine::Groom {
+                0.08
+            } else {
+                0.0
+            },
+        );
         self.physiology.advance(
             dt * SHARED_METABOLISM,
             effort,
@@ -1304,6 +1522,9 @@ impl Hunt {
                     } else {
                         (1.95, 1.65, 0.25)
                     };
+                let bias = self.approach_bias();
+                let trigger = trigger - bias;
+                let stand_off = stand_off - bias;
                 let offset = live
                     .filter(|estimate| {
                         let moving_away = (estimate
@@ -1369,8 +1590,10 @@ impl Hunt {
                 } else {
                     (0.07, 0.96, 1.24)
                 };
+                let bias = self.approach_bias();
                 let predicted = observed + velocity * lead;
-                self.drive(predicted, 0.13, stand_off * l)?;
+                self.drive(predicted, 0.13, (stand_off - bias) * l)?;
+                let trigger = trigger - bias;
                 if distance > 1.52 * l {
                     self.enter(HuntPhase::Intercept);
                 } else if live
