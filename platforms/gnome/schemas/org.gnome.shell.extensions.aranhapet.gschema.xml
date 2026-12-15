@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.aranhapet" path="/org/gnome/shell/extensions/aranhapet/">
+    <key name="pixels-per-mm" type="d"><range min="2.0" max="16.0"/><default>10.0</default><summary>Pixels por milímetro</summary></key>
+    <key name="fps" type="i"><range min="30" max="60"/><default>60</default><summary>Frames por segundo</summary></key>
+    <key name="show-insects" type="b"><default>true</default><summary>Mostrar presas</summary></key>
+    <key name="show-water" type="b"><default>true</default><summary>Mostrar água</summary></key>
+    <key name="show-patches" type="b"><default>false</default><summary>Mostrar marcadores de substrato</summary></key>
+    <key name="monitor-mode" type="s"><choices><choice value="primary"/><choice value="secondary"/><choice value="all"/></choices><default>'primary'</default><summary>Monitores do habitat</summary></key>
+    <key name="active-colony" type="s"><default>'original:1,1,1,1,1'</default><summary>Identidade da colônia ativa</summary></key>
+    <key name="saved-colonies" type="as"><default>[]</default><summary>Colônias criadas nas preferências</summary></key>
+    <key name="show-corpses" type="b"><default>true</default><summary>Mostrar aranhas mortas</summary></key>
+  </schema>
+</schemalist>

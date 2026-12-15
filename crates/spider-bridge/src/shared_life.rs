@@ -60,6 +60,10 @@ pub struct Config {
     pub maratus_females: u8,
     #[serde(default, skip_serializing_if = "zero")]
     pub misumena: u8,
+    /// Optional physical habitat size for a fresh desktop session (mm).
+    /// None preserves the original research arena and checkpoint signatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_mm: Option<[u16; 2]>,
 }
 
 impl Default for Config {
@@ -75,6 +79,7 @@ impl Default for Config {
             maratus: 0,
             maratus_females: 0,
             misumena: 0,
+            desktop_mm: None,
         }
     }
 }
@@ -334,11 +339,26 @@ impl Config {
         self.maratus > 0 || self.maratus_females > 0 || self.misumena > 0
     }
     pub fn dimensions(self) -> (f64, f64) {
+        if let Some([w, h]) = self.desktop_mm {
+            return (f64::from(w), f64::from(h));
+        }
+        self.reference_dimensions()
+    }
+    fn reference_dimensions(self) -> (f64, f64) {
         if self.expanded() {
             (250.0, 175.0)
         } else {
             (WIDTH_MM, HEIGHT_MM)
         }
+    }
+    // Scale only habitat landmarks, never an animal, radius or speed.
+    fn terrain_point(self, p: Vec2) -> Vec2 {
+        if self.desktop_mm.is_none() {
+            return p;
+        }
+        let (w, h) = self.dimensions();
+        let (rw, rh) = self.reference_dimensions();
+        Vec2::new(p.x * w / rw, p.y * h / rh)
     }
     fn population_cap(self) -> usize {
         if self.expanded() {
@@ -370,10 +390,13 @@ impl std::fmt::Debug for Config {
                 .field("maratus_females", &self.maratus_females)
                 .field("misumena", &self.misumena);
         }
+        if let Some(size) = self.desktop_mm {
+            d.field("desktop_mm", &size);
+        }
         d.finish()
     }
 }
-fn flower_patches() -> [crate::biology::Patch; 4] {
+fn flower_patches(config: Config) -> [crate::biology::Patch; 4] {
     use crate::biology::Patch;
     [
         Patch {
@@ -397,6 +420,10 @@ fn flower_patches() -> [crate::biology::Patch; 4] {
             yellow: 0.0,
         },
     ]
+    .map(|mut patch| {
+        patch.center = config.terrain_point(patch.center);
+        patch
+    })
 }
 fn bounds(config: Config) -> Result<Rect, String> {
     let (w, h) = config.dimensions();
@@ -430,6 +457,13 @@ impl SharedLife {
         if !(1..=6).contains(&config.prey_spacing) {
             return Err("prey spacing must be 1–6".into());
         }
+        if config.desktop_mm.is_some_and(|[w, h]| {
+            !(160..=1000).contains(&w)
+                || !(96..=1000).contains(&h)
+                || config.encounter != Encounter::Normal
+        }) {
+            return Err("desktop habitat must be 160–1000 × 96–1000 mm, normal encounter".into());
+        }
         let population = [
             config.phidippus,
             config.trochosa,
@@ -457,17 +491,22 @@ impl SharedLife {
             );
         }
         let base = bounds(config)?;
-        let obstacles = vec![Rect::new(Vec2::new(13.0, -52.0), Vec2::new(27.0, -38.0))?];
+        let obstacles = vec![Rect::new(
+            config.terrain_point(Vec2::new(13.0, -52.0)),
+            config.terrain_point(Vec2::new(27.0, -38.0)),
+        )?];
         let empty = Arena::new(base, obstacles.clone(), Vec::new())?;
-        let water = config.water.then_some(Vec2::new(0.0, 12.0));
+        let water = config
+            .water
+            .then_some(config.terrain_point(Vec2::new(0.0, 12.0)));
         let mut terrain_rng = Pcg32::new(config.seed, 0x5445_5252);
         let mut points = Vec::new();
         let expansion = if config.expanded() { 1.25 } else { 1.0 };
         for _ in 0..200 {
-            let p = Vec2::new(
+            let p = config.terrain_point(Vec2::new(
                 terrain_rng.range(-67.0 * expansion, 67.0 * expansion),
                 terrain_rng.range(-43.0 * expansion, 43.0 * expansion),
-            );
+            ));
             if empty.clear(p, p, 20.0) && points.iter().all(|&q: &Vec2| p.dist(q) > 12.0) {
                 points.push(p);
                 if points.len() == 14 {
@@ -479,7 +518,7 @@ impl SharedLife {
             return Err("too few exploration locations".into());
         }
         if config.expanded() {
-            points.extend(flower_patches().iter().map(|p| p.center));
+            points.extend(flower_patches(config).iter().map(|p| p.center));
         }
         let arena = Arena::new(base, obstacles.clone(), points.clone())?;
         let mut animals: Vec<Animal> = Vec::new();
@@ -507,11 +546,11 @@ impl SharedLife {
         ));
         for (id, taxon) in species_list.into_iter().enumerate() {
             let species = taxon.controller();
-            let origin = if species == Species::Phidippus {
+            let origin = config.terrain_point(if species == Species::Phidippus {
                 Vec2::new(-44.0, -13.0)
             } else {
                 Vec2::new(44.0, 22.0)
-            };
+            });
             let hunt =
                 Hunt::load_taxon(root, taxon, Kind::Ant)?.with_refined_gestures(config.expanded());
             let mm_per_u = hunt.motor().rig().units.mm_to_u(1.0)?.recip();
@@ -534,7 +573,10 @@ impl SharedLife {
                         (-8..=8)
                             .flat_map(|x| {
                                 (-5..=5).map(move |y| {
-                                    Vec2::new(f64::from(x) * 10.0, f64::from(y) * 10.0)
+                                    config.terrain_point(Vec2::new(
+                                        f64::from(x) * 10.0,
+                                        f64::from(y) * 10.0,
+                                    ))
                                 })
                             })
                             .filter(|p| spawn_clear(*p))
@@ -571,7 +613,7 @@ impl SharedLife {
                         )
                     }
                 }
-                Encounter::Ambush => (flower_patches()[0].center, 0.0, 0.83),
+                Encounter::Ambush => (flower_patches(config)[0].center, 0.0, 0.83),
                 Encounter::Face => (
                     Vec2::new(if first { -12.0 } else { 12.0 }, 0.0),
                     if first { 0.0 } else { std::f64::consts::PI },
@@ -763,7 +805,7 @@ impl SharedLife {
                 let mut direction = Vec2::from_angle(insect.prey.heading() + angle);
                 if self.config.expanded() && insect.prey.kind == Kind::Fly {
                     let pos = insect.prey.position.xy();
-                    if let Some(p) = flower_patches()
+                    if let Some(p) = flower_patches(self.config)
                         .into_iter()
                         .filter(|p| p.center.dist(pos) < 38.0)
                         .min_by(|a, b| a.center.dist(pos).total_cmp(&b.center.dist(pos)))
@@ -1696,7 +1738,7 @@ impl SharedLife {
                 .iter()
                 .map(|&p| {
                     let substrate = if a.taxon() == Taxon::Misumena {
-                        flower_patches()
+                        flower_patches(self.config)
                             .iter()
                             .find(|patch| patch.contains(p))
                             .map_or(0.0, |patch| {
@@ -2202,13 +2244,13 @@ impl SharedLife {
         if !self.config.expanded() {
             return Vec::new();
         }
-        flower_patches().to_vec()
+        flower_patches(self.config).to_vec()
     }
     fn update_pigment(&mut self) -> Result<(), String> {
         if !self.config.expanded() {
             return Ok(());
         }
-        let patches = flower_patches();
+        let patches = flower_patches(self.config);
         for a in &mut self.animals {
             if a.taxon() != Taxon::Misumena || a.vitality.death.is_some() {
                 continue;
