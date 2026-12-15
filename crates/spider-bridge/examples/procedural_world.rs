@@ -154,7 +154,7 @@ fn report(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let output = PathBuf::from(args.next().ok_or(
-        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay] [--encounter face|jump|wolf|corner] [--phidippus N] [--trochosa N]")?);
+        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay|--live] [--encounter face|jump|wolf|corner] [--phidippus N] [--trochosa N]")?);
     let seconds = args.next().ok_or("missing seconds")?.parse::<u64>()?;
     if !(1..=3600).contains(&seconds) {
         return Err("seconds must be 1–3600".into());
@@ -163,9 +163,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut configured = false;
     let mut resume = None;
     let mut replay = false;
+    let mut live = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--replay" => replay = true,
+            "--live" => live = true,
             "--phidippus" => {
                 config.phidippus = args.next().ok_or("missing Phidippus count")?.parse()?;
                 configured = true;
@@ -216,6 +218,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         SharedLife::new(&root, config)?
     };
     fs::create_dir_all(&output)?;
+    if live {
+        if replay {
+            return Err("--live and --replay are mutually exclusive".into());
+        }
+        return live_loop(world, &root, &output);
+    }
     let mut timeline = BufWriter::new(File::create(output.join("survival.tsv"))?);
     writeln!(timeline, "seconds\tspecies\thealth\thunger\tenergy\tfatigue\thydration\tmeals\tdistance_mm\tdeath\tpopulation\tspawned\tcaptures\tescapes\tconsumed\tcarcasses\tattempts\tdrinks\tphase\tsocial\tpeer_meals_individual\tencounters\tevades\tdisplays\tpeer_attacks\tpeer_jumps\tpeer_bites\tpeer_kills\tpeer_meals\tid\troutine\tknown_cells\tgrooms\tinspections\tshelters\tlearned_hunts\tlearned_attacks")?;
     let mut trace = if replay {
@@ -315,5 +323,75 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         world.elapsed(),
         world.totals()
     );
+    Ok(())
+}
+
+// Line protocol: one complete JSON frame or ERR line per request.
+// Only this loop owns the simulation; commands occur at tick boundaries.
+fn live_loop(
+    mut world: SharedLife,
+    root: &Path,
+    output: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use spider_core::Vec2;
+    use spider_eco::ground::Kind;
+    use std::io::{self, BufRead};
+    let checkpoint = output.join("world.ron");
+    let stdin = io::stdin();
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    frame(&mut out, &world)?;
+    out.flush()?;
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.len() > 4096 {
+            writeln!(out, "ERR command too long")?;
+            out.flush()?;
+            continue;
+        }
+        let words: Vec<_> = line.split_whitespace().collect();
+        let result: Result<(), String> = match words.as_slice() {
+            ["frame"] => Ok(()),
+            ["step", n] => match n.parse::<u64>() {
+                Ok(n) if (1..=240).contains(&n) => {
+                    // A physics failure is fatal; never serve a partly advanced world.
+                    world.advance_ticks(n)?;
+                    Ok(())
+                }
+                _ => Err("step must be 1–240 ticks".into()),
+            },
+            ["spawn", kind, x, y, heading] => {
+                let kind = Kind::ALL.into_iter().find(|k| k.id() == *kind);
+                match (
+                    kind,
+                    x.parse::<f64>(),
+                    y.parse::<f64>(),
+                    heading.parse::<f64>(),
+                ) {
+                    (Some(k), Ok(x), Ok(y), Ok(h)) => {
+                        world.introduce_insect(k, Vec2::new(x, y), h).map(|_| ())
+                    }
+                    _ => Err("invalid insect introduction".into()),
+                }
+            }
+            ["save"] => world.save(&checkpoint),
+            ["load"] => SharedLife::load(root, &checkpoint).map(|saved| {
+                world = saved;
+            }),
+            ["quit"] => {
+                world.save(&checkpoint)?;
+                frame(&mut out, &world)?;
+                out.flush()?;
+                return Ok(());
+            }
+            _ => Err("unknown live command".into()),
+        };
+        match result {
+            Ok(()) => frame(&mut out, &world)?,
+            Err(e) => writeln!(out, "ERR {}", e.replace(['\n', '\r'], " "))?,
+        }
+        out.flush()?;
+    }
+    // EOF is an orderly close, not a reset of the world.
+    world.save(&checkpoint)?;
     Ok(())
 }

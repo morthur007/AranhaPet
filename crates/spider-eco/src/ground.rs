@@ -1,7 +1,7 @@
 //! Canonical prey and contact stages for the procedural flat-world session.
 use spider_core::{vec3::Vec3, Vec2};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Ant,
     Fly,
@@ -37,7 +37,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PreyState {
     Free,
     Detected,
@@ -48,7 +48,7 @@ pub enum PreyState {
     Consumed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Event {
     Landed,
     TookOff,
@@ -61,7 +61,7 @@ pub enum Event {
     Consumed,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Prey {
     pub kind: Kind,
     pub position: Vec3,

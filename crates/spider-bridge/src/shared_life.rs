@@ -21,13 +21,13 @@ pub const ACTIVE_SPECIES: [Species; 2] = [Species::Phidippus, Species::Trochosa]
 const POPULATION_CAP: usize = 18;
 const START_POPULATION: usize = 10;
 const TICKS_PER_SECOND: u64 = 240;
-const CHECKPOINT_VERSION: u32 = 3;
+const CHECKPOINT_VERSION: u32 = 4;
 pub const MAX_ANIMALS: usize = 8;
 fn one() -> u8 {
     1
 }
-// Replay-based persistence is exact within this version, but bounded.
-const MAX_TICKS: u64 = 240 * 3600;
+// Direct snapshots do not require replay; cap numerical horizon at ten simulated years.
+const MAX_TICKS: u64 = 240 * 86_400 * 365 * 10;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encounter {
@@ -67,7 +67,7 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Social {
     mode: Mode,
     peer: Option<usize>,
@@ -153,7 +153,7 @@ impl Animal {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Insect {
     pub id: u64,
     pub prey: Prey,
@@ -183,11 +183,110 @@ pub struct Totals {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Save {
+struct LegacySave {
     version: u32,
     config: Config,
     tick: u64,
     fingerprint: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AnimalSnapshot {
+    species: Species,
+    hunt: crate::procedural_hunt::HuntSnapshot,
+    mm_per_u: f64,
+    sense: Perception,
+    target: Option<u64>,
+    cooldown: Option<(u64, u64)>,
+    vitality: Vitality,
+    death_tick: Option<u64>,
+    distance_mm: f64,
+    social: Social,
+    cognition: Cognition,
+    peer_cues: Vec<Option<Cue>>,
+    peer_meals: u64,
+    carcass_consumed: bool,
+}
+
+impl Animal {
+    fn snapshot(&self) -> AnimalSnapshot {
+        AnimalSnapshot {
+            species: self.species,
+            hunt: self.hunt.snapshot(),
+            mm_per_u: self.mm_per_u,
+            sense: self.sense.clone(),
+            target: self.target,
+            cooldown: self.cooldown,
+            vitality: self.vitality,
+            death_tick: self.death_tick,
+            distance_mm: self.distance_mm,
+            social: self.social,
+            cognition: self.cognition.clone(),
+            peer_cues: self.peer_cues.clone(),
+            peer_meals: self.peer_meals,
+            carcass_consumed: self.carcass_consumed,
+        }
+    }
+
+    fn restore_snapshot(&mut self, state: AnimalSnapshot) -> Result<(), String> {
+        if self.species != state.species
+            || self.mm_per_u.to_bits() != state.mm_per_u.to_bits()
+            || !state.distance_mm.is_finite()
+            || state.distance_mm < 0.0
+            || (state.vitality.death.is_some() != state.death_tick.is_some())
+            || (state.vitality.health == 0.0) != state.vitality.death.is_some()
+        {
+            return Err("invalid snapshot animal identity or vitality".into());
+        }
+        self.hunt.restore_snapshot(state.hunt)?;
+        self.sense = state.sense;
+        self.target = state.target;
+        self.cooldown = state.cooldown;
+        self.vitality = state.vitality;
+        self.death_tick = state.death_tick;
+        self.distance_mm = state.distance_mm;
+        self.social = state.social;
+        self.cognition = state.cognition;
+        self.peer_cues = state.peer_cues;
+        self.peer_meals = state.peer_meals;
+        self.carcass_consumed = state.carcass_consumed;
+        Ok(())
+    }
+}
+
+// Static geometry is rebuilt once from the saved configuration and verified.
+// The payload stores all mutable simulation state, not just visible poses.
+#[derive(Serialize, Deserialize)]
+struct WorldSnapshot {
+    tick: u64,
+    water_ready: f64,
+    animals: Vec<AnimalSnapshot>,
+    insects: Vec<Insect>,
+    rng: Pcg32,
+    next_id: u64,
+    totals: Totals,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotFile {
+    version: u32,
+    config: Config,
+    static_signature: u64,
+    checksum: u64,
+    payload: String,
+}
+
+const MAX_SAVE_BYTES: u64 = 16 * 1024 * 1024;
+const LEGACY_MAX_TICKS: u64 = 240 * 3600;
+
+fn hash_bytes(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+fn snapshot_checksum(config: Config, signature: u64, payload: &str) -> u64 {
+    hash_bytes(format!("{config:?}|{signature}|{payload}").bytes())
 }
 
 pub struct SharedLife {
@@ -1504,7 +1603,7 @@ impl SharedLife {
 
     pub fn step(&mut self) -> Result<(), String> {
         if self.tick >= MAX_TICKS {
-            return Err("shared world replay checkpoint limit reached (3600 s)".into());
+            return Err("shared world numerical tick horizon reached".into());
         }
         self.tick += 1;
         let interval = 12 * TICKS_PER_SECOND * u64::from(self.config.prey_spacing);
@@ -1620,7 +1719,7 @@ impl SharedLife {
 
     /// Fingerprint visible physical state, ecology, needs and learned outcomes.
     /// Reconstruction additionally replays hidden motor/sense/RNG state.
-    pub fn fingerprint(&self) -> u64 {
+    fn legacy_fingerprint(&self) -> u64 {
         let mut text = format!(
             "{:?}|{}|{:?}|{}|{}|{:?}|{:?}",
             self.config,
@@ -1666,16 +1765,103 @@ impl SharedLife {
         })
     }
 
+    fn static_signature(&self) -> u64 {
+        use std::fmt::Write as _;
+        let mut text = format!("{:?}|{:?}|{:?}", self.config, self.arena, self.water);
+        for a in &self.animals {
+            write!(
+                &mut text,
+                "|{:?}|{:?}",
+                a.hunt.motor().rig(),
+                a.hunt.motor().profile()
+            )
+            .expect("write to String");
+        }
+        hash_bytes(text.bytes())
+    }
+
+    fn snapshot_payload(&self) -> Result<String, String> {
+        ron::to_string(&WorldSnapshot {
+            tick: self.tick,
+            water_ready: self.water_ready,
+            animals: self.animals.iter().map(Animal::snapshot).collect(),
+            insects: self.insects.clone(),
+            rng: self.rng.clone(),
+            next_id: self.next_id,
+            totals: self.totals,
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Complete mutable-state fingerprint, including hidden controllers.
+    pub fn fingerprint(&self) -> u64 {
+        let payload = self.snapshot_payload().expect("serializable world state");
+        snapshot_checksum(self.config, self.static_signature(), &payload)
+    }
+
+    /// An explicit external ecological event. No automatic success is granted.
+    pub fn introduce_insect(
+        &mut self,
+        kind: Kind,
+        position: Vec2,
+        heading: f64,
+    ) -> Result<u64, String> {
+        let (radius, _) = profile(kind);
+        if self.insects.len() >= POPULATION_CAP {
+            return Err("insect population cap reached".into());
+        }
+        if !position.is_finite()
+            || !heading.is_finite()
+            || !self.arena.clear(position, position, radius)
+            || self
+                .animals
+                .iter()
+                .any(|a| !a.carcass_consumed && a.center().dist(position) < 1.3 * a.body_mm())
+            || self
+                .insects
+                .iter()
+                .any(|i| i.prey.position.xy().dist(position) < radius + i.prey.radius())
+        {
+            return Err("insect introduction position is occupied or outside habitat".into());
+        }
+        let id = self.next_id;
+        let next_id = id.checked_add(1).ok_or("insect identity exhausted")?;
+        let turn_at = self.tick + (self.rng.range(0.6, 3.2) / DT).ceil() as u64;
+        self.insects.push(Insect {
+            id,
+            prey: Prey::sized(kind, position, Vec2::from_angle(heading), radius),
+            owner: None,
+            turn_at,
+            pulse: None,
+        });
+        self.next_id = next_id;
+        self.totals.spawned += 1;
+        self.validate()?;
+        Ok(id)
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let data = ron::to_string(&Save {
+        self.validate()?;
+        let payload = self.snapshot_payload()?;
+        let static_signature = self.static_signature();
+        let checksum = snapshot_checksum(self.config, static_signature, &payload);
+        let data = ron::to_string(&SnapshotFile {
             version: CHECKPOINT_VERSION,
             config: self.config,
-            tick: self.tick,
-            fingerprint: self.fingerprint(),
+            static_signature,
+            checksum,
+            payload,
         })
         .map_err(|e| e.to_string())?;
+        if data.len() as u64 > MAX_SAVE_BYTES {
+            return Err("snapshot exceeds file size limit".into());
+        }
         let mut name = path.as_os_str().to_owned();
-        name.push(format!(".{}.tmp", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        name.push(format!(".{}.{nonce}.tmp", std::process::id()));
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1683,24 +1869,98 @@ impl SharedLife {
             .map_err(|e| e.to_string())?;
         let result = file
             .write_all(data.as_bytes())
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&name, path));
+            .and_then(|()| file.sync_all());
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&name, path));
         if result.is_err() {
             let _ = fs::remove_file(&name);
         }
-        result.map_err(|e| e.to_string())
+        result.map_err(|e| e.to_string())?;
+        // Directory fsync makes the rename durable on Unix.
+        #[cfg(unix)]
+        {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            fs::File::open(parent)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn load(root: &Path, path: &Path) -> Result<Self, String> {
-        let save: Save = ron::from_str(&fs::read_to_string(path).map_err(|e| e.to_string())?)
+        use std::io::Read;
+        let mut input = String::new();
+        fs::File::open(path)
+            .map_err(|e| e.to_string())?
+            .take(MAX_SAVE_BYTES + 1)
+            .read_to_string(&mut input)
             .map_err(|e| e.to_string())?;
-        if save.version != CHECKPOINT_VERSION || save.tick > MAX_TICKS {
-            return Err("unsupported shared world checkpoint".into());
+        if input.len() as u64 > MAX_SAVE_BYTES {
+            return Err("snapshot exceeds file size limit".into());
+        }
+        // Compatibility with I4's replay checkpoint. Only this legacy path
+        // replays history. The next save writes a direct v4 snapshot.
+        let save: SnapshotFile = match ron::from_str(&input) {
+            Ok(save) => save,
+            Err(direct_error) => {
+                let old: LegacySave = ron::from_str(&input)
+                    .map_err(|_| format!("invalid snapshot: {direct_error}"))?;
+                if old.version != 3 || old.tick > LEGACY_MAX_TICKS {
+                    return Err("unsupported legacy checkpoint".into());
+                }
+                let mut world = Self::new(root, old.config)?;
+                world.advance_ticks(old.tick)?;
+                if world.legacy_fingerprint() != old.fingerprint {
+                    return Err("legacy checkpoint replay mismatch".into());
+                }
+                return Ok(world);
+            }
+        };
+        if save.version != CHECKPOINT_VERSION
+            || snapshot_checksum(save.config, save.static_signature, &save.payload) != save.checksum
+        {
+            return Err("unsupported or corrupted snapshot".into());
+        }
+        let state: WorldSnapshot = ron::from_str(&save.payload).map_err(|e| e.to_string())?;
+        if state.tick > MAX_TICKS
+            || !state.water_ready.is_finite()
+            || state.water_ready < 0.0
+            || state.next_id == 0
+            || state.insects.len() > POPULATION_CAP
+        {
+            return Err("invalid snapshot world state".into());
         }
         let mut world = Self::new(root, save.config)?;
-        world.advance_ticks(save.tick)?;
-        if world.fingerprint() != save.fingerprint {
-            return Err("checkpoint replay mismatch: code/rig/config changed".into());
+        if world.static_signature() != save.static_signature
+            || state.animals.len() != world.animals.len()
+        {
+            return Err("snapshot static rig or habitat mismatch".into());
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for insect in &state.insects {
+            if insect.id == 0
+                || insect.id >= state.next_id
+                || !ids.insert(insect.id)
+                || insect.owner.is_some_and(|id| id >= state.animals.len())
+            {
+                return Err("invalid saved insect identity or owner".into());
+            }
+        }
+        world.tick = state.tick;
+        world.water_ready = state.water_ready;
+        world.insects = state.insects;
+        world.rng = state.rng;
+        world.next_id = state.next_id;
+        world.totals = state.totals;
+        for (animal, saved) in world.animals.iter_mut().zip(state.animals) {
+            animal.restore_snapshot(saved)?;
+        }
+        world.validate()?;
+        if world.fingerprint() != save.checksum {
+            return Err("snapshot restoration fingerprint mismatch".into());
         }
         Ok(world)
     }

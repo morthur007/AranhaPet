@@ -3,7 +3,7 @@
 use spider_core::{vec3::Vec3, Vec2};
 use std::{collections::BTreeMap, f64::consts::PI};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SenseSpecies {
     Phidippus,
     Trochosa,
@@ -20,7 +20,9 @@ pub enum PreyClass {
     Caterpillar,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum Channel {
     Peripheral,
     Inspection,
@@ -58,7 +60,7 @@ pub struct GroundPulse {
     pub amplitude: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Evidence {
     pub channel: Channel,
     pub position: Vec2,
@@ -71,13 +73,15 @@ pub struct Evidence {
     pub sampled_at: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum LandmarkKind {
     Interest,
     SilkAnchor,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Landmark {
     pub kind: LandmarkKind,
     pub position: Vec2,
@@ -85,7 +89,7 @@ pub struct Landmark {
     pub seen_at: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WebCue {
     pub edge: usize,
     pub position: Vec2,
@@ -94,13 +98,14 @@ pub struct WebCue {
     pub heard_at: f64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Vision {
     range: f64,
     half_angle: f64,
     resolution: f64,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Profile {
     peripheral: Vision,
     inspection: Vision,
@@ -147,11 +152,13 @@ impl SenseSpecies {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Reading {
     evidence: Evidence,
     visual_epoch: u64,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Perception {
     species: SenseSpecies,
     profile: Profile,

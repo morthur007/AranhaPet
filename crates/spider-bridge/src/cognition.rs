@@ -9,7 +9,7 @@ pub const VISUAL_TICKS: u64 = 8;
 pub const VIBRATION_TICKS: u64 = 4;
 const MAX_CELLS: usize = 320;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Personality {
     pub boldness: f64,
     pub curiosity: f64,
@@ -40,7 +40,7 @@ impl Personality {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Routine {
     #[default]
     None,
@@ -49,7 +49,7 @@ pub enum Routine {
     Shelter,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Cell {
     visits: u32,
     last_visit: u64,
@@ -69,7 +69,7 @@ pub struct Place {
     pub water: bool,
     pub safety: f64,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Record {
     pub attempts: u64,
     pub successes: u64,
@@ -83,14 +83,14 @@ impl Record {
         self.successes += u64::from(success);
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Learning {
     pub evade: Record,
     pub defend: Record,
     pub attack: Record,
     pub hunt: Record,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PeerHistory {
     pub encounters: u64,
     pub bites_received: u64,
@@ -98,14 +98,14 @@ pub struct PeerHistory {
     pub defend: Record,
     pub attack: Record,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 struct Trial {
     peer: usize,
     mode: Mode,
     health: f64,
     separation: f64,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Cognition {
     pub traits: Personality,
     pub learning: Learning,

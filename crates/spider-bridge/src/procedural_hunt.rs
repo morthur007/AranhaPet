@@ -29,7 +29,7 @@ fn smooth(value: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HuntPhase {
     Observe,
     Explore,
@@ -51,7 +51,7 @@ pub enum HuntPhase {
     Done,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Leap {
     base: Frame3D,
     offset: Vec2,
@@ -59,7 +59,7 @@ struct Leap {
     gravity: f64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SharedContext {
     traits: crate::cognition::Personality,
     preferences: Vec<f64>,
@@ -107,6 +107,138 @@ pub struct Hunt {
     prey_age: f64,
     meals: u64,
     shared: Option<SharedContext>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct HuntSnapshot {
+    motor: crate::procedural_gait::GaitSnapshot,
+    prey: Vec<Prey>,
+    events: Vec<Event>,
+    phase: HuntPhase,
+    phase_time: f64,
+    tick: u64,
+    frame: Frame3D,
+    leap: Option<Leap>,
+    perception: Perception,
+    physiology: Physiology,
+    brain: Brain,
+    inspected_prey: bool,
+    last_sighting: Option<Evidence>,
+    last_class: Option<PreyClass>,
+    search_point: Vec2,
+    search_direction: Vec2,
+    search_index: usize,
+    lunge_direction: Vec2,
+    ground_trim: Vec2,
+    continuous: bool,
+    water: Option<Water>,
+    explore_index: usize,
+    travel_time: f64,
+    prey_age: f64,
+    meals: u64,
+    shared: Option<SharedContext>,
+}
+
+impl Hunt {
+    pub(crate) fn snapshot(&self) -> HuntSnapshot {
+        HuntSnapshot {
+            motor: self.motor.snapshot(),
+            prey: self.prey.clone(),
+            events: self.events.clone(),
+            phase: self.phase,
+            phase_time: self.phase_time,
+            tick: self.tick,
+            frame: self.frame.clone(),
+            leap: self.leap.clone(),
+            perception: self.perception.clone(),
+            physiology: self.physiology.clone(),
+            brain: self.brain.clone(),
+            inspected_prey: self.inspected_prey,
+            last_sighting: self.last_sighting,
+            last_class: self.last_class,
+            search_point: self.search_point,
+            search_direction: self.search_direction,
+            search_index: self.search_index,
+            lunge_direction: self.lunge_direction,
+            ground_trim: self.ground_trim,
+            continuous: self.continuous,
+            water: self.water.clone(),
+            explore_index: self.explore_index,
+            travel_time: self.travel_time,
+            prey_age: self.prey_age,
+            meals: self.meals,
+            shared: self.shared.clone(),
+        }
+    }
+
+    pub(crate) fn restore_snapshot(&mut self, state: HuntSnapshot) -> Result<(), String> {
+        let Some(shared) = &state.shared else {
+            return Err("missing shared hunter context".into());
+        };
+        if !state.continuous
+            || !self.motor.snapshot_frame_valid(&state.frame)
+            || shared.visits.len() != self.arena.interests().len()
+            || shared.preferences.len() != self.arena.interests().len()
+            || shared.goal.is_some_and(|id| id >= shared.visits.len())
+            || state.prey.len() > 1
+            || state.search_index >= 3
+            || !state.phase_time.is_finite()
+            || state.phase_time < 0.0
+            || !state.brain.experience().valid()
+            || state.leap.as_ref().is_some_and(|l| {
+                !self.motor.snapshot_frame_valid(&l.base)
+                    || !l.offset.is_finite()
+                    || !l.duration.is_finite()
+                    || l.duration <= 0.0
+                    || !l.gravity.is_finite()
+                    || l.gravity <= 0.0
+            })
+        {
+            return Err("invalid saved hunt state".into());
+        }
+        let needs = state.physiology.state();
+        if ![
+            needs.hunger,
+            needs.energy,
+            needs.fatigue,
+            needs.hydration,
+            needs.curiosity,
+            needs.fear,
+        ]
+        .into_iter()
+        .all(|v| (0.0..=1.0).contains(&v))
+            || needs.silk.is_some()
+        {
+            return Err("invalid saved physiology".into());
+        }
+        self.motor.restore_snapshot(state.motor)?;
+        self.prey = state.prey;
+        self.events = state.events;
+        self.phase = state.phase;
+        self.phase_time = state.phase_time;
+        self.tick = state.tick;
+        self.frame = state.frame;
+        self.leap = state.leap;
+        self.perception = state.perception;
+        self.physiology = state.physiology;
+        self.brain = state.brain;
+        self.inspected_prey = state.inspected_prey;
+        self.last_sighting = state.last_sighting;
+        self.last_class = state.last_class;
+        self.search_point = state.search_point;
+        self.search_direction = state.search_direction;
+        self.search_index = state.search_index;
+        self.lunge_direction = state.lunge_direction;
+        self.ground_trim = state.ground_trim;
+        self.continuous = state.continuous;
+        self.water = state.water;
+        self.explore_index = state.explore_index;
+        self.travel_time = state.travel_time;
+        self.prey_age = state.prey_age;
+        self.meals = state.meals;
+        self.shared = state.shared;
+        Ok(())
+    }
 }
 
 impl Hunt {

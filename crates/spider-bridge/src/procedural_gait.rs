@@ -125,13 +125,13 @@ impl GaitProfile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct GroundCommand {
     pub velocity: Vec2,
     pub yaw_rate: f64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Swing {
     group: usize,
     progress: f64,
@@ -177,6 +177,84 @@ pub struct ProceduralGait {
     until_step: f64,
     swing: Option<Swing>,
     limited: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct GaitSnapshot {
+    frame: Frame3D,
+    filtered: GroundCommand,
+    actual: GroundCommand,
+    next_group: usize,
+    until_step: f64,
+    swing: Option<Swing>,
+    limited: bool,
+}
+
+impl ProceduralGait {
+    pub(crate) fn snapshot(&self) -> GaitSnapshot {
+        GaitSnapshot {
+            frame: self.frame.clone(),
+            filtered: self.filtered,
+            actual: self.actual,
+            next_group: self.next_group,
+            until_step: self.until_step,
+            swing: self.swing,
+            limited: self.limited,
+        }
+    }
+
+    pub(crate) fn snapshot_frame_valid(&self, frame: &Frame3D) -> bool {
+        let body = frame.body;
+        frame.legs.len() == self.rig.legs.len()
+            && frame.issues.is_empty()
+            && body.origin.is_finite()
+            && [
+                body.yaw,
+                body.pitch,
+                body.roll,
+                body.abdomen_pitch,
+                body.abdomen_yaw,
+            ]
+            .into_iter()
+            .all(f64::is_finite)
+            && frame.legs.iter().zip(&self.rig.legs).all(|(leg, model)| {
+                leg.name == model.name
+                    && leg.anatomy == model.anatomy
+                    && leg.target.is_finite()
+                    && leg.geometry.as_ref().is_ok_and(|g| {
+                        g.reach_margin.is_finite() && g.joints.iter().all(|p| p.is_finite())
+                    })
+            })
+    }
+
+    pub(crate) fn restore_snapshot(&mut self, state: GaitSnapshot) -> Result<(), String> {
+        if !self.snapshot_frame_valid(&state.frame)
+            || state.next_group > 1
+            || !state.until_step.is_finite()
+            || !state.filtered.velocity.is_finite()
+            || !state.actual.velocity.is_finite()
+            || !state.filtered.yaw_rate.is_finite()
+            || !state.actual.yaw_rate.is_finite()
+            || state.swing.is_some_and(|s| {
+                s.group > 1
+                    || !(0.0..=1.0).contains(&s.progress)
+                    || !s.cadence.is_finite()
+                    || s.start.iter().any(|p| !p.is_finite())
+                    || s.end.iter().any(|p| !p.is_finite())
+                    || s.recovery_lift.is_some_and(|v| !v.is_finite())
+            })
+        {
+            return Err("invalid saved gait state".into());
+        }
+        self.frame = state.frame;
+        self.filtered = state.filtered;
+        self.actual = state.actual;
+        self.next_group = state.next_group;
+        self.until_step = state.until_step;
+        self.swing = state.swing;
+        self.limited = state.limited;
+        Ok(())
+    }
 }
 
 impl ProceduralGait {

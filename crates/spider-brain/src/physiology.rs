@@ -13,6 +13,7 @@ pub struct Needs {
     pub silk: Option<f64>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Rates {
     hunger: f64,
     motion: f64,
@@ -49,6 +50,7 @@ impl Rates {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Physiology {
     needs: Needs,
     rates: Rates,

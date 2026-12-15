@@ -1,0 +1,1851 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -777,6 +777,7 @@
+ version = "0.1.0"
+ dependencies = [
+  "proptest",
++ "serde",
+ ]
+ 
+ [[package]]
+diff --git a/crates/spider-brain/src/experience.rs b/crates/spider-brain/src/experience.rs
+--- a/crates/spider-brain/src/experience.rs
++++ b/crates/spider-brain/src/experience.rs
+@@ -100,6 +100,7 @@
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Candidate {
+     pub strategy: Strategy,
+     pub probability: f64,
+@@ -108,6 +109,7 @@
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Decision {
+     pub context: Opportunity,
+     pub strategy: Strategy,
+@@ -115,6 +117,7 @@
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Outcome {
+     pub context: Opportunity,
+     pub strategy: Strategy,
+@@ -123,6 +126,7 @@
+     pub benefit: f64,
+ }
+ 
++#[derive(Clone, serde::Serialize, serde::Deserialize)]
+ pub struct Brain {
+     species: SenseSpecies,
+     experience: Experience,
+diff --git a/crates/spider-brain/src/physiology.rs b/crates/spider-brain/src/physiology.rs
+--- a/crates/spider-brain/src/physiology.rs
++++ b/crates/spider-brain/src/physiology.rs
+@@ -13,6 +13,7 @@
+     pub silk: Option<f64>,
+ }
+ 
++#[derive(Clone, serde::Serialize, serde::Deserialize)]
+ struct Rates {
+     hunger: f64,
+     motion: f64,
+@@ -49,6 +50,7 @@
+     }
+ }
+ 
++#[derive(Clone, serde::Serialize, serde::Deserialize)]
+ pub struct Physiology {
+     needs: Needs,
+     rates: Rates,
+diff --git a/crates/spider-brain/src/senses.rs b/crates/spider-brain/src/senses.rs
+--- a/crates/spider-brain/src/senses.rs
++++ b/crates/spider-brain/src/senses.rs
+@@ -4,6 +4,7 @@
+ use std::{collections::BTreeMap, f64::consts::PI};
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum SenseSpecies {
+     Phidippus,
+     Trochosa,
+@@ -21,6 +22,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum Channel {
+     Peripheral,
+     Inspection,
+@@ -59,6 +61,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Evidence {
+     pub channel: Channel,
+     pub position: Vec2,
+@@ -72,12 +75,14 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum LandmarkKind {
+     Interest,
+     SilkAnchor,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Landmark {
+     pub kind: LandmarkKind,
+     pub position: Vec2,
+@@ -86,6 +91,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct WebCue {
+     pub edge: usize,
+     pub position: Vec2,
+@@ -95,12 +101,14 @@
+ }
+ 
+ #[derive(Clone, Copy)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ struct Vision {
+     range: f64,
+     half_angle: f64,
+     resolution: f64,
+ }
+ 
++#[derive(Clone, serde::Serialize, serde::Deserialize)]
+ struct Profile {
+     peripheral: Vision,
+     inspection: Vision,
+@@ -147,11 +155,13 @@
+     }
+ }
+ 
++#[derive(Clone, serde::Serialize, serde::Deserialize)]
+ struct Reading {
+     evidence: Evidence,
+     visual_epoch: u64,
+ }
+ 
++#[derive(Clone, serde::Serialize, serde::Deserialize)]
+ pub struct Perception {
+     species: SenseSpecies,
+     profile: Profile,
+diff --git a/crates/spider-bridge/src/procedural_gait.rs b/crates/spider-bridge/src/procedural_gait.rs
+--- a/crates/spider-bridge/src/procedural_gait.rs
++++ b/crates/spider-bridge/src/procedural_gait.rs
+@@ -126,12 +126,14 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct GroundCommand {
+     pub velocity: Vec2,
+     pub yaw_rate: f64,
+ }
+ 
+ #[derive(Clone, Copy)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ struct Swing {
+     group: usize,
+     progress: f64,
+@@ -177,6 +179,77 @@
+     until_step: f64,
+     swing: Option<Swing>,
+     limited: bool,
++}
++
++
++#[derive(serde::Serialize, serde::Deserialize)]
++pub(crate) struct GaitSnapshot {
++    frame: Frame3D,
++    filtered: GroundCommand,
++    actual: GroundCommand,
++    next_group: usize,
++    until_step: f64,
++    swing: Option<Swing>,
++    limited: bool,
++}
++
++impl ProceduralGait {
++    pub(crate) fn snapshot(&self) -> GaitSnapshot {
++        GaitSnapshot {
++            frame: self.frame.clone(),
++            filtered: self.filtered,
++            actual: self.actual,
++            next_group: self.next_group,
++            until_step: self.until_step,
++            swing: self.swing,
++            limited: self.limited,
++        }
++    }
++
++    pub(crate) fn snapshot_frame_valid(&self, frame: &Frame3D) -> bool {
++        let body = frame.body;
++        frame.legs.len() == self.rig.legs.len()
++            && frame.issues.is_empty()
++            && body.origin.is_finite()
++            && [body.yaw, body.pitch, body.roll, body.abdomen_pitch, body.abdomen_yaw]
++                .into_iter().all(f64::is_finite)
++            && frame.legs.iter().zip(&self.rig.legs).all(|(leg, model)| {
++                leg.name == model.name && leg.anatomy == model.anatomy
++                    && leg.target.is_finite()
++                    && leg.geometry.as_ref().is_ok_and(|g| {
++                        g.reach_margin.is_finite()
++                            && g.joints.iter().all(|p| p.is_finite())
++                    })
++            })
++    }
++
++    pub(crate) fn restore_snapshot(&mut self, state: GaitSnapshot) -> Result<(), String> {
++        if !self.snapshot_frame_valid(&state.frame)
++            || state.next_group > 1
++            || !state.until_step.is_finite()
++            || !state.filtered.velocity.is_finite()
++            || !state.actual.velocity.is_finite()
++            || !state.filtered.yaw_rate.is_finite()
++            || !state.actual.yaw_rate.is_finite()
++            || state.swing.is_some_and(|s| {
++                s.group > 1 || !(0.0..=1.0).contains(&s.progress)
++                    || !s.cadence.is_finite()
++                    || s.start.iter().any(|p| !p.is_finite())
++                    || s.end.iter().any(|p| !p.is_finite())
++                    || s.recovery_lift.is_some_and(|v| !v.is_finite())
++            })
++        {
++            return Err("invalid saved gait state".into());
++        }
++        self.frame = state.frame;
++        self.filtered = state.filtered;
++        self.actual = state.actual;
++        self.next_group = state.next_group;
++        self.until_step = state.until_step;
++        self.swing = state.swing;
++        self.limited = state.limited;
++        Ok(())
++    }
+ }
+ 
+ impl ProceduralGait {
+diff --git a/crates/spider-bridge/src/procedural_habitat.rs b/crates/spider-bridge/src/procedural_habitat.rs
+--- a/crates/spider-bridge/src/procedural_habitat.rs
++++ b/crates/spider-bridge/src/procedural_habitat.rs
+@@ -1,6 +1,7 @@
+ //! A renewable water source with a finite dose and a refill delay.
+ use spider_core::Vec2;
+ 
++#[derive(Clone, serde::Serialize, serde::Deserialize)]
+ pub(crate) struct Water {
+     pub point: Vec2,
+     ready_at: f64,
+diff --git a/crates/spider-bridge/src/social.rs b/crates/spider-bridge/src/social.rs
+--- a/crates/spider-bridge/src/social.rs
++++ b/crates/spider-bridge/src/social.rs
+@@ -3,6 +3,7 @@
+ use spider_core::Vec2;
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum Mode {
+     #[default]
+     None,
+@@ -15,6 +16,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum Channel {
+     Visual,
+     Vibration,
+@@ -22,6 +24,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Cue {
+     pub position: Vec2,
+     pub channel: Channel,
+diff --git a/crates/spider-core/Cargo.toml b/crates/spider-core/Cargo.toml
+--- a/crates/spider-core/Cargo.toml
++++ b/crates/spider-core/Cargo.toml
+@@ -5,6 +5,7 @@
+ license.workspace = true
+ 
+ [dependencies]
++serde = { version = "1.0.229", features = ["derive"] }
+ 
+ [dev-dependencies]
+ proptest = "1"
+diff --git a/crates/spider-core/src/biomechanics/ik.rs b/crates/spider-core/src/biomechanics/ik.rs
+--- a/crates/spider-core/src/biomechanics/ik.rs
++++ b/crates/spider-core/src/biomechanics/ik.rs
+@@ -14,6 +14,7 @@
+ /// Fixed lengths and radii in canonical units, proximal to distal.
+ /// The secondary bends are preferred fixed internal deflections, not joint limits.
+ #[derive(Debug, Clone, Copy, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Anatomy {
+     pub lengths: [f64; 7],
+     pub radii: [f64; 7],
+@@ -22,6 +23,7 @@
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum SolveError {
+     InvalidInput,
+     Singular,
+@@ -31,6 +33,7 @@
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct LegGeometry {
+     pub joints: [Vec3; 8],
+     /// Distance to nearest radial workspace boundary of the reduced chain.
+diff --git a/crates/spider-core/src/biomechanics/shadow.rs b/crates/spider-core/src/biomechanics/shadow.rs
+--- a/crates/spider-core/src/biomechanics/shadow.rs
++++ b/crates/spider-core/src/biomechanics/shadow.rs
+@@ -70,6 +70,7 @@
+     }
+ }
+ #[derive(Debug, Clone, Copy, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct BodyPose3D {
+     pub origin: Vec3,
+     pub yaw: f64,
+@@ -84,6 +85,7 @@
+     }
+ }
+ #[derive(Debug, Clone, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Leg3D {
+     pub name: String,
+     pub target: Vec3,
+@@ -92,6 +94,7 @@
+     pub geometry: Result<LegGeometry, SolveError>,
+ }
+ #[derive(Debug, Clone, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum SpatialIssue {
+     PlanarViolations(usize),
+     Ik(String, SolveError),
+@@ -101,6 +104,7 @@
+     Clearance(String, usize, String, usize, f64),
+ }
+ #[derive(Debug, Clone, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Frame3D {
+     pub tick: u64,
+     pub body: BodyPose3D,
+diff --git a/crates/spider-core/src/rng.rs b/crates/spider-core/src/rng.rs
+--- a/crates/spider-core/src/rng.rs
++++ b/crates/spider-core/src/rng.rs
+@@ -3,6 +3,7 @@
+ const MULT: u64 = 6_364_136_223_846_793_005;
+ 
+ #[derive(Debug, Clone)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Pcg32 {
+     state: u64,
+     inc: u64,
+diff --git a/crates/spider-core/src/vec2.rs b/crates/spider-core/src/vec2.rs
+--- a/crates/spider-core/src/vec2.rs
++++ b/crates/spider-core/src/vec2.rs
+@@ -2,6 +2,7 @@
+ use core::ops::{Add, Mul, Neg, Sub};
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Default)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Vec2 {
+     pub x: f64,
+     pub y: f64,
+diff --git a/crates/spider-core/src/vec3.rs b/crates/spider-core/src/vec3.rs
+--- a/crates/spider-core/src/vec3.rs
++++ b/crates/spider-core/src/vec3.rs
+@@ -3,6 +3,7 @@
+ use core::ops::{Add, Mul, Sub};
+ 
+ #[derive(Debug, Clone, Copy, Default, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Vec3 {
+     pub x: f64,
+     pub y: f64,
+diff --git a/crates/spider-eco/src/ground.rs b/crates/spider-eco/src/ground.rs
+--- a/crates/spider-eco/src/ground.rs
++++ b/crates/spider-eco/src/ground.rs
+@@ -2,6 +2,7 @@
+ use spider_core::{vec3::Vec3, Vec2};
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum Kind {
+     Ant,
+     Fly,
+@@ -38,6 +39,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum PreyState {
+     Free,
+     Detected,
+@@ -49,6 +51,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum Event {
+     Landed,
+     TookOff,
+@@ -62,6 +65,7 @@
+ }
+ 
+ #[derive(Clone, Debug, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Prey {
+     pub kind: Kind,
+     pub position: Vec3,
+diff --git a/crates/spider-bridge/src/cognition.rs b/crates/spider-bridge/src/cognition.rs
+--- a/crates/spider-bridge/src/cognition.rs
++++ b/crates/spider-bridge/src/cognition.rs
+@@ -10,6 +10,7 @@
+ const MAX_CELLS: usize = 320;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Personality {
+     pub boldness: f64,
+     pub curiosity: f64,
+@@ -41,6 +42,7 @@
+     }
+ }
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum Routine {
+     #[default]
+     None,
+@@ -50,6 +52,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ struct Cell {
+     visits: u32,
+     last_visit: u64,
+@@ -70,6 +73,7 @@
+     pub safety: f64,
+ }
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Record {
+     pub attempts: u64,
+     pub successes: u64,
+@@ -84,6 +88,7 @@
+     }
+ }
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Learning {
+     pub evade: Record,
+     pub defend: Record,
+@@ -91,6 +96,7 @@
+     pub hunt: Record,
+ }
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct PeerHistory {
+     pub encounters: u64,
+     pub bites_received: u64,
+@@ -99,6 +105,7 @@
+     pub attack: Record,
+ }
+ #[derive(Clone, Copy, Debug)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ struct Trial {
+     peer: usize,
+     mode: Mode,
+@@ -106,6 +113,7 @@
+     separation: f64,
+ }
+ #[derive(Debug)]
++#[derive(Clone, serde::Serialize, serde::Deserialize)]
+ pub struct Cognition {
+     pub traits: Personality,
+     pub learning: Learning,
+diff --git a/crates/spider-bridge/src/procedural_hunt.rs b/crates/spider-bridge/src/procedural_hunt.rs
+--- a/crates/spider-bridge/src/procedural_hunt.rs
++++ b/crates/spider-bridge/src/procedural_hunt.rs
+@@ -30,6 +30,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub enum HuntPhase {
+     Observe,
+     Explore,
+@@ -52,6 +53,7 @@
+ }
+ 
+ #[derive(Clone)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ struct Leap {
+     base: Frame3D,
+     offset: Vec2,
+@@ -60,6 +62,7 @@
+ }
+ 
+ #[derive(Debug)]
++#[derive(Clone, serde::Serialize, serde::Deserialize)]
+ struct SharedContext {
+     traits: crate::cognition::Personality,
+     preferences: Vec<f64>,
+@@ -107,6 +110,125 @@
+     prey_age: f64,
+     meals: u64,
+     shared: Option<SharedContext>,
++}
++
++
++#[derive(serde::Serialize, serde::Deserialize)]
++pub(crate) struct HuntSnapshot {
++    motor: crate::procedural_gait::GaitSnapshot,
++    prey: Vec<Prey>,
++    events: Vec<Event>,
++    phase: HuntPhase,
++    phase_time: f64,
++    tick: u64,
++    frame: Frame3D,
++    leap: Option<Leap>,
++    perception: Perception,
++    physiology: Physiology,
++    brain: Brain,
++    inspected_prey: bool,
++    last_sighting: Option<Evidence>,
++    last_class: Option<PreyClass>,
++    search_point: Vec2,
++    search_direction: Vec2,
++    search_index: usize,
++    lunge_direction: Vec2,
++    ground_trim: Vec2,
++    continuous: bool,
++    water: Option<Water>,
++    explore_index: usize,
++    travel_time: f64,
++    prey_age: f64,
++    meals: u64,
++    shared: Option<SharedContext>,
++}
++
++impl Hunt {
++    pub(crate) fn snapshot(&self) -> HuntSnapshot {
++        HuntSnapshot {
++            motor: self.motor.snapshot(),
++            prey: self.prey.clone(),
++            events: self.events.clone(),
++            phase: self.phase,
++            phase_time: self.phase_time,
++            tick: self.tick,
++            frame: self.frame.clone(),
++            leap: self.leap.clone(),
++            perception: self.perception.clone(),
++            physiology: self.physiology.clone(),
++            brain: self.brain.clone(),
++            inspected_prey: self.inspected_prey,
++            last_sighting: self.last_sighting,
++            last_class: self.last_class,
++            search_point: self.search_point,
++            search_direction: self.search_direction,
++            search_index: self.search_index,
++            lunge_direction: self.lunge_direction,
++            ground_trim: self.ground_trim,
++            continuous: self.continuous,
++            water: self.water.clone(),
++            explore_index: self.explore_index,
++            travel_time: self.travel_time,
++            prey_age: self.prey_age,
++            meals: self.meals,
++            shared: self.shared.clone(),
++        }
++    }
++
++    pub(crate) fn restore_snapshot(&mut self, state: HuntSnapshot) -> Result<(), String> {
++        let Some(shared) = &state.shared else {
++            return Err("missing shared hunter context".into());
++        };
++        if !state.continuous || !self.motor.snapshot_frame_valid(&state.frame)
++            || shared.visits.len() != self.arena.interests().len()
++            || shared.preferences.len() != self.arena.interests().len()
++            || shared.goal.is_some_and(|id| id >= shared.visits.len())
++            || state.prey.len() > 1 || state.search_index >= 3
++            || !state.phase_time.is_finite() || state.phase_time < 0.0
++            || !state.brain.experience().valid()
++            || state.leap.as_ref().is_some_and(|l| {
++                !self.motor.snapshot_frame_valid(&l.base) || !l.offset.is_finite()
++                    || !l.duration.is_finite() || l.duration <= 0.0
++                    || !l.gravity.is_finite() || l.gravity <= 0.0
++            })
++        {
++            return Err("invalid saved hunt state".into());
++        }
++        let needs = state.physiology.state();
++        if ![needs.hunger, needs.energy, needs.fatigue, needs.hydration,
++            needs.curiosity, needs.fear].into_iter().all(|v| (0.0..=1.0).contains(&v))
++            || needs.silk.is_some()
++        {
++            return Err("invalid saved physiology".into());
++        }
++        self.motor.restore_snapshot(state.motor)?;
++        self.prey = state.prey;
++        self.events = state.events;
++        self.phase = state.phase;
++        self.phase_time = state.phase_time;
++        self.tick = state.tick;
++        self.frame = state.frame;
++        self.leap = state.leap;
++        self.perception = state.perception;
++        self.physiology = state.physiology;
++        self.brain = state.brain;
++        self.inspected_prey = state.inspected_prey;
++        self.last_sighting = state.last_sighting;
++        self.last_class = state.last_class;
++        self.search_point = state.search_point;
++        self.search_direction = state.search_direction;
++        self.search_index = state.search_index;
++        self.lunge_direction = state.lunge_direction;
++        self.ground_trim = state.ground_trim;
++        self.continuous = state.continuous;
++        self.water = state.water;
++        self.explore_index = state.explore_index;
++        self.travel_time = state.travel_time;
++        self.prey_age = state.prey_age;
++        self.meals = state.meals;
++        self.shared = state.shared;
++        Ok(())
++    }
+ }
+ 
+ impl Hunt {
+diff --git a/crates/spider-bridge/src/shared_life.rs b/crates/spider-bridge/src/shared_life.rs
+--- a/crates/spider-bridge/src/shared_life.rs
++++ b/crates/spider-bridge/src/shared_life.rs
+@@ -21,13 +21,13 @@
+ const POPULATION_CAP: usize = 18;
+ const START_POPULATION: usize = 10;
+ const TICKS_PER_SECOND: u64 = 240;
+-const CHECKPOINT_VERSION: u32 = 3;
++const CHECKPOINT_VERSION: u32 = 4;
+ pub const MAX_ANIMALS: usize = 8;
+ fn one() -> u8 {
+     1
+ }
+-// Replay-based persistence is exact within this version, but bounded.
+-const MAX_TICKS: u64 = 240 * 3600;
++// Direct snapshots do not require replay; cap numerical horizon at ten simulated years.
++const MAX_TICKS: u64 = 240 * 86_400 * 365 * 10;
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+ pub enum Encounter {
+@@ -68,6 +68,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ struct Social {
+     mode: Mode,
+     peer: Option<usize>,
+@@ -154,6 +155,7 @@
+ }
+ 
+ #[derive(Clone, Debug, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize)]
+ pub struct Insect {
+     pub id: u64,
+     pub prey: Prey,
+@@ -183,11 +185,109 @@
+ }
+ 
+ #[derive(Serialize, Deserialize)]
+-struct Save {
++struct LegacySave {
+     version: u32,
+     config: Config,
+     tick: u64,
+     fingerprint: u64,
++}
++
++
++#[derive(serde::Serialize, serde::Deserialize)]
++struct AnimalSnapshot {
++    species: Species,
++    hunt: crate::procedural_hunt::HuntSnapshot,
++    mm_per_u: f64,
++    sense: Perception,
++    target: Option<u64>,
++    cooldown: Option<(u64, u64)>,
++    vitality: Vitality,
++    death_tick: Option<u64>,
++    distance_mm: f64,
++    social: Social,
++    cognition: Cognition,
++    peer_cues: Vec<Option<Cue>>,
++    peer_meals: u64,
++    carcass_consumed: bool,
++}
++
++impl Animal {
++    fn snapshot(&self) -> AnimalSnapshot {
++        AnimalSnapshot {
++            species: self.species,
++            hunt: self.hunt.snapshot(),
++            mm_per_u: self.mm_per_u,
++            sense: self.sense.clone(),
++            target: self.target,
++            cooldown: self.cooldown,
++            vitality: self.vitality,
++            death_tick: self.death_tick,
++            distance_mm: self.distance_mm,
++            social: self.social,
++            cognition: self.cognition.clone(),
++            peer_cues: self.peer_cues.clone(),
++            peer_meals: self.peer_meals,
++            carcass_consumed: self.carcass_consumed,
++        }
++    }
++
++    fn restore_snapshot(&mut self, state: AnimalSnapshot) -> Result<(), String> {
++        if self.species != state.species || self.mm_per_u.to_bits() != state.mm_per_u.to_bits()
++            || !state.distance_mm.is_finite() || state.distance_mm < 0.0
++            || (state.vitality.death.is_some() != state.death_tick.is_some())
++            || (state.vitality.health == 0.0) != state.vitality.death.is_some()
++        {
++            return Err("invalid snapshot animal identity or vitality".into());
++        }
++        self.hunt.restore_snapshot(state.hunt)?;
++        self.sense = state.sense;
++        self.target = state.target;
++        self.cooldown = state.cooldown;
++        self.vitality = state.vitality;
++        self.death_tick = state.death_tick;
++        self.distance_mm = state.distance_mm;
++        self.social = state.social;
++        self.cognition = state.cognition;
++        self.peer_cues = state.peer_cues;
++        self.peer_meals = state.peer_meals;
++        self.carcass_consumed = state.carcass_consumed;
++        Ok(())
++    }
++}
++
++// Static geometry is rebuilt once from the saved configuration and verified.
++// The payload stores all mutable simulation state, not just visible poses.
++#[derive(Serialize, Deserialize)]
++struct WorldSnapshot {
++    tick: u64,
++    water_ready: f64,
++    animals: Vec<AnimalSnapshot>,
++    insects: Vec<Insect>,
++    rng: Pcg32,
++    next_id: u64,
++    totals: Totals,
++}
++
++#[derive(Serialize, Deserialize)]
++struct SnapshotFile {
++    version: u32,
++    config: Config,
++    static_signature: u64,
++    checksum: u64,
++    payload: String,
++}
++
++const MAX_SAVE_BYTES: u64 = 16 * 1024 * 1024;
++const LEGACY_MAX_TICKS: u64 = 240 * 3600;
++
++fn hash_bytes(bytes: impl IntoIterator<Item = u8>) -> u64 {
++    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
++        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
++    })
++}
++
++fn snapshot_checksum(config: Config, signature: u64, payload: &str) -> u64 {
++    hash_bytes(format!("{config:?}|{signature}|{payload}").bytes())
+ }
+ 
+ pub struct SharedLife {
+@@ -1504,7 +1604,7 @@
+ 
+     pub fn step(&mut self) -> Result<(), String> {
+         if self.tick >= MAX_TICKS {
+-            return Err("shared world replay checkpoint limit reached (3600 s)".into());
++            return Err("shared world numerical tick horizon reached".into());
+         }
+         self.tick += 1;
+         let interval = 12 * TICKS_PER_SECOND * u64::from(self.config.prey_spacing);
+@@ -1620,7 +1720,7 @@
+ 
+     /// Fingerprint visible physical state, ecology, needs and learned outcomes.
+     /// Reconstruction additionally replays hidden motor/sense/RNG state.
+-    pub fn fingerprint(&self) -> u64 {
++    fn legacy_fingerprint(&self) -> u64 {
+         let mut text = format!(
+             "{:?}|{}|{:?}|{}|{}|{:?}|{:?}",
+             self.config,
+@@ -1666,41 +1766,155 @@
+         })
+     }
+ 
++
++    fn static_signature(&self) -> u64 {
++        use std::fmt::Write as _;
++        let mut text = format!("{:?}|{:?}|{:?}", self.config, self.arena, self.water);
++        for a in &self.animals {
++            write!(&mut text, "|{:?}|{:?}", a.hunt.motor().rig(), a.hunt.motor().profile())
++                .expect("write to String");
++        }
++        hash_bytes(text.bytes())
++    }
++
++    fn snapshot_payload(&self) -> Result<String, String> {
++        ron::to_string(&WorldSnapshot {
++            tick: self.tick,
++            water_ready: self.water_ready,
++            animals: self.animals.iter().map(Animal::snapshot).collect(),
++            insects: self.insects.clone(),
++            rng: self.rng.clone(),
++            next_id: self.next_id,
++            totals: self.totals,
++        }).map_err(|e| e.to_string())
++    }
++
++    /// Complete mutable-state fingerprint, including hidden controllers.
++    pub fn fingerprint(&self) -> u64 {
++        let payload = self.snapshot_payload().expect("serializable world state");
++        snapshot_checksum(self.config, self.static_signature(), &payload)
++    }
++
++    /// An explicit external ecological event. No automatic success is granted.
++    pub fn introduce_insect(&mut self, kind: Kind, position: Vec2, heading: f64) -> Result<u64, String> {
++        let (radius, _) = profile(kind);
++        if self.insects.len() >= POPULATION_CAP {
++            return Err("insect population cap reached".into());
++        }
++        if !position.is_finite() || !heading.is_finite()
++            || !self.arena.clear(position, position, radius)
++            || self.animals.iter().any(|a| !a.carcass_consumed
++                && a.center().dist(position) < 1.3 * a.body_mm())
++            || self.insects.iter().any(|i| i.prey.position.xy().dist(position) < radius + i.prey.radius())
++        {
++            return Err("insect introduction position is occupied or outside habitat".into());
++        }
++        let id = self.next_id;
++        let next_id = id.checked_add(1).ok_or("insect identity exhausted")?;
++        let turn_at = self.tick + (self.rng.range(0.6, 3.2) / DT).ceil() as u64;
++        self.insects.push(Insect {
++            id, prey: Prey::sized(kind, position, Vec2::from_angle(heading), radius),
++            owner: None, turn_at, pulse: None,
++        });
++        self.next_id = next_id;
++        self.totals.spawned += 1;
++        self.validate()?;
++        Ok(id)
++    }
++
+     pub fn save(&self, path: &Path) -> Result<(), String> {
+-        let data = ron::to_string(&Save {
+-            version: CHECKPOINT_VERSION,
+-            config: self.config,
+-            tick: self.tick,
+-            fingerprint: self.fingerprint(),
+-        })
+-        .map_err(|e| e.to_string())?;
++        self.validate()?;
++        let payload = self.snapshot_payload()?;
++        let static_signature = self.static_signature();
++        let checksum = snapshot_checksum(self.config, static_signature, &payload);
++        let data = ron::to_string(&SnapshotFile {
++            version: CHECKPOINT_VERSION, config: self.config, static_signature, checksum, payload,
++        }).map_err(|e| e.to_string())?;
++        if data.len() as u64 > MAX_SAVE_BYTES {
++            return Err("snapshot exceeds file size limit".into());
++        }
+         let mut name = path.as_os_str().to_owned();
+-        name.push(format!(".{}.tmp", std::process::id()));
+-        let mut file = fs::OpenOptions::new()
+-            .write(true)
+-            .create_new(true)
+-            .open(&name)
++        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
++            .map_err(|e| e.to_string())?.as_nanos();
++        name.push(format!(".{}.{nonce}.tmp", std::process::id()));
++        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&name)
+             .map_err(|e| e.to_string())?;
+-        let result = file
+-            .write_all(data.as_bytes())
+-            .and_then(|()| file.sync_all())
+-            .and_then(|()| fs::rename(&name, path));
+-        if result.is_err() {
+-            let _ = fs::remove_file(&name);
+-        }
+-        result.map_err(|e| e.to_string())
++        let result = file.write_all(data.as_bytes()).and_then(|()| file.sync_all());
++        drop(file);
++        let result = result.and_then(|()| fs::rename(&name, path));
++        if result.is_err() { let _ = fs::remove_file(&name); }
++        result.map_err(|e| e.to_string())?;
++        // Directory fsync makes the rename durable on Unix.
++        #[cfg(unix)]
++        {
++            let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
++                .unwrap_or_else(|| Path::new("."));
++            fs::File::open(parent).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
++        }
++        Ok(())
+     }
+ 
+     pub fn load(root: &Path, path: &Path) -> Result<Self, String> {
+-        let save: Save = ron::from_str(&fs::read_to_string(path).map_err(|e| e.to_string())?)
+-            .map_err(|e| e.to_string())?;
+-        if save.version != CHECKPOINT_VERSION || save.tick > MAX_TICKS {
+-            return Err("unsupported shared world checkpoint".into());
++        use std::io::Read;
++        let mut input = String::new();
++        fs::File::open(path).map_err(|e| e.to_string())?
++            .take(MAX_SAVE_BYTES + 1).read_to_string(&mut input).map_err(|e| e.to_string())?;
++        if input.len() as u64 > MAX_SAVE_BYTES {
++            return Err("snapshot exceeds file size limit".into());
++        }
++        // Compatibility with I4's replay checkpoint. Only this legacy path
++        // replays history. The next save writes a direct v4 snapshot.
++        let save: SnapshotFile = match ron::from_str(&input) {
++            Ok(save) => save,
++            Err(direct_error) => {
++                let old: LegacySave = ron::from_str(&input)
++                    .map_err(|_| format!("invalid snapshot: {direct_error}"))?;
++                if old.version != 3 || old.tick > LEGACY_MAX_TICKS {
++                    return Err("unsupported legacy checkpoint".into());
++                }
++                let mut world = Self::new(root, old.config)?;
++                world.advance_ticks(old.tick)?;
++                if world.legacy_fingerprint() != old.fingerprint {
++                    return Err("legacy checkpoint replay mismatch".into());
++                }
++                return Ok(world);
++            }
++        };
++        if save.version != CHECKPOINT_VERSION
++            || snapshot_checksum(save.config, save.static_signature, &save.payload) != save.checksum
++        {
++            return Err("unsupported or corrupted snapshot".into());
++        }
++        let state: WorldSnapshot = ron::from_str(&save.payload).map_err(|e| e.to_string())?;
++        if state.tick > MAX_TICKS || !state.water_ready.is_finite() || state.water_ready < 0.0
++            || state.next_id == 0 || state.insects.len() > POPULATION_CAP
++        {
++            return Err("invalid snapshot world state".into());
+         }
+         let mut world = Self::new(root, save.config)?;
+-        world.advance_ticks(save.tick)?;
+-        if world.fingerprint() != save.fingerprint {
+-            return Err("checkpoint replay mismatch: code/rig/config changed".into());
++        if world.static_signature() != save.static_signature || state.animals.len() != world.animals.len() {
++            return Err("snapshot static rig or habitat mismatch".into());
++        }
++        let mut ids = std::collections::BTreeSet::new();
++        for insect in &state.insects {
++            if insect.id == 0 || insect.id >= state.next_id || !ids.insert(insect.id)
++                || insect.owner.is_some_and(|id| id >= state.animals.len())
++            {
++                return Err("invalid saved insect identity or owner".into());
++            }
++        }
++        world.tick = state.tick;
++        world.water_ready = state.water_ready;
++        world.insects = state.insects;
++        world.rng = state.rng;
++        world.next_id = state.next_id;
++        world.totals = state.totals;
++        for (animal, saved) in world.animals.iter_mut().zip(state.animals) {
++            animal.restore_snapshot(saved)?;
++        }
++        world.validate()?;
++        if world.fingerprint() != save.checksum {
++            return Err("snapshot restoration fingerprint mismatch".into());
+         }
+         Ok(world)
+     }
+diff --git a/crates/spider-bridge/examples/procedural_world.rs b/crates/spider-bridge/examples/procedural_world.rs
+--- a/crates/spider-bridge/examples/procedural_world.rs
++++ b/crates/spider-bridge/examples/procedural_world.rs
+@@ -154,7 +154,7 @@
+ fn main() -> Result<(), Box<dyn std::error::Error>> {
+     let mut args = env::args().skip(1);
+     let output = PathBuf::from(args.next().ok_or(
+-        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay] [--encounter face|jump|wolf|corner] [--phidippus N] [--trochosa N]")?);
++        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay|--live] [--encounter face|jump|wolf|corner] [--phidippus N] [--trochosa N]")?);
+     let seconds = args.next().ok_or("missing seconds")?.parse::<u64>()?;
+     if !(1..=3600).contains(&seconds) {
+         return Err("seconds must be 1–3600".into());
+@@ -163,9 +163,11 @@
+     let mut configured = false;
+     let mut resume = None;
+     let mut replay = false;
++    let mut live = false;
+     while let Some(arg) = args.next() {
+         match arg.as_str() {
+             "--replay" => replay = true,
++            "--live" => live = true,
+             "--phidippus" => {
+                 config.phidippus = args.next().ok_or("missing Phidippus count")?.parse()?;
+                 configured = true;
+@@ -216,6 +218,10 @@
+         SharedLife::new(&root, config)?
+     };
+     fs::create_dir_all(&output)?;
++    if live {
++        if replay { return Err("--live and --replay are mutually exclusive".into()); }
++        return live_loop(world, &root, &output);
++    }
+     let mut timeline = BufWriter::new(File::create(output.join("survival.tsv"))?);
+     writeln!(timeline, "seconds\tspecies\thealth\thunger\tenergy\tfatigue\thydration\tmeals\tdistance_mm\tdeath\tpopulation\tspawned\tcaptures\tescapes\tconsumed\tcarcasses\tattempts\tdrinks\tphase\tsocial\tpeer_meals_individual\tencounters\tevades\tdisplays\tpeer_attacks\tpeer_jumps\tpeer_bites\tpeer_kills\tpeer_meals\tid\troutine\tknown_cells\tgrooms\tinspections\tshelters\tlearned_hunts\tlearned_attacks")?;
+     let mut trace = if replay {
+@@ -317,3 +323,65 @@
+     );
+     Ok(())
+ }
++
++
++// Line protocol: one complete JSON frame or ERR line per request.
++// Only this loop owns the simulation; commands occur at tick boundaries.
++fn live_loop(
++    mut world: SharedLife,
++    root: &Path,
++    output: &Path,
++) -> Result<(), Box<dyn std::error::Error>> {
++    use std::io::{self, BufRead};
++    use spider_core::Vec2;
++    use spider_eco::ground::Kind;
++    let checkpoint = output.join("world.ron");
++    let stdin = io::stdin();
++    let mut out = io::BufWriter::new(io::stdout().lock());
++    frame(&mut out, &world)?;
++    out.flush()?;
++    for line in stdin.lock().lines() {
++        let line = line?;
++        if line.len() > 4096 {
++            writeln!(out, "ERR command too long")?;
++            out.flush()?;
++            continue;
++        }
++        let words: Vec<_> = line.split_whitespace().collect();
++        let result: Result<(), String> = match words.as_slice() {
++            ["frame"] => Ok(()),
++            ["step", n] => match n.parse::<u64>() {
++                Ok(n) if (1..=240).contains(&n) => {
++                    // A physics failure is fatal; never serve a partly advanced world.
++                    world.advance_ticks(n)?;
++                    Ok(())
++                }
++                _ => Err("step must be 1–240 ticks".into()),
++            },
++            ["spawn", kind, x, y, heading] => {
++                let kind = Kind::ALL.into_iter().find(|k| k.id() == *kind);
++                match (kind, x.parse::<f64>(), y.parse::<f64>(), heading.parse::<f64>()) {
++                    (Some(k), Ok(x), Ok(y), Ok(h)) => world.introduce_insect(k, Vec2::new(x, y), h).map(|_| ()),
++                    _ => Err("invalid insect introduction".into()),
++                }
++            }
++            ["save"] => world.save(&checkpoint),
++            ["load"] => SharedLife::load(root, &checkpoint).map(|saved| { world = saved; }),
++            ["quit"] => {
++                world.save(&checkpoint)?;
++                frame(&mut out, &world)?;
++                out.flush()?;
++                return Ok(());
++            }
++            _ => Err("unknown live command".into()),
++        };
++        match result {
++            Ok(()) => frame(&mut out, &world)?,
++            Err(e) => writeln!(out, "ERR {}", e.replace(['\n', '\r'], " "))?,
++        }
++        out.flush()?;
++    }
++    // EOF is an orderly close, not a reset of the world.
++    world.save(&checkpoint)?;
++    Ok(())
++}
+diff --git a/crates/spider-bridge/tests/snapshot_i5.rs b/crates/spider-bridge/tests/snapshot_i5.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/spider-bridge/tests/snapshot_i5.rs
+@@ -0,0 +1,118 @@
++// I5: direct checkpoint continuation and explicit ecological interventions.
++use spider_bridge::{
++    procedural_hunt::HuntPhase,
++    shared_life::{Config, Encounter, SharedLife},
++};
++use spider_core::Vec2;
++use spider_eco::ground::Kind;
++use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
++
++static SEQ: AtomicU64 = AtomicU64::new(0);
++struct Temp(PathBuf);
++impl Temp {
++    fn new() -> Self {
++        let p = std::env::temp_dir().join(format!("aranhapet-i5-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
++        fs::create_dir(&p).unwrap();
++        Self(p)
++    }
++    fn file(&self) -> PathBuf { self.0.join("world.ron") }
++}
++impl Drop for Temp {
++    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
++}
++fn root() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("../..") }
++fn roundtrip(world: &mut SharedLife, ticks: u64) {
++    let tmp = Temp::new();
++    world.save(&tmp.file()).unwrap();
++    let content = fs::read_to_string(tmp.file()).unwrap();
++    assert!(content.contains("version:4") && content.contains("payload:"));
++    let mut restored = SharedLife::load(&root(), &tmp.file()).unwrap();
++    assert_eq!(world.fingerprint(), restored.fingerprint());
++    for _ in 0..ticks {
++        world.step().unwrap();
++        restored.step().unwrap();
++        assert_eq!(world.fingerprint(), restored.fingerprint());
++    }
++}
++
++#[test]
++fn direct_snapshot_keeps_group_memory_and_hidden_motor_state() {
++    let mut world = SharedLife::new(&root(), Config {
++        seed: 913, phidippus: 2, trochosa: 2, ..Config::default()
++    }).unwrap();
++    world.advance_ticks(240 * 35 + 3).unwrap();
++    roundtrip(&mut world, 96);
++}
++
++#[test]
++fn direct_snapshot_during_active_capture_skill() {
++    let mut world = SharedLife::new(&root(), Config::default()).unwrap();
++    for _ in 0..(120 * 240) {
++        world.step().unwrap();
++        if world.animals().iter().any(|a| matches!(a.hunt().phase(), HuntPhase::Flight | HuntPhase::Lunge | HuntPhase::Feed)) {
++            roundtrip(&mut world, 96);
++            return;
++        }
++    }
++    panic!("no active hunt skill reached in reference world");
++}
++
++#[test]
++fn direct_snapshot_during_social_encounter() {
++    let mut world = SharedLife::new(&root(), Config {
++        prey: false, water: false, encounter: Encounter::Face, ..Config::default()
++    }).unwrap();
++    world.advance_ticks(53).unwrap();
++    roundtrip(&mut world, 120);
++}
++
++#[test]
++fn introduced_prey_and_invalid_commands_are_persistent() {
++    let mut world = SharedLife::new(&root(), Config { prey: false, ..Config::default() }).unwrap();
++    world.advance_ticks(23).unwrap();
++    let before = world.fingerprint();
++    assert!(world.introduce_insect(Kind::Ant, Vec2::new(1000.0, 0.0), 0.0).is_err());
++    assert_eq!(before, world.fingerprint());
++    let id = world.introduce_insect(Kind::Ant, Vec2::new(0.0, -20.0), 1.0).unwrap();
++    assert_eq!(world.insects()[0].id, id);
++    assert_eq!(world.totals().spawned, 1);
++    roundtrip(&mut world, 120);
++}
++
++#[test]
++fn damaged_snapshot_is_rejected_without_replay() {
++    let world = SharedLife::new(&root(), Config::default()).unwrap();
++    let tmp = Temp::new();
++    world.save(&tmp.file()).unwrap();
++    let raw = fs::read_to_string(tmp.file()).unwrap();
++    let damaged = raw.replacen("version:4", "version:99", 1);
++    assert_ne!(raw, damaged);
++    fs::write(tmp.file(), damaged).unwrap();
++    assert!(SharedLife::load(&root(), &tmp.file()).is_err());
++    let start = raw.find("checksum:").unwrap() + "checksum:".len();
++    let end = start + raw[start..].find(',').unwrap();
++    let mut damaged = raw;
++    damaged.replace_range(start..end, "0");
++    fs::write(tmp.file(), damaged).unwrap();
++    assert!(SharedLife::load(&root(), &tmp.file()).is_err());
++}
++
++#[test]
++fn terminal_state_stays_terminal_after_snapshot() {
++    let mut world = SharedLife::new(&root(), Config {
++        prey: false, water: false, phidippus: 1, trochosa: 0, ..Config::default()
++    }).unwrap();
++    world.advance_ticks(240 * 900).unwrap();
++    assert!(world.animals()[0].vitality().death.is_some());
++    roundtrip(&mut world, 24);
++}
++
++#[test]
++fn migrate_real_i4_checkpoint_then_restore_directly() {
++    let tmp = Temp::new();
++    fs::write(tmp.file(), r#"(version:3,config:(seed:913,prey:true,water:true,prey_spacing:1,encounter:Normal,phidippus:2,trochosa:2),tick:28800,fingerprint:6427357360588807806)"#).unwrap();
++    let mut world = SharedLife::load(&root(), &tmp.file()).unwrap();
++    assert_eq!(world.tick(), 28_800);
++    assert_eq!(world.animals().len(), 4);
++    roundtrip(&mut world, 24);
++}
+diff --git a/tools/live_world.py b/tools/live_world.py
+new file mode 100644
+--- /dev/null
++++ b/tools/live_world.py
+@@ -0,0 +1,330 @@
++#!/usr/bin/env python3
++"""Local, single-authority real-time AranhaPet host (no third-party packages)."""
++import argparse
++import json
++import math
++import os
++import select
++from pathlib import Path
++import secrets
++import subprocess
++import threading
++import time
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++import webbrowser
++
++ROOT = Path(__file__).resolve().parents[1]
++TEMPLATE = Path(__file__).with_name("live_world.html")
++RATES = (0.25, 0.5, 1.0, 2.0, 4.0)
++
++class CommandError(ValueError):
++    """A rejected user command, not a simulation fault."""
++
++class Runtime:
++    def __init__(self, binary, output, extra, paused, autosave):
++        self.output = output
++        self.lock = threading.RLock()
++        self.stop = threading.Event()
++        self.running = not paused
++        self.speed = 1.0
++        self.actual = 0.0
++        self.error = None
++        self.saved_tick = None
++        self.autosave = autosave
++        self.log = (output / "live-stderr.log").open("a", encoding="utf-8")
++        self.child = subprocess.Popen(
++            [str(binary), str(output), "1", "--live", *extra], cwd=ROOT,
++            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
++            text=True, encoding="utf-8", bufsize=1, start_new_session=True,
++        )
++        self.pending = bytearray()
++        os.set_blocking(self.child.stdout.fileno(), False)
++        try:
++            self.frame = self._read()
++        except Exception:
++            self.child.kill()
++            self.child.wait()
++            self.log.close()
++            raise
++        self.thread = threading.Thread(target=self._clock, name="physics-clock", daemon=True)
++        self.thread.start()
++
++    def _read(self):
++        deadline = time.monotonic() + 120.0
++        while b"\n" not in self.pending:
++            remaining = deadline - time.monotonic()
++            if remaining <= 0 or not select.select([self.child.stdout], [], [], remaining)[0]:
++                self.child.kill()
++                raise RuntimeError("tempo limite de resposta do motor Rust; checkpoint anterior preservado")
++            chunk = os.read(self.child.stdout.fileno(), 65536)
++            if not chunk:
++                raise RuntimeError("motor Rust encerrou; consulte live-stderr.log")
++            self.pending.extend(chunk)
++            if len(self.pending) > 2 * 1024 * 1024:
++                self.child.kill()
++                raise RuntimeError("resposta do motor excedeu limite")
++        raw, _, rest = self.pending.partition(b"\n")
++        self.pending = rest
++        line = raw.decode("utf-8")
++        if line.startswith("ERR "):
++            raise CommandError(line[4:].strip())
++        frame = json.loads(line)
++        if not isinstance(frame, dict) or "tick" not in frame or "animals" not in frame:
++            raise RuntimeError("resposta inválida do motor")
++        return frame
++
++    def _command(self, command):
++        if self.child.poll() is not None:
++            raise RuntimeError("motor Rust não está ativo")
++        self.child.stdin.write(command + "\n")
++        self.child.stdin.flush()
++        frame = self._read()
++        self.frame = frame
++        return frame
++
++    def _save(self):
++        self._command("save")
++        self.saved_tick = self.frame["tick"]
++
++    def _clock(self):
++        last = sample = time.monotonic()
++        sample_tick = self.frame["tick"]
++        last_save = last
++        debt = 0.0
++        while not self.stop.wait(1 / 120):
++            with self.lock:
++                now = time.monotonic()
++                elapsed = max(0.0, now - last)
++                last = now
++                try:
++                    if self.running and self.error is None:
++                        # Bound wall-clock backlog, never skip a physical tick.
++                        # If the CPU cannot keep up, simulation time runs slower.
++                        debt = min(240.0, debt + elapsed * 240 * self.speed)
++                        n = min(16, int(debt))
++                        if n:
++                            self._command(f"step {n}")
++                            debt -= n
++                    else:
++                        debt = 0.0
++                    if now - sample >= 0.5:
++                        self.actual = max(0.0, (self.frame["tick"] - sample_tick) / (240 * (now - sample)))
++                        sample = now
++                        sample_tick = self.frame["tick"]
++                    if self.error is None and now - last_save >= self.autosave:
++                        self._save()
++                        last_save = now
++                except Exception as exc:
++                    self.running = False
++                    self.error = str(exc)
++
++    def state(self):
++        with self.lock:
++            return {
++                "frame": self.frame, "running": self.running, "speed": self.speed,
++                "actual": self.actual, "error": self.error, "savedTick": self.saved_tick,
++            }
++
++    def control(self, payload):
++        if not isinstance(payload, dict):
++            raise CommandError("comando inválido")
++        with self.lock:
++            if self.stop.is_set():
++                raise CommandError("host encerrando")
++            action = payload.get("action")
++            if action == "pause":
++                self.running = False
++            elif action == "resume":
++                if self.error:
++                    raise CommandError("motor com falha; restaure ou reinicie")
++                self.running = True
++            elif action == "speed":
++                rate = payload.get("value")
++                if isinstance(rate, bool) or rate not in RATES:
++                    raise CommandError("velocidade inválida")
++                self.speed = float(rate)
++            elif action == "step":
++                if self.running or self.error:
++                    raise CommandError("pause antes de avançar manualmente")
++                self._command("step 4")
++            elif action == "save":
++                if self.error:
++                    raise CommandError("estado em falha; checkpoint anterior preservado")
++                self._save()
++            elif action == "load":
++                self.running = False
++                self._command("load")
++                self.error = None
++                self.saved_tick = self.frame["tick"]
++                self.actual = 0.0
++            elif action == "spawn":
++                if self.error:
++                    raise CommandError("estado em falha")
++                kind = payload.get("kind")
++                if kind not in ("ant", "fly", "cricket", "caterpillar"):
++                    raise CommandError("tipo de inseto inválido")
++                values = [payload.get(k) for k in ("x", "y", "heading")]
++                if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
++                           and math.isfinite(v) for v in values):
++                    raise CommandError("coordenadas inválidas")
++                x, y, heading = values
++                self._command(f"spawn {kind} {x:.9g} {y:.9g} {heading:.9g}")
++            else:
++                raise CommandError("comando desconhecido")
++            return self.state()
++
++    def close(self):
++        self.stop.set()
++        self.thread.join()
++        with self.lock:
++            try:
++                if self.child.poll() is None and self.error is None:
++                    self._command("quit")
++                elif self.child.poll() is None:
++                    # Do not overwrite a previous valid checkpoint on a fault.
++                    self.child.terminate()
++            except Exception as exc:
++                print("Falha no fechamento:", exc, flush=True)
++                if self.child.poll() is None:
++                    self.child.terminate()
++            finally:
++                try:
++                    self.child.wait(timeout=5)
++                except subprocess.TimeoutExpired:
++                    self.child.kill()
++                    self.child.wait()
++                self.child.stdin.close()
++                self.child.stdout.close()
++                self.log.close()
++
++def handler(runtime, token, html):
++    class Handler(BaseHTTPRequestHandler):
++        def log_message(self, *_args):
++            pass
++
++        def reply(self, status, data, mime):
++            self.send_response(status)
++            self.send_header("Content-Type", mime)
++            self.send_header("Content-Length", str(len(data)))
++            self.send_header("Cache-Control", "no-store")
++            self.send_header("X-Content-Type-Options", "nosniff")
++            self.end_headers()
++            try:
++                self.wfile.write(data)
++            except (BrokenPipeError, ConnectionResetError):
++                pass
++
++        def json_reply(self, status, obj):
++            self.reply(status, json.dumps(obj, allow_nan=False, separators=(",", ":")).encode(),
++                       "application/json; charset=utf-8")
++
++        def valid_host(self):
++            # Reject DNS rebinding. This service is for the local desktop only.
++            return self.headers.get("Host") in {
++                f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"
++            }
++
++        def do_GET(self):
++            if not self.valid_host():
++                return self.json_reply(403, {"error": "host inválido"})
++            if self.path == "/":
++                self.reply(200, html, "text/html; charset=utf-8")
++            elif self.path == "/state":
++                self.json_reply(200, runtime.state())
++            else:
++                self.json_reply(404, {"error": "não encontrado"})
++
++        def do_POST(self):
++            if not self.valid_host() or self.headers.get("X-AranhaPet-Token") != token:
++                return self.json_reply(403, {"error": "comando não autorizado"})
++            if self.path != "/control":
++                return self.json_reply(404, {"error": "não encontrado"})
++            try:
++                length = int(self.headers.get("Content-Length", "0"))
++                if not 1 <= length <= 4096:
++                    raise CommandError("tamanho inválido")
++                payload = json.loads(self.rfile.read(length))
++                result = runtime.control(payload)
++                self.json_reply(200, result)
++            except (ValueError, TypeError) as exc:
++                self.json_reply(400, {"error": str(exc)})
++            except Exception as exc:
++                with runtime.lock:
++                    runtime.running = False
++                    runtime.error = str(exc)
++                self.json_reply(500, {"error": str(exc)})
++    return Handler
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--output", type=Path, default=ROOT / "out/live-world")
++    parser.add_argument("--binary", type=Path, default=ROOT / "target/release/examples/procedural_world")
++    parser.add_argument("--port", type=int, default=8765)
++    parser.add_argument("--seed", type=int)
++    parser.add_argument("--phidippus", type=int)
++    parser.add_argument("--trochosa", type=int)
++    parser.add_argument("--prey-spacing", type=int)
++    parser.add_argument("--no-prey", action="store_true")
++    parser.add_argument("--no-water", action="store_true")
++    parser.add_argument("--fresh", action="store_true", help="ignore an existing checkpoint; use a new output directory")
++    parser.add_argument("--paused", action="store_true")
++    parser.add_argument("--autosave", type=float, default=30.0)
++    parser.add_argument("--open", action="store_true")
++    args = parser.parse_args()
++    if not 5 <= args.autosave <= 3600 or not 0 <= args.port <= 65535:
++        parser.error("autosave 5–3600 s; port 0–65535")
++    binary = args.binary.resolve()
++    if not binary.is_file():
++        parser.error("compile procedural_world --release primeiro")
++    output = args.output.resolve()
++    output.mkdir(parents=True, exist_ok=True)
++    checkpoint = output / "world.ron"
++    checkpoint_existed = checkpoint.exists()
++    configured = (args.seed is not None or args.phidippus is not None or
++                  args.trochosa is not None or args.prey_spacing is not None or
++                  args.no_prey or args.no_water)
++    if checkpoint.exists() and args.fresh:
++        parser.error("para começar outro mundo, use um novo --output; checkpoint preservado")
++    extra = []
++    if checkpoint.exists():
++        if configured:
++            parser.error("checkpoint existente usa configuração salva; escolha outro --output")
++        extra += ["--resume", str(checkpoint)]
++    else:
++        for key in ("seed", "phidippus", "trochosa", "prey_spacing"):
++            value = getattr(args, key)
++            if value is not None:
++                extra += ["--" + key.replace("_", "-"), str(value)]
++        for key in ("no_prey", "no_water"):
++            if getattr(args, key):
++                extra += ["--" + key.replace("_", "-")]
++    # Advisory lock prevents two hosts from writing the same checkpoint.
++    # Fedora/Linux is the target for this host.
++    import fcntl
++    with (output / ".live.lock").open("a") as lock:
++        try:
++            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except BlockingIOError:
++            parser.error("já existe um host usando este diretório")
++        if checkpoint.exists() != checkpoint_existed:
++            parser.error("checkpoint mudou durante a abertura; execute novamente")
++        token = secrets.token_hex(24)
++        html = TEMPLATE.read_text(encoding="utf-8").replace("__TOKEN__", token).encode()
++        runtime = Runtime(binary, output, extra, args.paused, args.autosave)
++        try:
++            server = ThreadingHTTPServer(("127.0.0.1", args.port), handler(runtime, token, html))
++            with server:
++                url = f"http://127.0.0.1:{server.server_port}/"
++                print(f"AranhaPet ao vivo: {url}", flush=True)
++                print(f"Checkpoint: {checkpoint} · Ctrl+C salva e encerra", flush=True)
++                if args.open:
++                    webbrowser.open(url)
++                try:
++                    server.serve_forever(poll_interval=0.2)
++                except KeyboardInterrupt:
++                    pass
++        finally:
++            runtime.close()
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/live_world.html b/tools/live_world.html
+new file mode 100644
+--- /dev/null
++++ b/tools/live_world.html
+@@ -0,0 +1,102 @@
++<!doctype html>
++<html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>AranhaPet · Habitat compartilhado</title>
++<style>
++body{margin:0;color:#e5e7eb;background:#171b22;font:14px system-ui}
++header,footer{padding:12px 18px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
++header{background:#242a33}button,select{color:inherit;background:#374151;border:1px solid #68707e;padding:7px 12px;border-radius:5px}
++input[type=range]{flex:1;min-width:140px}canvas{width:100%;height:min(75vh,850px);display:block;background:#e4e5e0}
++#animals{display:flex;gap:24px;flex-wrap:wrap}#status{font-variant-numeric:tabular-nums}
++</style>
++<header><strong>AranhaPet · Habitat ao vivo</strong>
++<button id="play">Pausar</button><button id="step">+4 ticks</button>
++<select id="speed"><option value="0.25">0,25×</option><option value="0.5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
++<button id="save">Salvar</button><button id="load">Retomar checkpoint</button>
++<label><input id="diagnostic" type="checkbox" checked> Diagnóstico</label><span id="status"></span></header>
++<header><label><input id="introduce" type="checkbox"> Introduzir inseto ao clicar</label>
++<select id="kind"><option value="ant">Formiga</option><option value="fly">Mosca</option><option value="cricket">Grilo</option><option value="caterpillar">Lagarta</option></select>
++<span id="notice" role="status"></span></header>
++<canvas id="view"></canvas><footer id="animals"></footer>
++<footer>Simulação local contínua · 240 Hz físicos · visualização diagnóstica · fechar a aba não pausa o habitat. Ctrl+C no terminal salva e encerra.</footer>
++<script>
++'use strict';
++const TOKEN="__TOKEN__", $=id=>document.getElementById(id);
++const canvas=$('view'),ctx=canvas.getContext('2d');
++let current=null,busy=false,generation=0;
++const names={phidippus_regius:'Phidippus',trochosa_ruricola:'Trochosa'}, colors=['#314c62','#75513b'];
++const routineNames={None:'',Groom:'limpeza',Inspect:'inspeção',Shelter:'buscar repouso'};
++const socialNames={None:'',Evade:'evadir',Threat:'defesa',Stalk:'espreitar',Ambush:'emboscar',Strike:'agarrar',Feed:'alimentar-se da aranha'};
++const preyColors={ant:'#604030',fly:'#446d74',cricket:'#65783b',caterpillar:'#9e8131'};
++function draw(f){
++  const dpr=Math.min(devicePixelRatio||1,2), w=Math.max(1,canvas.clientWidth*dpr),h=Math.max(1,canvas.clientHeight*dpr);
++  if(canvas.width!==Math.round(w)||canvas.height!==Math.round(h)){canvas.width=Math.round(w);canvas.height=Math.round(h)}
++  ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,w,h);
++  const scale=Math.min(w/(f.bounds[0]+8),h/(f.bounds[1]+8));
++  ctx.setTransform(scale,0,0,scale,w/2,h/2);ctx.lineCap='round';ctx.lineJoin='round';
++  ctx.fillStyle='#e4e5e0';ctx.fillRect(-f.bounds[0]/2,-f.bounds[1]/2,...f.bounds);
++  ctx.strokeStyle='#858985';ctx.lineWidth=.3;ctx.strokeRect(-f.bounds[0]/2,-f.bounds[1]/2,...f.bounds);
++  const diag=$('diagnostic').checked;
++  if(diag){ctx.strokeStyle='#ced1ca';ctx.lineWidth=.1;for(let x=-f.bounds[0]/2;x<=f.bounds[0]/2;x+=10){ctx.beginPath();ctx.moveTo(x,-f.bounds[1]/2);ctx.lineTo(x,f.bounds[1]/2);ctx.stroke()}
++  for(let y=-f.bounds[1]/2;y<=f.bounds[1]/2;y+=10){ctx.beginPath();ctx.moveTo(-f.bounds[0]/2,y);ctx.lineTo(f.bounds[0]/2,y);ctx.stroke()}}
++  for(const [x,y,x2,y2] of f.obstacles){ctx.fillStyle='#9a9b94';ctx.fillRect(x,y,x2-x,y2-y)}
++  if(f.water){ctx.fillStyle=f.water[2]?'#559caf':'#a8b6b8';ctx.beginPath();ctx.ellipse(f.water[0],f.water[1],2.2,2.2,0,0,Math.PI*2);ctx.fill()}
++  for(const p of f.insects){
++    const [x,y,z]=p.position;ctx.fillStyle='rgba(0,0,0,.14)';ctx.beginPath();ctx.ellipse(x,y,p.radius,p.radius*.65,0,0,Math.PI*2);ctx.fill();
++    ctx.save();ctx.translate(x,y-z*.18);ctx.rotate(p.heading);ctx.fillStyle=preyColors[p.kind]||'#555';ctx.beginPath();ctx.ellipse(0,0,p.radius*1.3,p.radius*.65,0,0,Math.PI*2);ctx.fill();ctx.restore();
++    if(diag){ctx.fillStyle='#374151';ctx.font='1.8px system-ui';ctx.fillText(`${p.id} ${p.state} z=${z.toFixed(1)}`,x+1,y-1)}
++  }
++  for(const a of f.animals){
++    if(a.carcassConsumed)continue;
++    const color=colors[a.species==='phidippus_regius'?0:1];ctx.globalAlpha=a.dead?.4:1;
++    if(diag && a.cue && a.social && a.social!=='None'){ctx.strokeStyle='#98612a';ctx.lineWidth=.25;ctx.setLineDash([1,1]);ctx.beginPath();ctx.moveTo(a.center[0],a.center[1]);ctx.lineTo(...a.cue.point);ctx.stroke();ctx.setLineDash([]);}
++    for(const l of a.legs){
++      if(!l.joints)continue;ctx.strokeStyle=diag?(l.stance?'#24734c':'#bf7d20'):color;ctx.lineWidth=.46;ctx.beginPath();
++      for(let j=0;j<l.joints.length;j++){const p=l.joints[j],y=p[1]-p[2]*.12;j?ctx.lineTo(p[0],y):ctx.moveTo(p[0],y)}ctx.stroke();
++      if(diag){const p=l.joints.at(-1);ctx.fillStyle=ctx.strokeStyle;ctx.beginPath();ctx.arc(p[0],p[1],.3,0,Math.PI*2);ctx.fill()}
++    }
++    for(const [center,r] of a.bodies){ctx.fillStyle=color;ctx.beginPath();ctx.ellipse(center[0],center[1]-center[2]*.12,r[0],r[1],a.yaw,0,Math.PI*2);ctx.fill()}
++    if(diag){ctx.fillStyle=color;ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
++    ctx.globalAlpha=1;
++  }
++  ctx.fillStyle='#555';ctx.font='2px system-ui';ctx.fillText('10 mm',-f.bounds[0]/2+3,f.bounds[1]/2-5);ctx.lineWidth=.4;ctx.beginPath();ctx.moveTo(-f.bounds[0]/2+3,f.bounds[1]/2-3);ctx.lineTo(-f.bounds[0]/2+13,f.bounds[1]/2-3);ctx.strokeStyle='#555';ctx.stroke();
++}
++
++function render(s){
++  current=s;const f=s.frame;draw(f);
++  $('play').textContent=s.running?'Pausar':'Continuar';
++  $('step').disabled=s.running||!!s.error;
++  $('speed').value=String(s.speed);
++  $('status').textContent=`${f.seconds.toFixed(2)} s · ${s.actual.toFixed(2)}× real · ${f.insects.length} insetos · ${f.totals.consumed} refeições · ${f.totals.encounters} encontros · checkpoint ${s.savedTick===null?'—':(s.savedTick/240).toFixed(2)+' s'}`;
++  $('animals').textContent=f.animals.map(a=>`${names[a.species]} #${a.id}: ${a.dead?'morta':(socialNames[a.social]||routineNames[a.routine]||a.phase)} · fome ${(a.hunger*100).toFixed(0)}% · energia ${(a.energy*100).toFixed(0)}% · água ${(a.hydration*100).toFixed(0)}% · saúde ${(a.health*100).toFixed(0)}% · ${a.meals} refeições · ${a.knownCells} células conhecidas`).join(' | ');
++  if(s.error)$('notice').textContent=s.error;
++}
++async function control(action,extra={}){
++  if(busy)return;busy=true;generation++;
++  try{
++    const response=await fetch('/control',{method:'POST',headers:{'Content-Type':'application/json','X-AranhaPet-Token':TOKEN},body:JSON.stringify({action,...extra})});
++    const s=await response.json();if(!response.ok)throw Error(s.error);
++    $('notice').textContent=action==='save'?'Checkpoint salvo.':action==='load'?'Checkpoint retomado; mundo pausado.':'';
++    render(s);
++  }catch(e){$('notice').textContent=e.message;}finally{busy=false;}
++}
++$('play').onclick=()=>current&&control(current.running?'pause':'resume');
++$('step').onclick=()=>control('step');
++$('speed').onchange=()=>control('speed',{value:Number($('speed').value)});
++$('save').onclick=()=>control('save');
++$('load').onclick=()=>{if(confirm('Retomar o último checkpoint e descartar alterações posteriores?'))control('load');};
++canvas.onclick=e=>{
++  if(!$('introduce').checked||!current)return;
++  const rect=canvas.getBoundingClientRect(), f=current.frame;
++  const scale=Math.min(rect.width/(f.bounds[0]+8),rect.height/(f.bounds[1]+8));
++  const x=(e.clientX-rect.left-rect.width/2)/scale,y=(e.clientY-rect.top-rect.height/2)/scale;
++  control('spawn',{kind:$('kind').value,x,y,heading:Math.random()*Math.PI*2});
++};
++async function poll(){
++  if(!busy){
++    try{const g=generation,r=await fetch('/state',{cache:'no-store'});const s=await r.json();if(!busy&&g===generation)render(s);}
++    catch(e){$('notice').textContent='Conexão local indisponível: '+e.message;}
++  }
++  setTimeout(poll,33);
++}
++poll();
++</script></html>
+diff --git a/tools/test_live_world.py b/tools/test_live_world.py
+new file mode 100644
+--- /dev/null
++++ b/tools/test_live_world.py
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python3
++"""Exercise the actual Rust line protocol and HTTP controls, not an offline replay."""
++import argparse
++import json
++import re
++import select
++import signal
++import subprocess
++import sys
++import time
++from pathlib import Path
++from urllib.request import urlopen, Request
++from urllib.error import HTTPError
++
++def main():
++    p = argparse.ArgumentParser()
++    p.add_argument("binary", type=Path)
++    p.add_argument("output", type=Path)
++    a = p.parse_args()
++    output = a.output.resolve()
++    output.mkdir(parents=True, exist_ok=True)
++    if (output / "world.ron").exists():
++        raise SystemExit("use a fresh smoke-test output")
++    child = subprocess.Popen([sys.executable, "tools/live_world.py", "--binary", str(a.binary.resolve()),
++        "--output", str(output), "--port", "0", "--paused", "--no-prey", "--no-water",
++        "--phidippus", "1", "--trochosa", "0"], stdout=subprocess.PIPE, text=True,
++        stderr=subprocess.STDOUT, start_new_session=True)
++    try:
++        assert select.select([child.stdout], [], [], 150)[0], 'live host startup timeout'
++        line = child.stdout.readline()
++        match = re.search(r"http://127\.0\.0\.1:\d+/", line)
++        assert match, line
++        url = match.group()
++        html = urlopen(url, timeout=15).read().decode()
++        token = re.search(r'const TOKEN="([0-9a-f]+)"', html).group(1)
++        def state():
++            return json.load(urlopen(url + "state", timeout=15))
++        def cmd(action, **extra):
++            req = Request(url + "control", data=json.dumps({"action":action, **extra}).encode(),
++                headers={"Content-Type":"application/json","X-AranhaPet-Token":token}, method="POST")
++            return json.load(urlopen(req, timeout=15))
++        initial = state()
++        assert not initial["running"] and initial["frame"]["tick"] == 0
++        introduced = cmd("spawn", kind="ant", x=0, y=-20, heading=1)
++        assert len(introduced["frame"]["insects"]) == 1
++        first = cmd("step")
++        assert first["frame"]["tick"] == 4
++        saved = cmd("save")
++        assert saved["savedTick"] == 4
++        assert (output / "world.ron").is_file()
++        assert cmd("step")["frame"]["tick"] == 8
++        loaded = cmd("load")
++        assert loaded["frame"] == saved["frame"] and not loaded["running"]
++        try:
++            req = Request(url + "control", data=b'{"action":"resume"}', method="POST")
++            urlopen(req, timeout=15)
++            raise AssertionError("unauthenticated request accepted")
++        except HTTPError as e:
++            assert e.code == 403
++        assert cmd("resume")["running"]
++        deadline = time.monotonic() + 10
++        while state()["frame"]["tick"] < 16 and time.monotonic() < deadline:
++            time.sleep(.05)
++        stopped = cmd("pause")
++        assert stopped["frame"]["tick"] >= 16 and not stopped["running"]
++        time.sleep(.1)
++        assert state()["frame"]["tick"] == stopped["frame"]["tick"]
++        print("I5 live HTTP: introduce, step, save, exact load, authentication, resume, pause PASS")
++    finally:
++        if child.poll() is None:
++            child.send_signal(signal.SIGINT)
++        try:
++            rest, _ = child.communicate(timeout=20)
++        except subprocess.TimeoutExpired:
++            child.kill()
++            rest, _ = child.communicate()
++        print(rest)
++        assert child.returncode == 0, child.returncode
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/run_i5_checks.sh b/tools/run_i5_checks.sh
+new file mode 100644
+--- /dev/null
++++ b/tools/run_i5_checks.sh
+@@ -0,0 +1,49 @@
++#!/usr/bin/env bash
++set -uo pipefail
++cd "$(dirname "$0")/.."
++out=${1:-out/naturalidade-i5}
++mkdir -p "$out"
++out=$(cd "$out" && pwd)
++logs="$out/logs"; mkdir -p "$logs"; : > "$out/status.tsv"
++{ git rev-parse HEAD; git status --short; rustc --version; cargo --version; } > "$out/provenance.txt" 2>&1
++run() {
++    local name=$1; shift
++    printf '\n=== %s ===\n' "$name"
++    "$@" > "$logs/$name.log" 2>&1
++    local result=$?
++    if (( result == 0 )); then printf '%s\tPASS\n' "$name" | tee -a "$out/status.tsv"
++    else printf '%s\tFAIL (%s)\n' "$name" "$result" | tee -a "$out/status.tsv"; tail -n 100 "$logs/$name.log"; fi
++}
++run fmt cargo fmt --all -- --check
++run clippy cargo clippy --locked --workspace --all-targets -- -D warnings
++run snapshot-tests cargo test --locked --release -p spider-bridge --test snapshot_i5
++run shared-tests cargo test --locked --release -p spider-bridge --test shared_life --test cognition_i4 --test social_interactions
++run legacy-tests cargo test --locked --release -p spider-bridge --lib --test procedural_hunt --test procedural_gait --test procedural_web --test planar_web
++run build cargo build --locked --release -p spider-bridge --example procedural_world
++bin=target/release/examples/procedural_world
++if [[ -x "$bin" ]] && grep -q $'^build\tPASS$' "$out/status.tsv"; then
++    run group "$bin" "$out/group" 120 --seed 913 --phidippus 2 --trochosa 2
++    run resume "$bin" "$out/resume" 15 --resume "$out/group/world.ron"
++    run uninterrupted "$bin" "$out/uninterrupted" 135 --seed 913 --phidippus 2 --trochosa 2
++    run fingerprint cmp "$out/resume/fingerprint.txt" "$out/uninterrupted/fingerprint.txt"
++    run live-smoke python3 tools/test_live_world.py "$bin" "$out/live-smoke"
++    # I4 migration fixture only if supplied: does not overwrite original.
++    if [[ -n "${I4_CHECKPOINT:-}" ]]; then
++        run legacy-migration "$bin" "$out/migrated" 1 --resume "$I4_CHECKPOINT"
++    fi
++fi
++(
++    cd "$out" || exit 1
++    python3 - <<'PYZIP'
++from pathlib import Path
++from zipfile import ZipFile, ZIP_DEFLATED
++name='aranhapet-naturalidade-i5-resultados.zip'
++with ZipFile(name,'w',ZIP_DEFLATED,compresslevel=5) as z:
++    for p in sorted(Path('.').rglob('*')):
++        if p.is_file() and p.name not in {name,'.live.lock'} and p.suffix!='.jsonl':
++            z.write(p,p.as_posix())
++PYZIP
++)
++cat "$out/status.tsv"
++printf '\nResultados: %s/aranhapet-naturalidade-i5-resultados.zip\n' "$out"
++if grep -q $'\tFAIL' "$out/status.tsv"; then exit 1; fi
+diff --git a/docs/NATURALIDADE_I5.md b/docs/NATURALIDADE_I5.md
+new file mode 100644
+--- /dev/null
++++ b/docs/NATURALIDADE_I5.md
+@@ -0,0 +1,53 @@
++# I5 — Vida contínua e snapshots diretos
++
++Base: I4 aprovada (25 gates / 43 testes). Nenhuma mudança nas regras de locomoção,
++caça, cognição, mortalidade ou espécies.
++
++## Persistência
++
++- Formato RON v4, envelope com configuração, assinatura de rig/arena, checksum e
++  payload do estado mutável. Estado de motor, pé/swing, salto, percepção, cérebro,
++  necessidades, reservas de presas, água, RNG, memória e rotina incluídos.
++- A abertura v4 reconstrói uma única vez a geometria estática a partir da configuração
++  e dos rigs instalados; não reexecuta os ticks antigos.
++- A abertura v3 reexecuta apenas para migração e verifica o fingerprint legado.
++  Salvar novamente gera v4. Checkpoints v1/v2 não são suportados.
++- Checksum FNV-1a detecta corrupção acidental; não autentica arquivos de terceiros.
++  Carregue somente checkpoints locais confiáveis.
++- Escrita em arquivo temporário no mesmo diretório, fsync, rename e fsync do
++  diretório no Unix. Limite 16 MiB por snapshot. Limite físico de 10 anos
++  simulados (a sessão offline continua limitada a 3600 s por chamada).
++- Snapshot é versionado para este código e rigs. Não promete migração de futuras
++  políticas ou revisões arbitrárias.
++
++## Ao vivo
++
++```
++cargo build --locked --release -p spider-bridge --example procedural_world
++python3 tools/live_world.py --open
++```
++
++Servidor apenas em loopback; navegador é diagnóstico, não overlay desktop.
++Sem dependências Python externas. O Rust é a única autoridade física.
++Pausa, avanço de 4 ticks, velocidade, introdução de inseto no ponto clicado,
++salvamento e restauração explícitos. Autosave a cada 30 s reais; Ctrl+C encerra
++e salva. Fechar a aba não pausa. Não há simulação retroativa durante o período
++com o processo encerrado. Configuração da população é feita ao iniciar novo habitat.
++
++```
++python3 tools/live_world.py --output out/meu-grupo --seed 913 --phidippus 2 --trochosa 2 --open
++```
++
++Reabrir o mesmo diretório sem opções de configuração retoma world.ron.
++Não há reposição automática de aranhas mortas. Insetos introduzidos pelo usuário
++respeitam limites, geometria e conservação, inclusive em mundos sem nascimento
++espontâneo. Não são atribuídos a uma aranha. A taxa física continua 240 Hz e
++a velocidade solicitada não é garantida se faltar capacidade de processamento.
++
++## Validação
++
++`bash tools/run_i5_checks.sh` executa regressões, sete testes de snapshot (inclui checkpoint I4 real),
++comparação de fingerprint após 135 s, e teste HTTP/protocolo do motor real.
++Opcionalmente `I4_CHECKPOINT=/caminho/world.ron bash tools/run_i5_checks.sh out/i5-migracao`.
++O teste de servidor exige localhost disponível. Use um diretório novo para repetir
++a bateria, evitando sobreposição dos artefatos do smoke test.

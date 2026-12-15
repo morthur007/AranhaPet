@@ -2,7 +2,7 @@
 
 const MULT: u64 = 6_364_136_223_846_793_005;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Pcg32 {
     state: u64,
     inc: u64,

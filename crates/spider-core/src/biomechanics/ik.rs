@@ -13,7 +13,7 @@ const EPS: f64 = 1e-9;
 
 /// Fixed lengths and radii in canonical units, proximal to distal.
 /// The secondary bends are preferred fixed internal deflections, not joint limits.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Anatomy {
     pub lengths: [f64; 7],
     pub radii: [f64; 7],
@@ -21,7 +21,7 @@ pub struct Anatomy {
     pub distal_bend: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SolveError {
     InvalidInput,
     Singular,
@@ -30,7 +30,7 @@ pub enum SolveError {
     Constraint,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LegGeometry {
     pub joints: [Vec3; 8],
     /// Distance to nearest radial workspace boundary of the reduced chain.

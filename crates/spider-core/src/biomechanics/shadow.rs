@@ -69,7 +69,7 @@ impl Spring {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BodyPose3D {
     pub origin: Vec3,
     pub yaw: f64,
@@ -83,7 +83,7 @@ impl BodyPose3D {
         self.origin + p.rotate(self.roll, self.pitch, self.yaw)
     }
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Leg3D {
     pub name: String,
     pub target: Vec3,
@@ -91,7 +91,7 @@ pub struct Leg3D {
     pub anatomy: Anatomy,
     pub geometry: Result<LegGeometry, SolveError>,
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SpatialIssue {
     PlanarViolations(usize),
     Ik(String, SolveError),
@@ -100,7 +100,7 @@ pub enum SpatialIssue {
     FootSpeed(String, f64),
     Clearance(String, usize, String, usize, f64),
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Frame3D {
     pub tick: u64,
     pub body: BodyPose3D,

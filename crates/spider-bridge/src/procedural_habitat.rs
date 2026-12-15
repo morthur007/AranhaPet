@@ -1,6 +1,7 @@
 //! A renewable water source with a finite dose and a refill delay.
 use spider_core::Vec2;
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Water {
     pub point: Vec2,
     ready_at: f64,
