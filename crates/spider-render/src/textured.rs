@@ -19,6 +19,10 @@ const SEGMENTS: [&str; 7] = [
 ];
 const MAX_SURFACE: i32 = 8192;
 
+#[path = "textured/motion.rs"]
+mod motion;
+pub use motion::{Action, AnimationInput, AnimationState, VisualMotion};
+
 #[derive(Debug, Deserialize)]
 struct Manifest {
     version: u32,
@@ -50,6 +54,8 @@ pub struct SpriteAtlas {
     id: String,
     sprites: BTreeMap<String, Sprite>,
     pigment: u8,
+    display: Vec<Sprite>,
+    palps: [Vec<Sprite>; 2],
 }
 impl SpriteAtlas {
     /// Load the compiled directory, checking every sprite rectangle and anchor.
@@ -133,10 +139,12 @@ impl SpriteAtlas {
                 return Err("duplicate sprite ID".into());
             }
         }
-        let result = Self {
+        let mut result = Self {
             id: manifest.id,
             sprites,
             pigment: 0,
+            display: Vec::new(),
+            palps: std::array::from_fn(|_| Vec::new()),
         };
         if result.sprites.len() != 62 {
             return Err("expected 62 sprites".into());
@@ -153,6 +161,38 @@ impl SpriteAtlas {
         }
         result.sprite("prosoma")?;
         result.sprite("abdomen")?;
+        result.palps = [
+            palp_frames(
+                result.sprite("palp.L.retracted")?,
+                result.sprite("palp.L.extended")?,
+            )?,
+            palp_frames(
+                result.sprite("palp.R.retracted")?,
+                result.sprite("palp.R.extended")?,
+            )?,
+        ];
+        if result.id == "maratus_volans_male" {
+            let white = Pixmap::decode_png(&read("display.png")?).map_err(|e| e.to_string())?;
+            let meta: Meta =
+                ron::de::from_bytes(&read("display.ron")?).map_err(|e| e.to_string())?;
+            let [x, y, w, h] = meta.core;
+            if meta.id != "abdomen.display"
+                || meta.rect != [0, 0, white.width(), white.height()]
+                || w == 0
+                || h == 0
+                || x.checked_add(w).is_none_or(|v| v > white.width())
+                || y.checked_add(h).is_none_or(|v| v > white.height())
+            {
+                return Err("invalid courtship display metadata".into());
+            }
+            let open = Sprite {
+                meta,
+                white,
+                yellow: None,
+                current: None,
+            };
+            result.display = display_frames(result.sprite("abdomen")?, &open)?;
+        }
         Ok(result)
     }
     pub fn id(&self) -> &str {
@@ -174,7 +214,11 @@ impl SpriteAtlas {
             return;
         }
         self.pigment = level;
-        for s in self.sprites.values_mut() {
+        for s in self
+            .sprites
+            .values_mut()
+            .chain(self.palps.iter_mut().flatten())
+        {
             s.current = if level == 0 {
                 None
             } else if let Some(y) = &s.yellow {
@@ -340,15 +384,176 @@ fn body_draw<'a>(
         depth: c.z + part.radii.z * 0.5,
     }
 }
-/// Compose an actual Frame3D using its named legs and the rig body ellipsoids.
+// The display and palp transitions are normalized once at load time, then
+// interpolated in premultiplied RGBA. The physical rig never sees these images.
+const TRANSITION_STEPS: u16 = 16;
+
+fn normalize(image: &Pixmap, size: u32, affine: Affine) -> Result<Pixmap, String> {
+    let mut pix = Pixmap::new(size, size).ok_or("transition allocation failed")?;
+    let paint = PixmapPaint {
+        quality: FilterQuality::Bicubic,
+        ..PixmapPaint::default()
+    };
+    pix.draw_pixmap(0, 0, image.as_ref(), &paint, affine.transform([0, 0]), None);
+    Ok(pix)
+}
+
+fn blend_frames(a: &Pixmap, b: &Pixmap, core: [u32; 4], anchors: [[f64; 2]; 2]) -> Vec<Sprite> {
+    (0..=TRANSITION_STEPS)
+        .map(|n| {
+            let mut white = a.clone();
+            for (v, other) in white.data_mut().iter_mut().zip(b.data()) {
+                *v = ((u16::from(*v) * (TRANSITION_STEPS - n)
+                    + u16::from(*other) * n
+                    + TRANSITION_STEPS / 2)
+                    / TRANSITION_STEPS) as u8;
+            }
+            Sprite {
+                meta: Meta {
+                    id: format!("transition.{n}"),
+                    rect: [0, 0, a.width(), a.height()],
+                    proximal: anchors[0],
+                    distal: anchors[1],
+                    core,
+                    reference_width: f64::from(core[2]),
+                },
+                white,
+                yellow: None,
+                current: None,
+            }
+        })
+        .collect()
+}
+
+fn display_frames(closed: &Sprite, open: &Sprite) -> Result<Vec<Sprite>, String> {
+    let aligned = |s: &Sprite| {
+        let [x, y, w, h] = s.meta.core.map(f64::from);
+        normalize(
+            s.image(),
+            384,
+            Affine::anchor([320.0 / w, 0.0], [0.0, 320.0 / h], [x, y], [32.0, 32.0]),
+        )
+    };
+    Ok(blend_frames(
+        &aligned(closed)?,
+        &aligned(open)?,
+        [32, 32, 320, 320],
+        [[192.0, 192.0]; 2],
+    ))
+}
+
+fn palp_frames(retracted: &Sprite, extended: &Sprite) -> Result<Vec<Sprite>, String> {
+    let anchors = [[128.0, 52.0], [128.0, 204.0]];
+    let aligned = |s: &Sprite, image: &Pixmap| {
+        let p = s.meta.proximal;
+        let q = s.meta.distal;
+        let length = (p[0] - q[0]).hypot(p[1] - q[1]);
+        let affine = segment_transform(p, q, anchors[0], anchors[1], 152.0 / length.max(1.0))
+            .ok_or("invalid palp transition anchors")?;
+        normalize(image, 256, affine)
+    };
+    let mut frames = blend_frames(
+        &aligned(retracted, &retracted.white)?,
+        &aligned(extended, &extended.white)?,
+        [0, 0, 256, 256],
+        anchors,
+    );
+    if let (Some(a), Some(b)) = (&retracted.yellow, &extended.yellow) {
+        let yellow = blend_frames(
+            &aligned(retracted, a)?,
+            &aligned(extended, b)?,
+            [0, 0, 256, 256],
+            anchors,
+        );
+        for (frame, tint) in frames.iter_mut().zip(yellow) {
+            frame.yellow = Some(tint.white);
+        }
+    }
+    Ok(frames)
+}
+
+fn transition_index(t: f64) -> usize {
+    (t.clamp(0.0, 1.0) * f64::from(TRANSITION_STEPS)).round() as usize
+}
+
+fn overlap_root(root: Vec3, center: Vec3, radius: f64, scale: f64) -> Vec3 {
+    // Move only the artwork's first anchor inward, never the actual joint.
+    let d = center - root;
+    let dist = d.len();
+    if dist < 1e-8 {
+        return root;
+    }
+    let overlap = (radius * 0.18).max(0.85 / scale).min(dist * 0.40);
+    root + d * (overlap / dist)
+}
+
+fn abdomen_draw<'a>(
+    sprite: &'a Sprite,
+    body: BodyPose3D,
+    part: BodyPart,
+    style: RenderStyle,
+    motion: VisualMotion,
+) -> Draw<'a> {
+    // The front edge is fixed to the pedicel. Rotation and breathing occur
+    // about this attachment, not about the middle of the abdomen.
+    let hinge = part.center + Vec3::new(part.radii.x, 0.0, 0.0);
+    let center = project(body.transform(hinge), style);
+    let open = motion.display;
+    let width = part.radii.y * (1.0 + motion.breath + open * 0.92 + motion.fan_pulse * 0.065);
+    let length = part.radii.x * (1.0 + motion.breath * 0.6 + open * 0.10);
+    // A raised courtship fan is presented towards the viewer at desktop scale;
+    // otherwise an exactly dorsal view would hide the pattern edge-on.
+    let pitch = body.abdomen_pitch * (1.0 - open * 0.82);
+    let transform = |p: Vec3| {
+        project(
+            body.transform(hinge + p.rotate(0.0, pitch, body.abdomen_yaw)),
+            style,
+        )
+    };
+    let [cx, cy, cw, ch] = sprite.meta.core.map(f64::from);
+    let x = mul(sub(transform(Vec3::new(0.0, width, 0.0)), center), 2.0 / cw);
+    let y = mul(
+        sub(transform(Vec3::new(-length, 0.0, 0.0)), center),
+        2.0 / ch,
+    );
+    Draw {
+        sprite,
+        affine: Affine::anchor(x, y, [cx + cw * 0.5, cy], center),
+        depth: body.origin.z + part.center.z + part.radii.z * 0.5,
+    }
+}
+
+/// Render an ordinary pose with no secondary animation. Existing callers keep
+/// the same API, but also benefit from the repaired coxa overlap.
 /// # Errors
-/// Invalid render settings, invalid geometry or excessive output dimensions.
+/// Invalid geometry, missing assets or excessive surface size.
 pub fn render_textured(
     atlas: &SpriteAtlas,
     frame: &Frame3D,
     prosoma: BodyPart,
     abdomen: BodyPart,
     style: RenderStyle,
+) -> Result<RenderFrame, String> {
+    render_animated(
+        atlas,
+        frame,
+        prosoma,
+        abdomen,
+        style,
+        VisualMotion::default(),
+    )
+}
+
+/// Compose the actual IK with a visual-only pose sampled by AnimationState.
+/// # Errors
+/// Invalid geometry, missing assets or excessive surface size.
+pub fn render_animated(
+    atlas: &SpriteAtlas,
+    frame: &Frame3D,
+    prosoma: BodyPart,
+    abdomen: BodyPart,
+    style: RenderStyle,
+    motion: VisualMotion,
 ) -> Result<RenderFrame, String> {
     if !style.pixels_per_unit.is_finite()
         || style.pixels_per_unit <= 0.0
@@ -379,6 +584,17 @@ pub fn render_textured(
     {
         return Err("invalid render input".into());
     }
+    let length = 2.0 * (prosoma.radii.x + abdomen.radii.x);
+    let visual = motion.body(frame.body, length);
+    let visual_prosoma = BodyPart {
+        center: prosoma.center,
+        radii: Vec3::new(
+            prosoma.radii.x * (1.0 - motion.squash),
+            prosoma.radii.y * (1.0 + motion.squash * 0.60),
+            prosoma.radii.z,
+        ),
+    };
+    let center = visual.transform(prosoma.center);
     let mut draws = Vec::with_capacity(60);
     let mut skipped = 0;
     if frame.legs.len() != 8 {
@@ -393,14 +609,25 @@ pub fn render_textured(
             skipped += 1;
             continue;
         };
+        if !g.joints.iter().all(|p| p.is_finite())
+            || !leg.anatomy.radii.iter().all(|r| r.is_finite() && *r > 0.0)
+        {
+            return Err("invalid segment geometry".into());
+        }
+        let joints = motion.joints(frame.body, visual, g.joints, leg.stance);
         for (i, seg) in SEGMENTS.iter().enumerate() {
             let s = atlas.sprite(&format!("{}.{}", leg.name, seg))?;
-            let a = g.joints[i];
-            let b = g.joints[i + 1];
-            let r = leg.anatomy.radii[i];
-            if !a.is_finite() || !b.is_finite() || !r.is_finite() || r <= 0.0 {
-                return Err("invalid segment geometry".into());
-            }
+            let a = if i == 0 {
+                overlap_root(
+                    joints[0],
+                    center,
+                    visual_prosoma.radii.y,
+                    style.pixels_per_unit,
+                )
+            } else {
+                joints[i]
+            };
+            let b = joints[i + 1];
             let pair_width = if atlas.id() == "misumena_vatia"
                 && (leg.name.ends_with('1') || leg.name.ends_with('2'))
             {
@@ -408,7 +635,11 @@ pub fn render_textured(
             } else {
                 1.0
             };
-            let width = 2.0 * r * style.pixels_per_unit * style.leg_width_multiplier * pair_width
+            let width = 2.0
+                * leg.anatomy.radii[i]
+                * style.pixels_per_unit
+                * style.leg_width_multiplier
+                * pair_width
                 / s.meta.reference_width;
             if let Some(affine) = segment_transform(
                 s.meta.proximal,
@@ -420,52 +651,81 @@ pub fn render_textured(
                 draws.push(Draw {
                     sprite: s,
                     affine,
-                    depth: (a.z + b.z) * 0.5,
+                    depth: if i == 0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        (a.z + b.z) * 0.5
+                    },
                 });
             }
         }
     }
-    draws.push(body_draw(
-        atlas.sprite("abdomen")?,
-        frame.body,
-        abdomen,
-        true,
-        style,
-    ));
+    // Coxae are always below the body; elevated distal limbs retain depth order.
+    let mut motion = motion;
+    if atlas.id() != "maratus_volans_male" {
+        motion.display = 0.0;
+        motion.fan_pulse = 0.0;
+    }
+    let ab = if motion.display > 0.0 {
+        atlas
+            .display
+            .get(transition_index(motion.display))
+            .ok_or("missing male Maratus display transition")?
+    } else {
+        atlas.sprite("abdomen")?
+    };
+    let visual_abdomen = BodyPart {
+        center: abdomen.center + Vec3::new(prosoma.radii.x - visual_prosoma.radii.x, 0.0, 0.0),
+        ..abdomen
+    };
+    draws.push(abdomen_draw(ab, visual, visual_abdomen, style, motion));
     draws.push(body_draw(
         atlas.sprite("prosoma")?,
-        frame.body,
-        prosoma,
+        visual,
+        visual_prosoma,
         false,
         style,
     ));
-    // Palps have cosmetic pivots; there is no palp IK in the current rig.
-    // Keep the original image and use a pose-dependent, body-relative size.
+    draws.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+    // Independent palp morphs share a common proximal anchor. No overlapping
+    // double sprites, no sudden re-scaling on switching texture.
     for (i, side) in ['L', 'R'].into_iter().enumerate() {
-        let ext = style.extended_palps[i];
-        let pose = if ext { "extended" } else { "retracted" };
-        let s = atlas.sprite(&format!("palp.{side}.{pose}"))?;
+        let ext = if motion.active {
+            if style.extended_palps[i] {
+                motion.palp[i].max(0.85)
+            } else {
+                motion.palp[i]
+            }
+        } else {
+            f64::from(u8::from(style.extended_palps[i]))
+        };
+        let s = if motion.active {
+            &atlas.palps[i][transition_index(ext)]
+        } else {
+            let pose = if ext >= 0.5 { "extended" } else { "retracted" };
+            atlas.sprite(&format!("palp.{side}.{pose}"))?
+        };
         let sign = if i == 0 { -1.0 } else { 1.0 };
         let root = prosoma.center
             + Vec3::new(
-                prosoma.radii.x * 0.82,
-                sign * prosoma.radii.y * 0.36,
+                visual_prosoma.radii.x * 0.79,
+                sign * visual_prosoma.radii.y * 0.34,
                 prosoma.radii.z * 0.35,
             );
-        let a = frame.body.transform(root);
-        let length = prosoma.radii.x * if ext { 0.85 } else { 0.55 };
-        let angle = style.palp_angles[i];
-        let b = frame
-            .body
-            .transform(root + Vec3::new(length * angle.cos(), length * angle.sin(), 0.0));
+        let a = visual.transform(root);
+        let length = prosoma.radii.x * (0.48 + 0.46 * ext);
+        let angle = style.palp_angles[i] + motion.palp_angle[i];
+        let b = visual.transform(root + Vec3::new(length * angle.cos(), length * angle.sin(), 0.0));
         let source_len =
             (s.meta.distal[0] - s.meta.proximal[0]).hypot(s.meta.distal[1] - s.meta.proximal[1]);
+        // Keep thickness nearly constant while extending/retracting.
+        let width = prosoma.radii.x * 0.66 * style.pixels_per_unit / source_len.max(1.0);
         if let Some(affine) = segment_transform(
             s.meta.proximal,
             s.meta.distal,
             project(a, style),
             project(b, style),
-            length * style.pixels_per_unit / source_len.max(1.0),
+            width,
         ) {
             draws.push(Draw {
                 sprite: s,
@@ -474,7 +734,6 @@ pub fn render_textured(
             });
         }
     }
-    draws.sort_by(|a, b| a.depth.total_cmp(&b.depth));
     let mut min = [f64::INFINITY; 2];
     let mut max = [f64::NEG_INFINITY; 2];
     for d in &draws {
@@ -535,6 +794,17 @@ mod tests {
             let mut atlas = SpriteAtlas::load(&root.join(id)).unwrap();
             assert_eq!(atlas.id(), id);
             assert_eq!(atlas.sprites.len(), 62);
+            assert_eq!(atlas.palps[0].len(), usize::from(TRANSITION_STEPS) + 1);
+            assert_eq!(atlas.palps[1].len(), usize::from(TRANSITION_STEPS) + 1);
+            if id == "maratus_volans_male" {
+                assert_eq!(atlas.display.len(), usize::from(TRANSITION_STEPS) + 1);
+                assert_ne!(
+                    atlas.display.first().unwrap().image().data(),
+                    atlas.display.last().unwrap().image().data()
+                );
+            } else {
+                assert!(atlas.display.is_empty());
+            }
             if id == "misumena_vatia" {
                 atlas.set_pigment(1.0);
                 let s = atlas.sprite("abdomen").unwrap();
@@ -568,5 +838,46 @@ mod tests {
             }
         }
         assert!(segment_transform([0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [1.0, 1.0], 1.0).is_none());
+    }
+    #[test]
+    fn fan_hinge_and_coxa_overlap_are_stable() {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/compiled/maratus_volans_male");
+        let atlas = SpriteAtlas::load(&root).unwrap();
+        let b = BodyPose3D {
+            origin: Vec3::new(1.0, 2.0, 8.0),
+            yaw: 1.2,
+            pitch: 0.18,
+            roll: 0.1,
+            abdomen_pitch: 0.6,
+            abdomen_yaw: 0.2,
+        };
+        let part = BodyPart {
+            center: Vec3::new(-15.0, 0.0, 1.0),
+            radii: Vec3::new(8.0, 5.0, 4.0),
+        };
+        let style = RenderStyle {
+            pixels_per_unit: 0.4,
+            z_shear: [0.0, -0.2],
+            ..RenderStyle::default()
+        };
+        let want = project(
+            b.transform(part.center + Vec3::new(part.radii.x, 0.0, 0.0)),
+            style,
+        );
+        for i in 0..=TRANSITION_STEPS {
+            let s = &atlas.display[usize::from(i)];
+            let m = VisualMotion {
+                display: f64::from(i) / f64::from(TRANSITION_STEPS),
+                ..VisualMotion::default()
+            };
+            let draw = abdomen_draw(s, b, part, style, m);
+            let [cx, cy, cw, _] = s.meta.core.map(f64::from);
+            let got = draw.affine.point([cx + cw * 0.5, cy]);
+            assert!((got[0] - want[0]).abs() < 1e-8 && (got[1] - want[1]).abs() < 1e-8);
+        }
+        let center = Vec3::ZERO;
+        let root = Vec3::new(3.0, 4.0, 0.0);
+        assert!(overlap_root(root, center, 3.0, 0.4).dist(center) < root.dist(center));
     }
 }

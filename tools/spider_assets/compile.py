@@ -143,6 +143,29 @@ def yellow(im):
     return Image.fromarray(a)
 
 
+def compile_display(source, output):
+    """Independent optional source; preserve the 62-part manifest contract."""
+    filename = 'atlas-pavao-abdomem-aberto.webp'
+    path = source / filename
+    if not path.is_file():
+        raise FileNotFoundError(f'required courtship artwork: {path}')
+    data = detect(path, 1)
+    im, meta = crop(data, data[-1][0], 'abdomen')
+    directory = output / 'maratus_volans_male'
+    directory.mkdir(parents=True, exist_ok=True)
+    im.save(directory / 'display.png', optimize=True)
+    meta.update(id='abdomen.display', rect=[0, 0, *im.size],
+                source_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    (directory / 'display.json').write_text(json.dumps(meta, indent=2) + '\n')
+    def arr(values):
+        return '(' + ', '.join(str(v) for v in values) + ')'
+    (directory / 'display.ron').write_text(
+        '(id: "abdomen.display", rect: ' + arr(meta['rect']) +
+        ', proximal: ' + arr(meta['proximal']) + ', distal: ' + arr(meta['distal']) +
+        ', core: ' + arr(meta['core']) + ', reference_width: ' + str(meta['reference_width']) + ')\n')
+    print('maratus display:', im.size)
+
+
 def compile_all(source, output):
     output.mkdir(parents=True,exist_ok=True)
     auxiliary=detect(source/'atlas-palpos.webp',10)
@@ -174,6 +197,7 @@ def compile_all(source, output):
             yp=yellow(atlas); assert np.array_equal(np.array(yp)[:,:,3],np.array(atlas)[:,:,3]); yp.save(directory/'yellow.png',optimize=True)
         report[species]={'source_components':60,'extra_palps':2,'packed_sprites':len(parts),'atlas_size':list(atlas.size),'alpha_pixels':int((np.asarray(atlas)[:,:,3]>0).sum())}
         print(species,report[species])
+    compile_display(source, output)
     (output/'report.json').write_text(json.dumps(report,indent=2)+'\n')
 
 
