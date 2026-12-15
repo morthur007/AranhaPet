@@ -81,6 +81,7 @@ struct SharedContext {
 pub struct Hunt {
     species: Species,
     taxon: crate::biology::Taxon,
+    refined_gestures: bool,
     motor: ProceduralGait,
     arena: Arena,
     prey: Vec<Prey>,
@@ -272,6 +273,7 @@ impl Hunt {
         Ok(Self {
             species,
             taxon,
+            refined_gestures: taxon.novel(),
             frame: motor.frame().clone(),
             motor,
             arena,
@@ -1240,6 +1242,119 @@ impl Hunt {
 
     /// A small, reversible single-leg cleaning gesture with seven anchors.
     /// The scientific rig, body clearance and support checks remain active.
+    // Move only the selected feet. The locomotor anchors remain authoritative;
+    // the other feet cannot slide during a stationary gesture. Rate-limit from
+    // the last accepted pose so a smaller feasible amplitude cannot pop a foot.
+    fn gesture_pose(
+        &mut self,
+        previous: &Frame3D,
+        offsets: [Vec3; 8],
+        max_lifted: usize,
+        speed_bl: f64,
+    ) {
+        if !self.settled() {
+            return;
+        }
+        let base = self.frame.clone();
+        let rig = self.motor.rig();
+        let l = rig.body_length_u;
+        let carry = previous.legs.len() == 8
+            && previous.legs.iter().filter(|leg| !leg.stance).count() <= max_lifted
+            && previous.body.origin.dist(base.body.origin) < 0.025 * l
+            && (previous.body.yaw - base.body.yaw).abs() < 0.035;
+        let step = speed_bl * l * self.motor.lab_tick_seconds();
+        for gain in [1.0, 0.75, 0.5, 0.25, 0.0] {
+            let mut pose = base.clone();
+            // Finish returning an old grooming foot before lifting the next.
+            let returning = max_lifted == 1
+                && carry
+                && previous
+                    .legs
+                    .iter()
+                    .zip(&offsets)
+                    .any(|(leg, offset)| !leg.stance && offset.len() < 1e-8);
+            for (i, (leg, offset)) in pose.legs.iter_mut().zip(&offsets).enumerate() {
+                let anchor = leg.target;
+                let from = if carry && !previous.legs[i].stance {
+                    previous.legs[i].target
+                } else {
+                    anchor
+                };
+                let wanted = if returning {
+                    anchor
+                } else {
+                    anchor + *offset * gain
+                };
+                let delta = wanted - from;
+                leg.target = if delta.len() <= step {
+                    wanted
+                } else {
+                    from + delta * (step / delta.len())
+                };
+                leg.stance = leg.target.dist(anchor) < 1e-7;
+                if leg.stance {
+                    leg.target = anchor;
+                }
+            }
+            let lifted = pose.legs.iter().filter(|leg| !leg.stance).count();
+            if lifted > max_lifted {
+                continue;
+            }
+            if lifted == 0 {
+                return;
+            }
+            let feet = pose
+                .legs
+                .iter()
+                .filter(|leg| leg.stance)
+                .map(|leg| leg.target.xy())
+                .collect::<Vec<_>>();
+            let hull = spider_core::geometry::convex_hull(&feet);
+            let com = base.body.origin.xy() + rig.com.rotate(base.body.yaw);
+            if !spider_core::geometry::point_in_convex_polygon(com, &hull, 1e-8) {
+                continue;
+            }
+            if let Ok(mut checked) = self.solve_posture(pose) {
+                // The same dynamic reach reserve used by the gait motor.
+                if checked.min_reach_margin.is_none_or(|m| m < 2.0) {
+                    continue;
+                }
+                checked.max_foot_speed = checked
+                    .legs
+                    .iter()
+                    .zip(&previous.legs)
+                    .map(|(a, b)| a.target.dist(b.target) / self.motor.lab_tick_seconds())
+                    .fold(0.0, f64::max);
+                self.frame = checked;
+                return;
+            }
+        }
+        // Never present a geometrically invalid pose. The motor's checked
+        // anchor frame remains the fallback if no continuation is admissible.
+    }
+
+    fn groom_pose_refined(&mut self, elapsed: f64, length: f64, previous: &Frame3D) {
+        let rig = self.motor.rig();
+        let body = self.frame.body;
+        let side = if elapsed < 1.40 { -1.0 } else { 1.0 };
+        let t = (elapsed.rem_euclid(1.40) / 1.40).clamp(0.0, 1.0);
+        // Reach, manipulate near the mouth, then return to the same anchor.
+        let envelope = smooth(t / 0.24) * smooth((1.0 - t) / 0.24);
+        let scrub = (PI * 2.0 * 3.0 * ((t - 0.24) / 0.52).clamp(0.0, 1.0)).sin();
+        let mut offsets = [Vec3::ZERO; 8];
+        for (i, model) in rig.legs.iter().enumerate() {
+            if model.pair != 0 || model.home.y.signum() != side {
+                continue;
+            }
+            let anchor = self.frame.legs[i].target;
+            let toward =
+                (body.origin.xy() + rig.mouth.rotate(body.yaw) - anchor.xy()).normalized_or_zero();
+            let motion = toward * (length * envelope * (0.145 + 0.025 * scrub));
+            offsets[i] = Vec3::from_xy(motion, length * envelope * (0.175 + 0.020 * scrub));
+        }
+        self.gesture_pose(previous, offsets, 1, 1.8);
+    }
+
     fn groom_pose(&mut self, elapsed: f64, length: f64) {
         if !self.settled() {
             return;
@@ -1295,7 +1410,86 @@ impl Hunt {
 
     /// Low-priority routine. Threats, thirst, exhaustion and real prey
     /// take precedence; no food/health bonus is assigned to a gesture.
+    fn maintenance_refined(&mut self, now: f64, hunter: Vec2, l: f64) -> Result<bool, String> {
+        use crate::cognition::Routine;
+        let n = self.needs();
+        let s = self.shared.as_mut().ok_or("missing shared routine")?;
+        if n.hunger > 0.81 || n.fear > 0.38 || n.hydration < 0.40 || !self.prey.is_empty() {
+            s.routine = Routine::None;
+            return Ok(false);
+        }
+        if s.routine == Routine::None && now >= s.next_routine {
+            s.routine = if s.routine_cycle.is_multiple_of(3) {
+                Routine::Inspect
+            } else {
+                Routine::Groom
+            };
+            s.routine_cycle += 1;
+            s.routine_since = now;
+            s.next_routine = now + 9.0 + 9.0 * (1.0 - s.traits.activity);
+        }
+        let mode = s.routine;
+        let age = now - s.routine_since;
+        if matches!(mode, Routine::Shelter | Routine::None) {
+            return Ok(false);
+        }
+        let previous = self.frame.clone();
+        self.phase = HuntPhase::Observe;
+        let sign = if (hunter.x / l).sin() > 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let yaw_rate = if mode == Routine::Inspect {
+            // Survey, pause, then look back. Smooth acceleration envelopes
+            // stop small scans from becoming a constant mechanical pivot.
+            if (0.15..0.70).contains(&age) {
+                0.85 * sign * (PI * (age - 0.15) / 0.55).sin()
+            } else if (0.92..1.65).contains(&age) {
+                -0.95 * sign * (PI * (age - 0.92) / 0.73).sin()
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        self.ground(GroundCommand {
+            velocity: Vec2::ZERO,
+            yaw_rate,
+        })?;
+        if mode == Routine::Groom {
+            // Preparation does not eat the active gesture clock while a
+            // previous locomotor swing is still returning to the ground.
+            if age >= 0.65 && !self.settled() {
+                self.shared
+                    .as_mut()
+                    .ok_or("missing shared routine")?
+                    .routine_since = now - 0.65;
+            } else if age >= 0.65 {
+                if age < 3.45 {
+                    self.groom_pose_refined(age - 0.65, l, &previous);
+                } else {
+                    self.gesture_pose(&previous, [Vec3::ZERO; 8], 1, 1.8);
+                }
+            }
+        }
+        let finished = (mode == Routine::Groom && age >= 3.65
+            || mode == Routine::Inspect && age >= 1.95)
+            && self.frame.legs.iter().all(|leg| leg.stance)
+            && self.settled();
+        if finished {
+            self.shared
+                .as_mut()
+                .ok_or("missing shared routine")?
+                .routine = Routine::None;
+        }
+        Ok(true)
+    }
+
     fn maintenance(&mut self, now: f64, hunter: Vec2, l: f64) -> Result<bool, String> {
+        if self.refined_gestures {
+            return self.maintenance_refined(now, hunter, l);
+        }
         use crate::cognition::Routine;
         let n = self.needs();
         let s = self.shared.as_mut().ok_or("missing shared routine")?;
@@ -1412,7 +1606,9 @@ impl Hunt {
             shared.rest_goal = None;
             if let Some(id) = shared.goal {
                 let goal = self.arena.interests()[id];
-                if hunter.dist(goal) < 0.38 * l || self.travel_time > 9.0 {
+                if hunter.dist(goal) < 0.38 * l
+                    || self.travel_time > if self.taxon.maratus() { 24.0 } else { 9.0 }
+                {
                     shared.visits[id] = now;
                     if hunter.dist(goal) < 0.38 * l {
                         self.perception
@@ -1538,6 +1734,24 @@ impl Hunt {
             }
         }
         if self.continuous {
+            // Abort oversized prey on remembered detailed evidence, before
+            // launch, not by looking at an unseen prey's actual size.
+            if self.taxon.maratus()
+                && matches!(
+                    self.phase,
+                    HuntPhase::Observe
+                        | HuntPhase::Explore
+                        | HuntPhase::Orient
+                        | HuntPhase::Approach
+                        | HuntPhase::Search
+                )
+                && matches!(
+                    self.perception.remembered_class(0),
+                    Some(PreyClass::Cricket | PreyClass::Caterpillar)
+                )
+            {
+                self.clear_prey();
+            }
             if let Some(water) = &mut self.water {
                 if hunter.dist(water.point) < 3.0 * l && self.arena.clear(hunter, water.point, 0.0)
                 {
@@ -1974,6 +2188,13 @@ impl Hunt {
 }
 
 impl Hunt {
+    // Immutable presentation policy derived from the habitat configuration.
+    // Preserve the I4 deterministic replay for old two-species habitats.
+    pub(crate) fn with_refined_gestures(mut self, enabled: bool) -> Self {
+        self.refined_gestures = enabled;
+        self
+    }
+
     pub fn taxon(&self) -> crate::biology::Taxon {
         self.taxon
     }
@@ -1983,11 +2204,18 @@ impl Hunt {
     fn ambush_idle(&mut self, now: f64, dt: f64, hunter: Vec2, l: f64) -> Result<(), String> {
         let count = self.arena.interests().len();
         let start = count.saturating_sub(4);
+        let hunger = self.needs().hunger;
         let s = self.shared.as_mut().ok_or("missing ambush context")?;
         s.routine = crate::cognition::Routine::None;
         s.rest_goal = None;
         if let Some(id) = s.goal {
-            if id < start || id >= count || self.travel_time > 44.0 {
+            // Travel and stationary waiting have different budgets. The
+            // arrival timestamp uses the existing persistent landmark clock.
+            let expired = id < count
+                && hunter.dist(self.arena.interests()[id]) < 0.38 * l
+                && self.travel_time == 0.0
+                && now - s.visits[id] > if hunger > 0.80 { 24.0 } else { 42.0 };
+            if id < start || id >= count || self.travel_time > 65.0 || expired {
                 if id < count {
                     s.visits[id] = now;
                 }
@@ -2005,22 +2233,32 @@ impl Hunt {
                 })
                 .max_by(|&i, &j| {
                     let score = |k: usize| {
-                        s.preferences[k] + ((now - s.visits[k]) / 35.0).min(2.0)
-                            - 0.17 * hunter.dist(self.arena.interests()[k]) / l
+                        s.preferences[k] + ((now - s.visits[k]) / 45.0).min(2.0)
+                            - 0.24 * hunter.dist(self.arena.interests()[k]) / l
                     };
                     score(i).total_cmp(&score(j))
                 });
             self.travel_time = 0.0;
+            if let Some(id) = s
+                .goal
+                .filter(|&id| hunter.dist(self.arena.interests()[id]) < 0.38 * l)
+            {
+                s.visits[id] = now;
+            }
         }
-        self.travel_time += dt;
         if let Some(id) = s.goal {
             let goal = self.arena.interests()[id];
             if hunter.dist(goal) < 0.38 * l {
+                if self.travel_time > 0.0 {
+                    s.visits[id] = now;
+                }
+                self.travel_time = 0.0;
                 self.phase = HuntPhase::Observe;
                 self.perception
                     .remember_place(LandmarkKind::Interest, id, goal);
-                let yaw_rate = if self.travel_time.rem_euclid(6.0) < 0.9 {
-                    0.48
+                let scan = (now - s.visits[id]).rem_euclid(8.0);
+                let yaw_rate = if (0.2..0.85).contains(&scan) {
+                    0.42 * (PI * (scan - 0.2) / 0.65).sin()
                 } else {
                     0.0
                 };
@@ -2029,13 +2267,13 @@ impl Hunt {
                     yaw_rate,
                 })?;
             } else {
+                self.travel_time += dt;
                 self.phase = HuntPhase::Explore;
                 let waypoint = self
                     .arena
                     .waypoint(hunter, goal, self.motor.rig().r_max)
                     .unwrap_or(hunter);
                 let delta = waypoint - hunter;
-                // Laterigrade approach: body orientation independent of travel.
                 self.ground(GroundCommand {
                     velocity: delta.normalized_or_zero()
                         * self.motor.profile().max_speed
@@ -2053,58 +2291,80 @@ impl Hunt {
 
     // Checked third-pair courtship display. No foot teleports in the motor's
     // stance state; the expressive pose is solved separately like grooming.
+    // A display is an actual checked pose, not merely a requested amplitude.
+    // Keep both third-pair feet moving through a continuous checked trajectory.
     pub(crate) fn courtship_tick(
         &mut self,
         command: GroundCommand,
         wave: f64,
-    ) -> Result<bool, String> {
-        self.social_tick(command, false, None, None, false)?;
-        if self.taxon != crate::biology::Taxon::MaratusMale || wave <= 0.0 || !self.settled() {
-            return Ok(false);
+        age: f64,
+    ) -> Result<f64, String> {
+        if let Some(shared) = &mut self.shared {
+            shared.routine = crate::cognition::Routine::None;
+            shared.rest_goal = None;
+        }
+        let previous = self.frame.clone();
+        let male = self.taxon == crate::biology::Taxon::MaratusMale;
+        let was_displaying = male
+            && self.settled()
+            && previous
+                .legs
+                .iter()
+                .zip(&self.motor.rig().legs)
+                .any(|(leg, model)| model.pair == 2 && !leg.stance);
+        // Replant before a new lateral step or angular correction.
+        let lower =
+            was_displaying && (command.velocity.len() > 1e-7 || command.yaw_rate.abs() > 1e-7);
+        let wave = if lower { 0.0 } else { wave };
+        self.social_tick(
+            if lower {
+                GroundCommand::default()
+            } else {
+                command
+            },
+            false,
+            None,
+            None,
+            false,
+        )?;
+        if !male || !self.settled() || (wave <= 0.0 && !was_displaying) {
+            return Ok(0.0);
         }
         let rig = self.motor.rig();
         let l = rig.body_length_u;
-        let base = self.frame.clone();
-        let body = base.body;
-        for level in [1.0, 0.7, 0.4] {
-            let mut pose = base.clone();
-            for (leg, model) in pose.legs.iter_mut().zip(&rig.legs) {
-                if model.pair != 2 {
-                    continue;
-                }
-                let outward = (model.home - model.root.xy())
-                    .rotate(body.yaw)
-                    .normalized_or_zero();
-                leg.target = leg.target
-                    + Vec3::from_xy(
-                        outward * (-0.18 * l * level * wave),
-                        0.35 * l * level * wave,
-                    );
-                leg.stance = false;
-            }
-            let feet = pose
-                .legs
-                .iter()
-                .filter(|p| p.stance)
-                .map(|p| p.target.xy())
-                .collect::<Vec<_>>();
-            let hull = spider_core::geometry::convex_hull(&feet);
-            if !spider_core::geometry::point_in_convex_polygon(
-                body.origin.xy() + rig.com.rotate(body.yaw),
-                &hull,
-                1e-8,
-            ) {
+        let yaw = self.frame.body.yaw;
+        let mut offsets = [Vec3::ZERO; 8];
+        for (i, model) in rig.legs.iter().enumerate() {
+            if model.pair != 2 {
                 continue;
             }
-            if let Ok(mut checked) = self.solve_posture(pose) {
-                // Abdomen angle is an expressive channel; the fan itself is
-                // not a new collision body until the final anatomical renderer.
-                checked.body.abdomen_pitch = 0.65 * wave * level;
-                self.frame = checked;
-                return Ok(true);
-            }
+            let outward = (model.home - model.root.xy())
+                .rotate(yaw)
+                .normalized_or_zero();
+            let oscillation =
+                (std::f64::consts::TAU * 1.65 * age + model.home.y.signum() * 0.30).sin();
+            let xy = outward * (-0.095 * l * wave)
+                + Vec2::from_angle(yaw) * (0.045 * l * wave * oscillation);
+            offsets[i] = Vec3::from_xy(xy, l * wave * (0.255 + 0.045 * oscillation));
         }
-        Ok(false)
+        self.gesture_pose(&previous, offsets, 2, 2.4);
+        let height = self
+            .frame
+            .legs
+            .iter()
+            .zip(&self.motor.rig().legs)
+            .filter(|(_, model)| model.pair == 2)
+            .map(|(leg, _)| if leg.stance { 0.0 } else { leg.target.z })
+            .fold(f64::INFINITY, f64::min);
+        let actual = if height.is_finite() {
+            (height / (0.25 * l)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // Abdomen pitch is an expressive channel (not yet a separate rigid
+        // collision body). Use achieved amplitude rather than requested wave.
+        self.frame.body.abdomen_pitch = 0.68 * actual;
+        Ok(actual)
     }
 
     pub(crate) fn pigment_cost(&mut self, delta: f64) -> Result<(), String> {

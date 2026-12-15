@@ -17,7 +17,7 @@ input[type=range]{flex:1;min-width:140px}canvas{width:100%;height:min(75vh,850px
 </style>
 <header><strong>AranhaPet · Mundo físico XY</strong><button id="play">Pausar</button>
 <input id="seek" type="range" min="0" value="0"><select id="speed"><option value=".25">0,25×</option><option value=".5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
-<label><input id="diagnostic" type="checkbox"> Diagnóstico</label><span id="status"></span></header>
+<label><input id="diagnostic" type="checkbox"> Diagnóstico</label><label>Foco <select id="focus"><option value="all">Habitat</option></select></label><label><input id="height" type="checkbox"> Realçar Z</label><span id="status"></span></header>
 <canvas id="view"></canvas><footer id="animals"></footer>
 <footer>Replay offline · coordenadas reais em mm · 60 amostras/s · Z representado por sombra e altura no diagnóstico. Sem skins.</footer>
 <script id="data" type="application/json">__DATA__</script>
@@ -31,6 +31,7 @@ $('seek').max=data.length-1;
 $('play').onclick=()=>{if(cursor>=data.length-1)cursor=0;playing=!playing;$('play').textContent=playing?'Pausar':'Reproduzir';last=null};
 $('seek').oninput=()=>{cursor=Number($('seek').value);playing=false;$('play').textContent='Reproduzir';last=null};
 const names={phidippus_regius:'Phidippus',trochosa_ruricola:'Trochosa',maratus_volans:'Maratus',misumena_vatia:'Misumena'}, colors={phidippus_regius:'#314c62',trochosa_ruricola:'#75513b',maratus_volans:'#654b91',misumena_vatia:'#c6a63f'};
+for(const a of data[0].animals){const o=document.createElement('option');o.value=String(a.id);o.textContent=`${names[a.species]} #${a.id} ${a.sex||''}`;$('focus').appendChild(o);}
 const routineNames={None:'',Groom:'limpeza',Inspect:'inspeção',Shelter:'buscar repouso'};
 const socialNames={None:'',Evade:'evadir',Threat:'defesa',Stalk:'espreitar',Ambush:'emboscar',Strike:'agarrar',Feed:'alimentar-se da aranha'};
 const preyColors={ant:'#604030',fly:'#446d74',cricket:'#65783b',caterpillar:'#9e8131'};
@@ -49,8 +50,12 @@ function draw(f){
   const dpr=Math.min(devicePixelRatio||1,2), w=Math.max(1,canvas.clientWidth*dpr),h=Math.max(1,canvas.clientHeight*dpr);
   if(canvas.width!==Math.round(w)||canvas.height!==Math.round(h)){canvas.width=Math.round(w);canvas.height=Math.round(h)}
   ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,w,h);
-  const scale=Math.min(w/(f.bounds[0]+8),h/(f.bounds[1]+8));
-  ctx.setTransform(scale,0,0,scale,w/2,h/2);ctx.lineCap='round';ctx.lineJoin='round';
+  const focus=f.animals.find(a=>String(a.id)===$('focus').value);
+  const span=focus?Math.max(28,focus.length*8):null;
+  const scale=span?Math.min(w/span,h/(span*.78)):Math.min(w/(f.bounds[0]+8),h/(f.bounds[1]+8));
+  const center=focus?focus.center:[0,0];
+  const zproj=$('height').checked?.65:.12;
+  ctx.setTransform(scale,0,0,scale,w/2-center[0]*scale,h/2-center[1]*scale);ctx.lineCap='round';ctx.lineJoin='round';
   ctx.fillStyle='#e4e5e0';ctx.fillRect(-f.bounds[0]/2,-f.bounds[1]/2,...f.bounds);
   ctx.strokeStyle='#858985';ctx.lineWidth=.3;ctx.strokeRect(-f.bounds[0]/2,-f.bounds[1]/2,...f.bounds);
   const diag=$('diagnostic').checked;
@@ -70,12 +75,12 @@ function draw(f){
     if(diag && a.cue && a.social && a.social!=='None'){ctx.strokeStyle='#98612a';ctx.lineWidth=.25;ctx.setLineDash([1,1]);ctx.beginPath();ctx.moveTo(a.center[0],a.center[1]);ctx.lineTo(...a.cue.point);ctx.stroke();ctx.setLineDash([]);}
     for(const l of a.legs){
       if(!l.joints)continue;ctx.strokeStyle=diag?(l.stance?'#24734c':'#bf7d20'):color;ctx.lineWidth=.46;ctx.beginPath();
-      for(let j=0;j<l.joints.length;j++){const p=l.joints[j],y=p[1]-p[2]*.12;j?ctx.lineTo(p[0],y):ctx.moveTo(p[0],y)}ctx.stroke();
+      for(let j=0;j<l.joints.length;j++){const p=l.joints[j],y=p[1]-p[2]*zproj;j?ctx.lineTo(p[0],y):ctx.moveTo(p[0],y)}ctx.stroke();
       if(diag){const p=l.joints.at(-1);ctx.fillStyle=ctx.strokeStyle;ctx.beginPath();ctx.arc(p[0],p[1],.3,0,Math.PI*2);ctx.fill()}
     }
-    for(const [center,r] of a.bodies){ctx.fillStyle=color;ctx.beginPath();ctx.ellipse(center[0],center[1]-center[2]*.12,r[0],r[1],a.yaw,0,Math.PI*2);ctx.fill()}
+    for(const [center,r] of a.bodies){ctx.fillStyle=color;ctx.beginPath();ctx.ellipse(center[0],center[1]-center[2]*zproj,r[0],r[1],a.yaw,0,Math.PI*2);ctx.fill()}
     if(diag && a.display>0){ctx.strokeStyle='#654b91';ctx.lineWidth=.3;ctx.beginPath();ctx.arc(a.center[0],a.center[1],a.length*.7,0,2*Math.PI);ctx.stroke();}
-    if(diag){ctx.fillStyle='#333';ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id}${a.courtship!=null?' cortejo':''}${a.species==='misumena_vatia'?' camo '+Math.round((a.camouflage||0)*100)+'%':''} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
+    if(diag){ctx.fillStyle='#333';ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id}${a.courtship!=null?' cortejo '+Math.round((a.display||0)*100)+'%':''}${a.species==='misumena_vatia'?' camo '+Math.round((a.camouflage||0)*100)+'%':''} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
     ctx.globalAlpha=1;
   }
   ctx.fillStyle='#555';ctx.font='2px system-ui';ctx.fillText('10 mm',-f.bounds[0]/2+3,f.bounds[1]/2-5);ctx.lineWidth=.4;ctx.beginPath();ctx.moveTo(-f.bounds[0]/2+3,f.bounds[1]/2-3);ctx.lineTo(-f.bounds[0]/2+13,f.bounds[1]/2-3);ctx.strokeStyle='#555';ctx.stroke();

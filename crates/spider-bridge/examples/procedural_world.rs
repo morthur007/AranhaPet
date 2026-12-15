@@ -99,6 +99,7 @@ fn frame(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
         } else {
             write!(out, "null")?;
         }
+        write!(out, ",\"abdomenPitch\":{}", pose.body.abdomen_pitch)?;
         write!(out, ",\"center\":")?;
         point(out, pose.body.origin * s)?;
         write!(out, ",\"bodies\":[")?;

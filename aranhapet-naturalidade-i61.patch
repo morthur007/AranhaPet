@@ -1,0 +1,801 @@
+diff --git a/crates/spider-bridge/src/procedural_hunt.rs b/crates/spider-bridge/src/procedural_hunt.rs
+--- a/crates/spider-bridge/src/procedural_hunt.rs
++++ b/crates/spider-bridge/src/procedural_hunt.rs
+@@ -81,6 +81,7 @@
+ pub struct Hunt {
+     species: Species,
+     taxon: crate::biology::Taxon,
++    refined_gestures: bool,
+     motor: ProceduralGait,
+     arena: Arena,
+     prey: Vec<Prey>,
+@@ -272,6 +273,7 @@
+         Ok(Self {
+             species,
+             taxon,
++            refined_gestures: taxon.novel(),
+             frame: motor.frame().clone(),
+             motor,
+             arena,
+@@ -1240,6 +1242,73 @@
+ 
+     /// A small, reversible single-leg cleaning gesture with seven anchors.
+     /// The scientific rig, body clearance and support checks remain active.
++    // Move only the selected feet. The locomotor anchors remain authoritative;
++    // the other feet cannot slide during a stationary gesture. Rate-limit from
++    // the last accepted pose so a smaller feasible amplitude cannot pop a foot.
++    fn gesture_pose(&mut self, previous: &Frame3D, offsets: [Vec3; 8], max_lifted: usize, speed_bl: f64) {
++        if !self.settled() { return; }
++        let base = self.frame.clone();
++        let rig = self.motor.rig();
++        let l = rig.body_length_u;
++        let carry = previous.legs.len() == 8
++            && previous.legs.iter().filter(|leg| !leg.stance).count() <= max_lifted
++            && previous.body.origin.dist(base.body.origin) < 0.025 * l
++            && (previous.body.yaw - base.body.yaw).abs() < 0.035;
++        let step = speed_bl * l * self.motor.lab_tick_seconds();
++        for gain in [1.0, 0.75, 0.5, 0.25, 0.0] {
++            let mut pose = base.clone();
++            // Finish returning an old grooming foot before lifting the next.
++            let returning = max_lifted == 1 && carry && previous.legs.iter().zip(&offsets)
++                .any(|(leg, offset)| !leg.stance && offset.len() < 1e-8);
++            for (i, (leg, offset)) in pose.legs.iter_mut().zip(&offsets).enumerate() {
++                let anchor = leg.target;
++                let from = if carry && !previous.legs[i].stance { previous.legs[i].target } else { anchor };
++                let wanted = if returning { anchor } else { anchor + *offset * gain };
++                let delta = wanted - from;
++                leg.target = if delta.len() <= step { wanted } else { from + delta * (step / delta.len()) };
++                leg.stance = leg.target.dist(anchor) < 1e-7;
++                if leg.stance { leg.target = anchor; }
++            }
++            let lifted = pose.legs.iter().filter(|leg| !leg.stance).count();
++            if lifted > max_lifted { continue; }
++            if lifted == 0 { return; }
++            let feet = pose.legs.iter().filter(|leg| leg.stance).map(|leg| leg.target.xy()).collect::<Vec<_>>();
++            let hull = spider_core::geometry::convex_hull(&feet);
++            let com = base.body.origin.xy() + rig.com.rotate(base.body.yaw);
++            if !spider_core::geometry::point_in_convex_polygon(com, &hull, 1e-8) { continue; }
++            if let Ok(mut checked) = self.solve_posture(pose) {
++                // The same dynamic reach reserve used by the gait motor.
++                if checked.min_reach_margin.is_none_or(|m| m < 2.0) { continue; }
++                checked.max_foot_speed = checked.legs.iter().zip(&previous.legs)
++                    .map(|(a,b)| a.target.dist(b.target) / self.motor.lab_tick_seconds())
++                    .fold(0.0, f64::max);
++                self.frame = checked;
++                return;
++            }
++        }
++        // Never present a geometrically invalid pose. The motor's checked
++        // anchor frame remains the fallback if no continuation is admissible.
++    }
++
++    fn groom_pose_refined(&mut self, elapsed: f64, length: f64, previous: &Frame3D) {
++        let rig = self.motor.rig();
++        let body = self.frame.body;
++        let side = if elapsed < 1.40 { -1.0 } else { 1.0 };
++        let t = (elapsed.rem_euclid(1.40) / 1.40).clamp(0.0, 1.0);
++        // Reach, manipulate near the mouth, then return to the same anchor.
++        let envelope = smooth(t / 0.24) * smooth((1.0 - t) / 0.24);
++        let scrub = (PI * 2.0 * 3.0 * ((t - 0.24) / 0.52).clamp(0.0, 1.0)).sin();
++        let mut offsets = [Vec3::ZERO; 8];
++        for (i, model) in rig.legs.iter().enumerate() {
++            if model.pair != 0 || model.home.y.signum() != side { continue; }
++            let anchor = self.frame.legs[i].target;
++            let toward = (body.origin.xy() + rig.mouth.rotate(body.yaw) - anchor.xy()).normalized_or_zero();
++            let motion = toward * (length * envelope * (0.145 + 0.025 * scrub));
++            offsets[i] = Vec3::from_xy(motion, length * envelope * (0.175 + 0.020 * scrub));
++        }
++        self.gesture_pose(previous, offsets, 1, 1.8);
++    }
++
+     fn groom_pose(&mut self, elapsed: f64, length: f64) {
+         if !self.settled() {
+             return;
+@@ -1295,7 +1364,54 @@
+ 
+     /// Low-priority routine. Threats, thirst, exhaustion and real prey
+     /// take precedence; no food/health bonus is assigned to a gesture.
++    fn maintenance_refined(&mut self, now: f64, hunter: Vec2, l: f64) -> Result<bool, String> {
++        use crate::cognition::Routine;
++        let n = self.needs();
++        let s = self.shared.as_mut().ok_or("missing shared routine")?;
++        if n.hunger > 0.81 || n.fear > 0.38 || n.hydration < 0.40 || !self.prey.is_empty() {
++            s.routine = Routine::None;
++            return Ok(false);
++        }
++        if s.routine == Routine::None && now >= s.next_routine {
++            s.routine = if s.routine_cycle.is_multiple_of(3) { Routine::Inspect } else { Routine::Groom };
++            s.routine_cycle += 1;
++            s.routine_since = now;
++            s.next_routine = now + 9.0 + 9.0 * (1.0 - s.traits.activity);
++        }
++        let mode = s.routine;
++        let age = now - s.routine_since;
++        if matches!(mode, Routine::Shelter | Routine::None) {return Ok(false);}
++        let previous = self.frame.clone();
++        self.phase = HuntPhase::Observe;
++        let sign = if (hunter.x/l).sin() > 0.0 {1.0} else {-1.0};
++        let yaw_rate = if mode == Routine::Inspect {
++            // Survey, pause, then look back. Smooth acceleration envelopes
++            // stop small scans from becoming a constant mechanical pivot.
++            if (0.15..0.70).contains(&age) {0.85 * sign * (PI*(age-0.15)/0.55).sin()}
++            else if (0.92..1.65).contains(&age) {-0.95 * sign * (PI*(age-0.92)/0.73).sin()}
++            else {0.0}
++        } else {0.0};
++        self.ground(GroundCommand { velocity: Vec2::ZERO, yaw_rate })?;
++        if mode == Routine::Groom {
++            // Preparation does not eat the active gesture clock while a
++            // previous locomotor swing is still returning to the ground.
++            if age >= 0.65 && !self.settled() {
++                self.shared.as_mut().ok_or("missing shared routine")?.routine_since = now - 0.65;
++            } else if age >= 0.65 {
++                if age < 3.45 { self.groom_pose_refined(age - 0.65, l, &previous); }
++                else { self.gesture_pose(&previous, [Vec3::ZERO; 8], 1, 1.8); }
++            }
++        }
++        let finished = (mode == Routine::Groom && age >= 3.65 || mode == Routine::Inspect && age >= 1.95)
++            && self.frame.legs.iter().all(|leg| leg.stance) && self.settled();
++        if finished {
++            self.shared.as_mut().ok_or("missing shared routine")?.routine = Routine::None;
++        }
++        Ok(true)
++    }
++
+     fn maintenance(&mut self, now: f64, hunter: Vec2, l: f64) -> Result<bool, String> {
++        if self.refined_gestures { return self.maintenance_refined(now, hunter, l); }
+         use crate::cognition::Routine;
+         let n = self.needs();
+         let s = self.shared.as_mut().ok_or("missing shared routine")?;
+@@ -1412,7 +1528,7 @@
+             shared.rest_goal = None;
+             if let Some(id) = shared.goal {
+                 let goal = self.arena.interests()[id];
+-                if hunter.dist(goal) < 0.38 * l || self.travel_time > 9.0 {
++                if hunter.dist(goal) < 0.38 * l || self.travel_time > if self.taxon.maratus() { 24.0 } else { 9.0 } {
+                     shared.visits[id] = now;
+                     if hunter.dist(goal) < 0.38 * l {
+                         self.perception
+@@ -1538,6 +1654,12 @@
+             }
+         }
+         if self.continuous {
++            // Abort oversized prey on remembered detailed evidence, before
++            // launch, not by looking at an unseen prey's actual size.
++            if self.taxon.maratus() && matches!(self.phase, HuntPhase::Observe | HuntPhase::Explore | HuntPhase::Orient | HuntPhase::Approach | HuntPhase::Search)
++                && matches!(self.perception.remembered_class(0), Some(PreyClass::Cricket | PreyClass::Caterpillar)) {
++                self.clear_prey();
++            }
+             if let Some(water) = &mut self.water {
+                 if hunter.dist(water.point) < 3.0 * l && self.arena.clear(hunter, water.point, 0.0)
+                 {
+@@ -1974,6 +2096,13 @@
+ }
+ 
+ impl Hunt {
++    // Immutable presentation policy derived from the habitat configuration.
++    // Preserve the I4 deterministic replay for old two-species habitats.
++    pub(crate) fn with_refined_gestures(mut self, enabled: bool) -> Self {
++        self.refined_gestures = enabled;
++        self
++    }
++
+     pub fn taxon(&self) -> crate::biology::Taxon {
+         self.taxon
+     }
+@@ -1983,14 +2112,18 @@
+     fn ambush_idle(&mut self, now: f64, dt: f64, hunter: Vec2, l: f64) -> Result<(), String> {
+         let count = self.arena.interests().len();
+         let start = count.saturating_sub(4);
++        let hunger = self.needs().hunger;
+         let s = self.shared.as_mut().ok_or("missing ambush context")?;
+         s.routine = crate::cognition::Routine::None;
+         s.rest_goal = None;
+         if let Some(id) = s.goal {
+-            if id < start || id >= count || self.travel_time > 44.0 {
+-                if id < count {
+-                    s.visits[id] = now;
+-                }
++            // Travel and stationary waiting have different budgets. The
++            // arrival timestamp uses the existing persistent landmark clock.
++            let expired = id < count && hunter.dist(self.arena.interests()[id]) < 0.38 * l
++                && self.travel_time == 0.0
++                && now - s.visits[id] > if hunger > 0.80 {24.0} else {42.0};
++            if id < start || id >= count || self.travel_time > 65.0 || expired {
++                if id < count { s.visits[id] = now; }
+                 s.goal = None;
+                 self.travel_time = 0.0;
+             }
+@@ -1998,51 +2131,36 @@
+         if s.goal.is_none() {
+             let margin = self.motor.rig().r_max;
+             s.goal = (start..count)
+-                .filter(|&i| {
+-                    self.arena
+-                        .waypoint(hunter, self.arena.interests()[i], margin)
+-                        .is_some()
+-                })
++                .filter(|&i| self.arena.waypoint(hunter, self.arena.interests()[i], margin).is_some())
+                 .max_by(|&i, &j| {
+-                    let score = |k: usize| {
+-                        s.preferences[k] + ((now - s.visits[k]) / 35.0).min(2.0)
+-                            - 0.17 * hunter.dist(self.arena.interests()[k]) / l
+-                    };
++                    let score = |k: usize| s.preferences[k] + ((now - s.visits[k]) / 45.0).min(2.0)
++                        - 0.24 * hunter.dist(self.arena.interests()[k]) / l;
+                     score(i).total_cmp(&score(j))
+                 });
+             self.travel_time = 0.0;
+-        }
+-        self.travel_time += dt;
++            if let Some(id) = s.goal.filter(|&id| hunter.dist(self.arena.interests()[id]) < 0.38*l) {
++                s.visits[id] = now;
++            }
++        }
+         if let Some(id) = s.goal {
+             let goal = self.arena.interests()[id];
+             if hunter.dist(goal) < 0.38 * l {
++                if self.travel_time > 0.0 {s.visits[id] = now;}
++                self.travel_time = 0.0;
+                 self.phase = HuntPhase::Observe;
+-                self.perception
+-                    .remember_place(LandmarkKind::Interest, id, goal);
+-                let yaw_rate = if self.travel_time.rem_euclid(6.0) < 0.9 {
+-                    0.48
+-                } else {
+-                    0.0
+-                };
+-                self.ground(GroundCommand {
+-                    velocity: Vec2::ZERO,
+-                    yaw_rate,
+-                })?;
++                self.perception.remember_place(LandmarkKind::Interest, id, goal);
++                let scan = (now - s.visits[id]).rem_euclid(8.0);
++                let yaw_rate = if (0.2..0.85).contains(&scan) {
++                    0.42 * (PI * (scan - 0.2) / 0.65).sin()
++                } else {0.0};
++                self.ground(GroundCommand { velocity: Vec2::ZERO, yaw_rate })?;
+             } else {
++                self.travel_time += dt;
+                 self.phase = HuntPhase::Explore;
+-                let waypoint = self
+-                    .arena
+-                    .waypoint(hunter, goal, self.motor.rig().r_max)
+-                    .unwrap_or(hunter);
++                let waypoint = self.arena.waypoint(hunter, goal, self.motor.rig().r_max).unwrap_or(hunter);
+                 let delta = waypoint - hunter;
+-                // Laterigrade approach: body orientation independent of travel.
+-                self.ground(GroundCommand {
+-                    velocity: delta.normalized_or_zero()
+-                        * self.motor.profile().max_speed
+-                        * 0.32
+-                        * (delta.len() / (0.6 * l)).min(1.0),
+-                    yaw_rate: 0.0,
+-                })?;
++                self.ground(GroundCommand { velocity: delta.normalized_or_zero() * self.motor.profile().max_speed
++                    * 0.32 * (delta.len() / (0.6*l)).min(1.0), yaw_rate: 0.0 })?;
+             }
+         } else {
+             self.phase = HuntPhase::Observe;
+@@ -2053,58 +2171,43 @@
+ 
+     // Checked third-pair courtship display. No foot teleports in the motor's
+     // stance state; the expressive pose is solved separately like grooming.
+-    pub(crate) fn courtship_tick(
+-        &mut self,
+-        command: GroundCommand,
+-        wave: f64,
+-    ) -> Result<bool, String> {
+-        self.social_tick(command, false, None, None, false)?;
+-        if self.taxon != crate::biology::Taxon::MaratusMale || wave <= 0.0 || !self.settled() {
+-            return Ok(false);
+-        }
++    // A display is an actual checked pose, not merely a requested amplitude.
++    // Keep both third-pair feet moving through a continuous checked trajectory.
++    pub(crate) fn courtship_tick(&mut self, command: GroundCommand, wave: f64, age: f64) -> Result<f64, String> {
++        if let Some(shared) = &mut self.shared {
++            shared.routine = crate::cognition::Routine::None;
++            shared.rest_goal = None;
++        }
++        let previous = self.frame.clone();
++        let male = self.taxon == crate::biology::Taxon::MaratusMale;
++        let was_displaying = male && self.settled() && previous.legs.iter().zip(&self.motor.rig().legs)
++            .any(|(leg, model)| model.pair == 2 && !leg.stance);
++        // Replant before a new lateral step or angular correction.
++        let lower = was_displaying && (command.velocity.len() > 1e-7 || command.yaw_rate.abs() > 1e-7);
++        let wave = if lower { 0.0 } else { wave };
++        self.social_tick(if lower { GroundCommand::default() } else { command }, false, None, None, false)?;
++        if !male || !self.settled() || (wave <= 0.0 && !was_displaying) { return Ok(0.0); }
+         let rig = self.motor.rig();
+         let l = rig.body_length_u;
+-        let base = self.frame.clone();
+-        let body = base.body;
+-        for level in [1.0, 0.7, 0.4] {
+-            let mut pose = base.clone();
+-            for (leg, model) in pose.legs.iter_mut().zip(&rig.legs) {
+-                if model.pair != 2 {
+-                    continue;
+-                }
+-                let outward = (model.home - model.root.xy())
+-                    .rotate(body.yaw)
+-                    .normalized_or_zero();
+-                leg.target = leg.target
+-                    + Vec3::from_xy(
+-                        outward * (-0.18 * l * level * wave),
+-                        0.35 * l * level * wave,
+-                    );
+-                leg.stance = false;
+-            }
+-            let feet = pose
+-                .legs
+-                .iter()
+-                .filter(|p| p.stance)
+-                .map(|p| p.target.xy())
+-                .collect::<Vec<_>>();
+-            let hull = spider_core::geometry::convex_hull(&feet);
+-            if !spider_core::geometry::point_in_convex_polygon(
+-                body.origin.xy() + rig.com.rotate(body.yaw),
+-                &hull,
+-                1e-8,
+-            ) {
+-                continue;
+-            }
+-            if let Ok(mut checked) = self.solve_posture(pose) {
+-                // Abdomen angle is an expressive channel; the fan itself is
+-                // not a new collision body until the final anatomical renderer.
+-                checked.body.abdomen_pitch = 0.65 * wave * level;
+-                self.frame = checked;
+-                return Ok(true);
+-            }
+-        }
+-        Ok(false)
++        let yaw = self.frame.body.yaw;
++        let mut offsets = [Vec3::ZERO; 8];
++        for (i, model) in rig.legs.iter().enumerate() {
++            if model.pair != 2 { continue; }
++            let outward = (model.home - model.root.xy()).rotate(yaw).normalized_or_zero();
++            let oscillation = (std::f64::consts::TAU * 1.65 * age + model.home.y.signum() * 0.30).sin();
++            let xy = outward * (-0.095 * l * wave) + Vec2::from_angle(yaw) * (0.045 * l * wave * oscillation);
++            offsets[i] = Vec3::from_xy(xy, l * wave * (0.255 + 0.045 * oscillation));
++        }
++        self.gesture_pose(&previous, offsets, 2, 2.4);
++        let height = self.frame.legs.iter().zip(&self.motor.rig().legs)
++            .filter(|(_, model)| model.pair == 2)
++            .map(|(leg, _)| if leg.stance { 0.0 } else { leg.target.z })
++            .fold(f64::INFINITY, f64::min);
++        let actual = if height.is_finite() { (height / (0.25 * l)).clamp(0.0, 1.0) } else { 0.0 };
++        // Abdomen pitch is an expressive channel (not yet a separate rigid
++        // collision body). Use achieved amplitude rather than requested wave.
++        self.frame.body.abdomen_pitch = 0.68 * actual;
++        Ok(actual)
+     }
+ 
+     pub(crate) fn pigment_cost(&mut self, delta: f64) -> Result<(), String> {
+diff --git a/crates/spider-bridge/src/shared_life.rs b/crates/spider-bridge/src/shared_life.rs
+--- a/crates/spider-bridge/src/shared_life.rs
++++ b/crates/spider-bridge/src/shared_life.rs
+@@ -512,7 +512,7 @@
+             } else {
+                 Vec2::new(44.0, 22.0)
+             };
+-            let hunt = Hunt::load_taxon(root, taxon, Kind::Ant)?;
++            let hunt = Hunt::load_taxon(root, taxon, Kind::Ant)?.with_refined_gestures(config.expanded());
+             let mm_per_u = hunt.motor().rig().units.mm_to_u(1.0)?.recip();
+             let factor = mm_per_u.recip();
+             let first = species == Species::Phidippus;
+@@ -852,6 +852,7 @@
+             })
+             .filter_map(|(slot, i)| {
+                 let cue = a.sense.live(i.id)?;
++                if a.taxon().maratus() && matches!(a.sense.remembered_class(i.id), Some(spider_brain::senses::PreyClass::Cricket | spider_brain::senses::PreyClass::Caterpillar)) { return None; }
+                 if !a.hunt.hunt_motivation(cue)
+                     || (a.taxon() == Taxon::Misumena
+                         && cue.position.dist(a.center()) > 1.42 * a.body_mm())
+@@ -2306,26 +2307,19 @@
+         }
+     }
+     fn courtship_motion(&mut self, index: usize) -> Result<(), String> {
+-        let peer = self.animals[index]
+-            .bio
+-            .partner
+-            .ok_or("missing courtship partner")?;
++        let peer = self.animals[index].bio.partner.ok_or("missing courtship partner")?;
+         let a = &self.animals[index];
+         let b = &self.animals[peer];
+         let before = a.center();
+         let male = a.taxon() == Taxon::MaratusMale;
+-        // The female may orient to a visual signal or a substrate vibration,
+-        // never to an unobserved exact pose outside the local signal radius.
+-        let visual = a.peer_cues[peer]
+-            .filter(|c| c.channel == Channel::Visual && self.tick.saturating_sub(c.seen) < 60);
+-        let heard = !male && b.bio.signal > 0.15 && before.dist(b.center()) < 3.0 * a.body_mm();
+-        let point = visual.map(|c| c.position).or_else(|| {
+-            heard.then(|| {
+-                let cell = 0.30 * a.body_mm();
+-                let p = b.center();
+-                Vec2::new((p.x / cell).round() * cell, (p.y / cell).round() * cell)
+-            })
+-        });
++        let visual = a.peer_cues[peer].filter(|c| c.channel == Channel::Visual && self.tick.saturating_sub(c.seen) < 60);
++        let heard = !male && b.bio.signal > 0.15 && before.dist(b.center()) < 3.0 * a.body_mm()
++            && self.arena.clear(before, b.center(), 0.0);
++        let point = visual.map(|c| c.position).or_else(|| heard.then(|| {
++            let cell = 0.30 * a.body_mm();
++            let p = b.center();
++            Vec2::new((p.x / cell).round() * cell, (p.y / cell).round() * cell)
++        }));
+         let delta = point.map_or(Vec2::ZERO, |p| p - before);
+         let distance = delta.len();
+         let dir = delta.normalized_or_zero();
+@@ -2336,62 +2330,48 @@
+         let gap = a.body_radius_mm() + b.body_radius_mm();
+         let facing = point.is_some() && error.abs() < 0.30;
+         let in_range = distance > gap + 0.45 && distance < gap + 1.8 * a.body_mm();
+-        let step_phase = age.rem_euclid(2.2);
++        // A full bout: lateral step, motor settling, sustained waves, descent,
++        // and an actual planted pause. Never overlap the display with a turn.
++        let phase = age.rem_euclid(7.2);
++        let step_window = phase < 0.48;
++        let display_window = (1.55..6.20).contains(&phase);
+         let velocity = if male && facing && distance > gap + 1.4 * a.body_mm() {
+             dir * profile.max_speed * 0.17
+-        } else if male && facing && in_range && step_phase < 0.35 {
+-            dir.rotate(if ((age / 2.2).floor() as u64).is_multiple_of(2) {
+-                std::f64::consts::FRAC_PI_2
+-            } else {
+-                -std::f64::consts::FRAC_PI_2
+-            }) * profile.max_speed
+-                * 0.13
+-        } else {
+-            Vec2::ZERO
+-        };
+-        let wave = if male && facing && in_range && step_phase >= 0.55 {
+-            0.35 + 0.65 * (age * std::f64::consts::TAU * 1.8).sin().powi(2)
+-        } else {
+-            0.0
+-        };
+-        let command = GroundCommand {
+-            velocity,
+-            yaw_rate: if point.is_some() {
+-                (error * 3.0).clamp(-profile.max_yaw, profile.max_yaw)
+-            } else {
+-                0.0
+-            },
+-        };
++        } else if male && facing && in_range && step_window {
++            let side = if ((age / 7.2).floor() as u64).is_multiple_of(2) {1.0} else {-1.0};
++            dir.rotate(side * std::f64::consts::FRAC_PI_2) * profile.max_speed * 0.18
++        } else { Vec2::ZERO };
++        let ease = |x: f64| { let t = x.clamp(0.0, 1.0); t*t*(3.0-2.0*t) };
++        let wave = if male && facing && in_range && display_window && velocity.len() < 1e-7 {
++            ease((phase - 1.55) / 0.48) * ease((6.20 - phase) / 0.48)
++        } else {0.0};
++        // Critical deadband: quantized visual bearings cannot keep the gait
++        // turning forever. During a display the wider orientation tolerance
++        // deliberately freezes yaw, rather than reducing its rate asymptotically.
++        let deadband = if display_window && in_range {0.30} else {0.10};
++        let yaw_rate = if point.is_some() && error.abs() >= deadband {
++            (error * 3.0).clamp(-profile.max_yaw, profile.max_yaw)
++        } else {0.0};
++        let command = GroundCommand { velocity, yaw_rate };
+         let male_display = b.bio.display;
+         let traits = a.cognition.traits;
+         let n = a.hunt.needs();
+-        let receptive = !male
+-            && visual.is_some()
+-            && facing
+-            && in_range
+-            && male_display > 0.1
+-            && heard
+-            && n.hunger < 0.67
+-            && n.fear < 0.24
+-            && n.energy > 0.50
+-            && (traits.boldness + n.curiosity) > 0.65;
++        let receptive = !male && visual.is_some() && facing && in_range && male_display > 0.1 && heard
++            && n.hunger < 0.67 && n.fear < 0.24 && n.energy > 0.50 && (traits.boldness + n.curiosity) > 0.65;
++        let safe_acceptance = !male && visual.is_some() && facing && in_range
++            && n.hunger < 0.67 && n.fear < 0.24 && n.energy > 0.50
++            && phase >= 6.20 && b.bio.display <= 1e-8 && b.hunt.frame().legs.iter().all(|leg| leg.stance);
+         let a = &mut self.animals[index];
+-        let checked = a.hunt.courtship_tick(command, wave)?;
++        let achieved = a.hunt.courtship_tick(command, wave, age)?;
+         a.distance_mm += before.dist(a.center());
+-        a.bio.display = if checked { wave } else { 0.0 };
+-        a.bio.signal = if male && checked {
+-            0.4 + 0.6 * wave
+-        } else {
+-            0.0
+-        };
++        a.bio.display = achieved;
++        // Pulsatile substrate signal correlated with the checked leg display.
++        a.bio.signal = if male && achieved > 0.0 {
++            achieved * (0.45 + 0.55 * (std::f64::consts::TAU * 4.8 * age).sin().powi(2))
++        } else {0.0};
+         a.bio.receptive = receptive;
+-        // Abstract acceptance record: no physical copulation, eggs or births
+-        // are manufactured. Both parties must maintain a received signal.
+-        if receptive {
+-            a.bio.accepted_ticks += 1;
+-        } else {
+-            a.bio.accepted_ticks = a.bio.accepted_ticks.saturating_sub(2);
+-        }
++        if receptive { a.bio.accepted_ticks = (a.bio.accepted_ticks + 1).min(240 * 6); }
++        else if self.tick.is_multiple_of(4) { a.bio.accepted_ticks = a.bio.accepted_ticks.saturating_sub(1); }
+         a.vitality.advance(a.hunt.needs(), DT * SHARED_METABOLISM);
+         if a.vitality.death.is_some() {
+             a.death_tick = Some(self.tick);
+@@ -2399,7 +2379,9 @@
+             self.animals[peer].bio.clear_courtship(self.tick);
+             return Ok(());
+         }
+-        if !male && a.bio.accepted_ticks >= 240 * 3 {
++        // Record acceptance only after the male has returned to support. An
++        // acceptance remains a behavioral result, not copulation or birth.
++        if safe_acceptance && a.bio.accepted_ticks >= 240 * 3 {
+             a.bio.pairings += 1;
+             a.bio.clear_courtship(self.tick);
+             self.animals[peer].bio.pairings += 1;
+diff --git a/crates/spider-bridge/tests/biology_i6.rs b/crates/spider-bridge/tests/biology_i6.rs
+--- a/crates/spider-bridge/tests/biology_i6.rs
++++ b/crates/spider-bridge/tests/biology_i6.rs
+@@ -161,3 +161,68 @@
+     assert_eq!(w.fingerprint(), 18242389925201555746);
+     roundtrip(&mut w, "old-i5");
+ }
++
++#[test]
++fn courtship_sustains_checked_waves_and_received_signals() {
++    let mut w = SharedLife::new(&root(), Config {
++        phidippus: 0, trochosa: 0, maratus: 1, maratus_females: 1,
++        prey: false, encounter: Encounter::Courtship, ..Config::default()
++    }).unwrap();
++    let mut display_ticks = 0;
++    let mut receptive_ticks = 0;
++    let mut maximum: f64 = 0.0;
++    let mut previous = None;
++    for _ in 0..240*20 {
++        w.step().unwrap();
++        let male = &w.animals()[0];
++        let female = &w.animals()[1];
++        let f = male.hunt().frame();
++        let l = male.hunt().motor().rig().body_length_u;
++        if male.biology().display > 0.10 {
++            display_ticks += 1;
++            maximum = maximum.max(f.legs[2].target.z.min(f.legs[6].target.z)/l);
++            assert_eq!(f.legs.iter().filter(|leg| leg.stance).count(), 6);
++            assert!(f.min_reach_margin.is_some_and(|m| m >= 2.0));
++            assert!(f.min_capsule_clearance.is_some_and(|m| m > 0.0));
++            assert!(male.biology().signal > 0.0);
++            let feet = [f.legs[2].target, f.legs[6].target];
++            if let Some(old) = previous {
++                let old: [spider_core::vec3::Vec3; 2] = old;
++                for (a,b) in feet.into_iter().zip(old) {
++                    assert!(a.dist(b) <= 2.4*l/240.0+1e-6, "discontinuous display foot");
++                }
++            }
++            previous = Some(feet);
++        } else { previous = None; }
++        if female.biology().receptive {receptive_ticks += 1;}
++    }
++    assert!(display_ticks >= 240, "display did not last a full second");
++    assert!(maximum >= 0.075, "third pair barely rose: {maximum}");
++    assert!(receptive_ticks >= 48, "no sustained received multimodal signal");
++    w.validate().unwrap();
++}
++
++#[test]
++fn refined_groom_alternates_front_legs_with_seven_supports() {
++    let mut w = SharedLife::new(&root(), Config {
++        phidippus: 0, trochosa: 0, maratus: 1, prey: false, ..Config::default()
++    }).unwrap();
++    let mut raised = [0; 2];
++    for _ in 0..240*45 {
++        w.step().unwrap();
++        let hunt = w.animals()[0].hunt();
++        if hunt.routine() != spider_bridge::cognition::Routine::Groom
++            || !hunt.motor().frame().legs.iter().all(|leg| leg.stance) {continue;}
++        let f = hunt.frame();
++        let l = hunt.motor().rig().body_length_u;
++        if f.legs.iter().any(|leg| !leg.stance) {
++            assert_eq!(f.legs.iter().filter(|leg| leg.stance).count(), 7);
++            for (side, i) in [0,4].into_iter().enumerate() {
++                if !f.legs[i].stance && f.legs[i].target.z > 0.025*l {raised[side] += 1;}
++            }
++        }
++    }
++    assert!(raised.iter().all(|&n| n >= 36), "incomplete alternating grooming: {raised:?}");
++    assert_eq!(w.totals().consumed, 0);
++    w.validate().unwrap();
++}
+diff --git a/crates/spider-bridge/examples/procedural_world.rs b/crates/spider-bridge/examples/procedural_world.rs
+--- a/crates/spider-bridge/examples/procedural_world.rs
++++ b/crates/spider-bridge/examples/procedural_world.rs
+@@ -99,6 +99,7 @@
+         } else {
+             write!(out, "null")?;
+         }
++        write!(out, ",\"abdomenPitch\":{}", pose.body.abdomen_pitch)?;
+         write!(out, ",\"center\":")?;
+         point(out, pose.body.origin * s)?;
+         write!(out, ",\"bodies\":[")?;
+diff --git a/tools/shared_world_viewer.py b/tools/shared_world_viewer.py
+--- a/tools/shared_world_viewer.py
++++ b/tools/shared_world_viewer.py
+@@ -17,7 +17,7 @@
+ </style>
+ <header><strong>AranhaPet · Mundo físico XY</strong><button id="play">Pausar</button>
+ <input id="seek" type="range" min="0" value="0"><select id="speed"><option value=".25">0,25×</option><option value=".5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+-<label><input id="diagnostic" type="checkbox"> Diagnóstico</label><span id="status"></span></header>
++<label><input id="diagnostic" type="checkbox"> Diagnóstico</label><label>Foco <select id="focus"><option value="all">Habitat</option></select></label><label><input id="height" type="checkbox"> Realçar Z</label><span id="status"></span></header>
+ <canvas id="view"></canvas><footer id="animals"></footer>
+ <footer>Replay offline · coordenadas reais em mm · 60 amostras/s · Z representado por sombra e altura no diagnóstico. Sem skins.</footer>
+ <script id="data" type="application/json">__DATA__</script>
+@@ -31,6 +31,7 @@
+ $('play').onclick=()=>{if(cursor>=data.length-1)cursor=0;playing=!playing;$('play').textContent=playing?'Pausar':'Reproduzir';last=null};
+ $('seek').oninput=()=>{cursor=Number($('seek').value);playing=false;$('play').textContent='Reproduzir';last=null};
+ const names={phidippus_regius:'Phidippus',trochosa_ruricola:'Trochosa',maratus_volans:'Maratus',misumena_vatia:'Misumena'}, colors={phidippus_regius:'#314c62',trochosa_ruricola:'#75513b',maratus_volans:'#654b91',misumena_vatia:'#c6a63f'};
++for(const a of data[0].animals){const o=document.createElement('option');o.value=String(a.id);o.textContent=`${names[a.species]} #${a.id} ${a.sex||''}`;$('focus').appendChild(o);}
+ const routineNames={None:'',Groom:'limpeza',Inspect:'inspeção',Shelter:'buscar repouso'};
+ const socialNames={None:'',Evade:'evadir',Threat:'defesa',Stalk:'espreitar',Ambush:'emboscar',Strike:'agarrar',Feed:'alimentar-se da aranha'};
+ const preyColors={ant:'#604030',fly:'#446d74',cricket:'#65783b',caterpillar:'#9e8131'};
+@@ -49,8 +50,12 @@
+   const dpr=Math.min(devicePixelRatio||1,2), w=Math.max(1,canvas.clientWidth*dpr),h=Math.max(1,canvas.clientHeight*dpr);
+   if(canvas.width!==Math.round(w)||canvas.height!==Math.round(h)){canvas.width=Math.round(w);canvas.height=Math.round(h)}
+   ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,w,h);
+-  const scale=Math.min(w/(f.bounds[0]+8),h/(f.bounds[1]+8));
+-  ctx.setTransform(scale,0,0,scale,w/2,h/2);ctx.lineCap='round';ctx.lineJoin='round';
++  const focus=f.animals.find(a=>String(a.id)===$('focus').value);
++  const span=focus?Math.max(28,focus.length*8):null;
++  const scale=span?Math.min(w/span,h/(span*.78)):Math.min(w/(f.bounds[0]+8),h/(f.bounds[1]+8));
++  const center=focus?focus.center:[0,0];
++  const zproj=$('height').checked?.65:.12;
++  ctx.setTransform(scale,0,0,scale,w/2-center[0]*scale,h/2-center[1]*scale);ctx.lineCap='round';ctx.lineJoin='round';
+   ctx.fillStyle='#e4e5e0';ctx.fillRect(-f.bounds[0]/2,-f.bounds[1]/2,...f.bounds);
+   ctx.strokeStyle='#858985';ctx.lineWidth=.3;ctx.strokeRect(-f.bounds[0]/2,-f.bounds[1]/2,...f.bounds);
+   const diag=$('diagnostic').checked;
+@@ -70,12 +75,12 @@
+     if(diag && a.cue && a.social && a.social!=='None'){ctx.strokeStyle='#98612a';ctx.lineWidth=.25;ctx.setLineDash([1,1]);ctx.beginPath();ctx.moveTo(a.center[0],a.center[1]);ctx.lineTo(...a.cue.point);ctx.stroke();ctx.setLineDash([]);}
+     for(const l of a.legs){
+       if(!l.joints)continue;ctx.strokeStyle=diag?(l.stance?'#24734c':'#bf7d20'):color;ctx.lineWidth=.46;ctx.beginPath();
+-      for(let j=0;j<l.joints.length;j++){const p=l.joints[j],y=p[1]-p[2]*.12;j?ctx.lineTo(p[0],y):ctx.moveTo(p[0],y)}ctx.stroke();
++      for(let j=0;j<l.joints.length;j++){const p=l.joints[j],y=p[1]-p[2]*zproj;j?ctx.lineTo(p[0],y):ctx.moveTo(p[0],y)}ctx.stroke();
+       if(diag){const p=l.joints.at(-1);ctx.fillStyle=ctx.strokeStyle;ctx.beginPath();ctx.arc(p[0],p[1],.3,0,Math.PI*2);ctx.fill()}
+     }
+-    for(const [center,r] of a.bodies){ctx.fillStyle=color;ctx.beginPath();ctx.ellipse(center[0],center[1]-center[2]*.12,r[0],r[1],a.yaw,0,Math.PI*2);ctx.fill()}
++    for(const [center,r] of a.bodies){ctx.fillStyle=color;ctx.beginPath();ctx.ellipse(center[0],center[1]-center[2]*zproj,r[0],r[1],a.yaw,0,Math.PI*2);ctx.fill()}
+     if(diag && a.display>0){ctx.strokeStyle='#654b91';ctx.lineWidth=.3;ctx.beginPath();ctx.arc(a.center[0],a.center[1],a.length*.7,0,2*Math.PI);ctx.stroke();}
+-    if(diag){ctx.fillStyle='#333';ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id}${a.courtship!=null?' cortejo':''}${a.species==='misumena_vatia'?' camo '+Math.round((a.camouflage||0)*100)+'%':''} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
++    if(diag){ctx.fillStyle='#333';ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id}${a.courtship!=null?' cortejo '+Math.round((a.display||0)*100)+'%':''}${a.species==='misumena_vatia'?' camo '+Math.round((a.camouflage||0)*100)+'%':''} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
+     ctx.globalAlpha=1;
+   }
+   ctx.fillStyle='#555';ctx.font='2px system-ui';ctx.fillText('10 mm',-f.bounds[0]/2+3,f.bounds[1]/2-5);ctx.lineWidth=.4;ctx.beginPath();ctx.moveTo(-f.bounds[0]/2+3,f.bounds[1]/2-3);ctx.lineTo(-f.bounds[0]/2+13,f.bounds[1]/2-3);ctx.strokeStyle='#555';ctx.stroke();
+diff --git a/docs/NATURALIDADE_I61.md b/docs/NATURALIDADE_I61.md
+new file mode 100644
+--- /dev/null
++++ b/docs/NATURALIDADE_I61.md
+@@ -0,0 +1,9 @@
++# I6.1 — refinamento de habilidades biológicas
++
++Base: 9d8969bfb50fa9025269f789f770874bd70bfea0. O ensaio I6 reconheceu a fêmea mas não exibiu o terceiro par: correções angulares infinitesimais mantinham a marcha ativa. A I6.1 separa deslocamento, estabilização, exibição, retorno ao apoio e pausa; o sinal depende da altura efetivamente obtida. A aceitação é apenas comportamental, sem ovos ou nascimento.
++
++Gestos estacionários: IK e suporte verificados, reserva dinâmica de alcance de 2 u, alvos limitados por velocidade em relação à pose anterior. Limpeza alternada e inspeção em duas fases, habilitadas nos habitats expandidos para preservar o replay de migração I4. Uma interrupção de emergência pode voltar diretamente à postura motora validada; não se trata de um modelo muscular/articular completo.
++
++Misumena: espera temporizada pela chegada, não pelo início do deslocamento. Maratus: libera cedo presas grandes identificadas e amplia orçamento de tempo para destinos distantes (sem alterar velocidade ou metabolismo).
++
++O runner testa geometria, resposta multimodal, limpeza bilateral, regressões, três sementes, casal em mundo livre e snapshots. O replay inclui foco por indivíduo e realce Z opcional. Nenhuma alteração de skins.
+diff --git a/tools/i61_gesture_report.py b/tools/i61_gesture_report.py
+new file mode 100644
+--- /dev/null
++++ b/tools/i61_gesture_report.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""Validate actual sampled feet and signals, not just requested actions."""
++import csv
++import json
++import sys
++from pathlib import Path
++
++def main(root):
++    errors=[]; rows=[]
++    for scenario in ('courtship','single','world','ambush','mixed-couple'):
++        stats={}
++        path=root/scenario/'world.jsonl'
++        if not path.is_file(): errors.append(f'missing replay: {scenario}'); continue
++        with path.open() as source:
++            for line in source:
++                f=json.loads(line)
++                for a in f['animals']:
++                    s=stats.setdefault(a['id'],{'species':a['species'],'sex':a.get('sex',''),'display':0,'max_z':0.,'receptive':0,'signal':0,'left':0,'right':0,'wait':0,'pairs':0})
++                    legs=a['legs']; support=sum(l['stance'] for l in legs); length=a['length']
++                    if a.get('display',0)>.10:
++                        if support!=6 or any(legs[i]['stance'] or not legs[i]['joints'] for i in (2,6)):
++                            errors.append(f'{scenario} tick {f["tick"]}: display without 6 supports');continue
++                        s['display']+=1
++                        s['max_z']=max(s['max_z'],min(legs[i]['joints'][-1][2] for i in (2,6))/length)
++                    s['signal']+=a.get('signal',0)>.15
++                    s['receptive']+=bool(a.get('receptive',False))
++                    s['pairs']=max(s['pairs'],a.get('pairings',0))
++                    if a['routine']=='Groom' and support==7:
++                        for i,k in ((0,'left'),(4,'right')):
++                            if not legs[i]['stance'] and legs[i]['joints'] and legs[i]['joints'][-1][2]>.025*length:s[k]+=1
++                    if a['species']=='misumena_vatia' and a['phase']=='Observe' and a['routine']=='None' and support==8 and any((a['center'][0]-x)**2+(a['center'][1]-y)**2<=r*r for x,y,r,_ in f.get('patches',[])):s['wait']+=1
++        for id,s in stats.items():
++            rows.append([scenario,id,s['species'],s['sex'],s['display']/60,s['max_z'],s['signal']/60,s['receptive']/60,s['left']/60,s['right']/60,s['wait']/60,s['pairs']])
++        if scenario=='courtship':
++            male=stats.get(0,{});female=stats.get(1,{})
++            if male.get('display',0)<60 or male.get('max_z',0)<.075:errors.append('no sustained physical third-pair display')
++            if female.get('receptive',0)<12:errors.append('no received multimodal signal')
++        if scenario=='single':
++            a=stats.get(0,{})
++            if min(a.get('left',0),a.get('right',0))<9:errors.append('incomplete alternating grooming')
++            if a.get('display',0) or a.get('pairs',0):errors.append('solitary courtship')
++    with (root/'gesture_metrics.tsv').open('w') as out:
++        writer=csv.writer(out,delimiter='\t',lineterminator='\n')
++        writer.writerow(['scenario','id','species','sex','display_s','max_third_pair_z_bl','signal_s','receptive_s','groom_left_s','groom_right_s','stationary_flower_s','accepted_pairs'])
++        writer.writerows(rows)
++    print('Checked gesture metrics:',root/'gesture_metrics.tsv')
++    for e in errors[:30]:print('FAIL:',e)
++    return bool(errors)
++if __name__=='__main__':raise SystemExit(main(Path(sys.argv[1])))
+diff --git a/tools/run_i61_checks.sh b/tools/run_i61_checks.sh
+new file mode 100644
+--- /dev/null
++++ b/tools/run_i61_checks.sh
+@@ -0,0 +1,58 @@
++#!/usr/bin/env bash
++set -uo pipefail
++cd "$(dirname "$0")/.."
++out=${1:-out/naturalidade-i61}
++mkdir -p "$out"; out=$(cd "$out" && pwd)
++logs="$out/logs"; mkdir -p "$logs"; : > "$out/status.tsv"
++{ git rev-parse HEAD; git status --short; rustc --version; cargo --version; } > "$out/provenance.txt" 2>&1
++run() {
++    local name=$1; shift
++    printf '\n=== %s ===\n' "$name"
++    "$@" > "$logs/$name.log" 2>&1
++    local result=$?
++    if (( result == 0 )); then printf '%s\tPASS\n' "$name" | tee -a "$out/status.tsv"
++    else printf '%s\tFAIL (%s)\n' "$name" "$result" | tee -a "$out/status.tsv"; tail -n 100 "$logs/$name.log"; fi
++}
++run fmt cargo fmt --all -- --check
++run clippy cargo clippy --locked --workspace --all-targets -- -D warnings
++run new-biology cargo test --locked --release -p spider-bridge --test biology_i6
++run snapshot-tests cargo test --locked --release -p spider-bridge --test snapshot_i5
++run shared-tests cargo test --locked --release -p spider-bridge --test shared_life --test cognition_i4 --test social_interactions
++run legacy-tests cargo test --locked --release -p spider-bridge --lib --test procedural_hunt --test procedural_gait --test procedural_web --test planar_web
++run build cargo build --locked --release -p spider-bridge --example procedural_world
++bin=target/release/examples/procedural_world
++if [[ -x "$bin" ]] && grep -q $'^build\tPASS$' "$out/status.tsv"; then
++    run world "$bin" "$out/world" 180 --community --seed 45 --replay
++    run seed913 "$bin" "$out/seed913" 180 --community --seed 913
++    run seed2731 "$bin" "$out/seed2731" 180 --community --seed 2731
++    run ambush "$bin" "$out/ambush" 20 --phidippus 0 --trochosa 0 --misumena 1 --no-prey --encounter ambush --replay
++    run courtship "$bin" "$out/courtship" 40 --phidippus 0 --trochosa 0 --maratus 1 --maratus-females 1 --no-prey --encounter courtship --replay
++    run single "$bin" "$out/single" 30 --phidippus 0 --trochosa 0 --maratus 1 --no-prey --replay
++    run mixed-couple "$bin" "$out/mixed-couple" 120 --community --maratus-females 1 --seed 913 --replay
++    run scarcity "$bin" "$out/scarcity" 900 --phidippus 0 --trochosa 0 --maratus 1 --misumena 1 --no-prey --no-water
++    run resume "$bin" "$out/resume" 15 --resume "$out/world/world.ron"
++    run uninterrupted "$bin" "$out/uninterrupted" 195 --community --seed 45
++    run fingerprint cmp "$out/resume/fingerprint.txt" "$out/uninterrupted/fingerprint.txt"
++    run live-smoke python3 tools/test_live_world.py "$bin" "$out/live-smoke"
++    run i6-live-smoke python3 tools/i6_live_smoke.py "$bin" "$out/live-new"
++    for name in world ambush courtship single mixed-couple; do
++        if [[ -f "$out/$name/world.jsonl" ]]; then run "html-$name" python3 tools/shared_world_viewer.py "$out/$name/world.jsonl" "$out/$name.html"; fi
++    done
++    run biology-gate python3 tools/i6_report.py "$out"
++    run gesture-gate python3 tools/i61_gesture_report.py "$out"
++fi
++(
++ cd "$out" || exit 1
++ python3 - <<'PYZIP'
++from pathlib import Path
++from zipfile import ZipFile, ZIP_DEFLATED
++name='aranhapet-naturalidade-i61-resultados.zip'
++with ZipFile(name,'w',ZIP_DEFLATED,compresslevel=5) as z:
++    for p in sorted(Path('.').rglob('*')):
++        if p.is_file() and p.name not in {name,'.live.lock'} and p.suffix!='.jsonl':
++            z.write(p,p.as_posix())
++PYZIP
++)
++cat "$out/status.tsv"
++printf '\nResultados: %s/aranhapet-naturalidade-i61-resultados.zip\n' "$out"
++if grep -q $'\tFAIL' "$out/status.tsv"; then exit 1; fi

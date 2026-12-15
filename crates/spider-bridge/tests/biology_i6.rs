@@ -161,3 +161,103 @@ fn old_i5_snapshot_is_not_repopulated() {
     assert_eq!(w.fingerprint(), 18242389925201555746);
     roundtrip(&mut w, "old-i5");
 }
+
+#[test]
+fn courtship_sustains_checked_waves_and_received_signals() {
+    let mut w = SharedLife::new(
+        &root(),
+        Config {
+            phidippus: 0,
+            trochosa: 0,
+            maratus: 1,
+            maratus_females: 1,
+            prey: false,
+            encounter: Encounter::Courtship,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let mut display_ticks = 0;
+    let mut receptive_ticks = 0;
+    let mut maximum: f64 = 0.0;
+    let mut previous = None;
+    for _ in 0..240 * 20 {
+        w.step().unwrap();
+        let male = &w.animals()[0];
+        let female = &w.animals()[1];
+        let f = male.hunt().frame();
+        let l = male.hunt().motor().rig().body_length_u;
+        if male.biology().display > 0.10 {
+            display_ticks += 1;
+            maximum = maximum.max(f.legs[2].target.z.min(f.legs[6].target.z) / l);
+            assert_eq!(f.legs.iter().filter(|leg| leg.stance).count(), 6);
+            assert!(f.min_reach_margin.is_some_and(|m| m >= 2.0));
+            assert!(f.min_capsule_clearance.is_some_and(|m| m > 0.0));
+            assert!(male.biology().signal > 0.0);
+            let feet = [f.legs[2].target, f.legs[6].target];
+            if let Some(old) = previous {
+                let old: [spider_core::vec3::Vec3; 2] = old;
+                for (a, b) in feet.into_iter().zip(old) {
+                    assert!(
+                        a.dist(b) <= 2.4 * l / 240.0 + 1e-6,
+                        "discontinuous display foot"
+                    );
+                }
+            }
+            previous = Some(feet);
+        } else {
+            previous = None;
+        }
+        if female.biology().receptive {
+            receptive_ticks += 1;
+        }
+    }
+    assert!(display_ticks >= 240, "display did not last a full second");
+    assert!(maximum >= 0.075, "third pair barely rose: {maximum}");
+    assert!(
+        receptive_ticks >= 48,
+        "no sustained received multimodal signal"
+    );
+    w.validate().unwrap();
+}
+
+#[test]
+fn refined_groom_alternates_front_legs_with_seven_supports() {
+    let mut w = SharedLife::new(
+        &root(),
+        Config {
+            phidippus: 0,
+            trochosa: 0,
+            maratus: 1,
+            prey: false,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let mut raised = [0; 2];
+    for _ in 0..240 * 45 {
+        w.step().unwrap();
+        let hunt = w.animals()[0].hunt();
+        if hunt.routine() != spider_bridge::cognition::Routine::Groom
+            || !hunt.motor().frame().legs.iter().all(|leg| leg.stance)
+        {
+            continue;
+        }
+        let f = hunt.frame();
+        let l = hunt.motor().rig().body_length_u;
+        if f.legs.iter().any(|leg| !leg.stance) {
+            assert_eq!(f.legs.iter().filter(|leg| leg.stance).count(), 7);
+            for (side, i) in [0, 4].into_iter().enumerate() {
+                if !f.legs[i].stance && f.legs[i].target.z > 0.025 * l {
+                    raised[side] += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        raised.iter().all(|&n| n >= 36),
+        "incomplete alternating grooming: {raised:?}"
+    );
+    assert_eq!(w.totals().consumed, 0);
+    w.validate().unwrap();
+}

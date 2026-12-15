@@ -512,7 +512,8 @@ impl SharedLife {
             } else {
                 Vec2::new(44.0, 22.0)
             };
-            let hunt = Hunt::load_taxon(root, taxon, Kind::Ant)?;
+            let hunt =
+                Hunt::load_taxon(root, taxon, Kind::Ant)?.with_refined_gestures(config.expanded());
             let mm_per_u = hunt.motor().rig().units.mm_to_u(1.0)?.recip();
             let factor = mm_per_u.recip();
             let first = species == Species::Phidippus;
@@ -852,6 +853,17 @@ impl SharedLife {
             })
             .filter_map(|(slot, i)| {
                 let cue = a.sense.live(i.id)?;
+                if a.taxon().maratus()
+                    && matches!(
+                        a.sense.remembered_class(i.id),
+                        Some(
+                            spider_brain::senses::PreyClass::Cricket
+                                | spider_brain::senses::PreyClass::Caterpillar
+                        )
+                    )
+                {
+                    return None;
+                }
                 if !a.hunt.hunt_motivation(cue)
                     || (a.taxon() == Taxon::Misumena
                         && cue.position.dist(a.center()) > 1.42 * a.body_mm())
@@ -2314,11 +2326,12 @@ impl SharedLife {
         let b = &self.animals[peer];
         let before = a.center();
         let male = a.taxon() == Taxon::MaratusMale;
-        // The female may orient to a visual signal or a substrate vibration,
-        // never to an unobserved exact pose outside the local signal radius.
         let visual = a.peer_cues[peer]
             .filter(|c| c.channel == Channel::Visual && self.tick.saturating_sub(c.seen) < 60);
-        let heard = !male && b.bio.signal > 0.15 && before.dist(b.center()) < 3.0 * a.body_mm();
+        let heard = !male
+            && b.bio.signal > 0.15
+            && before.dist(b.center()) < 3.0 * a.body_mm()
+            && self.arena.clear(before, b.center(), 0.0);
         let point = visual.map(|c| c.position).or_else(|| {
             heard.then(|| {
                 let cell = 0.30 * a.body_mm();
@@ -2336,32 +2349,46 @@ impl SharedLife {
         let gap = a.body_radius_mm() + b.body_radius_mm();
         let facing = point.is_some() && error.abs() < 0.30;
         let in_range = distance > gap + 0.45 && distance < gap + 1.8 * a.body_mm();
-        let step_phase = age.rem_euclid(2.2);
+        // A full bout: lateral step, motor settling, sustained waves, descent,
+        // and an actual planted pause. Never overlap the display with a turn.
+        let phase = age.rem_euclid(7.2);
+        let step_window = phase < 0.48;
+        let display_window = (1.55..6.20).contains(&phase);
         let velocity = if male && facing && distance > gap + 1.4 * a.body_mm() {
             dir * profile.max_speed * 0.17
-        } else if male && facing && in_range && step_phase < 0.35 {
-            dir.rotate(if ((age / 2.2).floor() as u64).is_multiple_of(2) {
-                std::f64::consts::FRAC_PI_2
+        } else if male && facing && in_range && step_window {
+            let side = if ((age / 7.2).floor() as u64).is_multiple_of(2) {
+                1.0
             } else {
-                -std::f64::consts::FRAC_PI_2
-            }) * profile.max_speed
-                * 0.13
+                -1.0
+            };
+            dir.rotate(side * std::f64::consts::FRAC_PI_2) * profile.max_speed * 0.18
         } else {
             Vec2::ZERO
         };
-        let wave = if male && facing && in_range && step_phase >= 0.55 {
-            0.35 + 0.65 * (age * std::f64::consts::TAU * 1.8).sin().powi(2)
+        let ease = |x: f64| {
+            let t = x.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let wave = if male && facing && in_range && display_window && velocity.len() < 1e-7 {
+            ease((phase - 1.55) / 0.48) * ease((6.20 - phase) / 0.48)
         } else {
             0.0
         };
-        let command = GroundCommand {
-            velocity,
-            yaw_rate: if point.is_some() {
-                (error * 3.0).clamp(-profile.max_yaw, profile.max_yaw)
-            } else {
-                0.0
-            },
+        // Critical deadband: quantized visual bearings cannot keep the gait
+        // turning forever. During a display the wider orientation tolerance
+        // deliberately freezes yaw, rather than reducing its rate asymptotically.
+        let deadband = if display_window && in_range {
+            0.30
+        } else {
+            0.10
         };
+        let yaw_rate = if point.is_some() && error.abs() >= deadband {
+            (error * 3.0).clamp(-profile.max_yaw, profile.max_yaw)
+        } else {
+            0.0
+        };
+        let command = GroundCommand { velocity, yaw_rate };
         let male_display = b.bio.display;
         let traits = a.cognition.traits;
         let n = a.hunt.needs();
@@ -2375,22 +2402,31 @@ impl SharedLife {
             && n.fear < 0.24
             && n.energy > 0.50
             && (traits.boldness + n.curiosity) > 0.65;
+        let safe_acceptance = !male
+            && visual.is_some()
+            && facing
+            && in_range
+            && n.hunger < 0.67
+            && n.fear < 0.24
+            && n.energy > 0.50
+            && phase >= 6.20
+            && b.bio.display <= 1e-8
+            && b.hunt.frame().legs.iter().all(|leg| leg.stance);
         let a = &mut self.animals[index];
-        let checked = a.hunt.courtship_tick(command, wave)?;
+        let achieved = a.hunt.courtship_tick(command, wave, age)?;
         a.distance_mm += before.dist(a.center());
-        a.bio.display = if checked { wave } else { 0.0 };
-        a.bio.signal = if male && checked {
-            0.4 + 0.6 * wave
+        a.bio.display = achieved;
+        // Pulsatile substrate signal correlated with the checked leg display.
+        a.bio.signal = if male && achieved > 0.0 {
+            achieved * (0.45 + 0.55 * (std::f64::consts::TAU * 4.8 * age).sin().powi(2))
         } else {
             0.0
         };
         a.bio.receptive = receptive;
-        // Abstract acceptance record: no physical copulation, eggs or births
-        // are manufactured. Both parties must maintain a received signal.
         if receptive {
-            a.bio.accepted_ticks += 1;
-        } else {
-            a.bio.accepted_ticks = a.bio.accepted_ticks.saturating_sub(2);
+            a.bio.accepted_ticks = (a.bio.accepted_ticks + 1).min(240 * 6);
+        } else if self.tick.is_multiple_of(4) {
+            a.bio.accepted_ticks = a.bio.accepted_ticks.saturating_sub(1);
         }
         a.vitality.advance(a.hunt.needs(), DT * SHARED_METABOLISM);
         if a.vitality.death.is_some() {
@@ -2399,7 +2435,9 @@ impl SharedLife {
             self.animals[peer].bio.clear_courtship(self.tick);
             return Ok(());
         }
-        if !male && a.bio.accepted_ticks >= 240 * 3 {
+        // Record acceptance only after the male has returned to support. An
+        // acceptance remains a behavioral result, not copulation or birth.
+        if safe_acceptance && a.bio.accepted_ticks >= 240 * 3 {
             a.bio.pairings += 1;
             a.bio.clear_courtship(self.tick);
             self.animals[peer].bio.pairings += 1;
