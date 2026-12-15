@@ -10,6 +10,9 @@ pub mod walk;
 #[cfg(feature = "png")]
 pub mod png;
 
+#[cfg(feature = "png")]
+pub mod textured;
+
 pub use scene::{load_scenarios, Scenario, Scene};
 pub use sheet::render_sheet;
 pub use svg::render_scene;

@@ -8,3 +8,4 @@
 *.tar.gz__pycache__/
 *.pyc
 *.tar.gz
+*.json
