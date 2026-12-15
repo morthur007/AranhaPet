@@ -72,8 +72,10 @@ impl SpriteAtlas {
                 || img.height() != atlas.height()
                 || !img
                     .data()
-                    .chunks_exact(4)
-                    .zip(atlas.data().chunks_exact(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(atlas.data().as_chunks::<4>().0.iter())
                     .all(|(a, b)| a[3] == b[3])
             {
                 return Err("pigmentation geometry/alpha mismatch".into());
@@ -539,8 +541,10 @@ mod tests {
                 assert!(s
                     .image()
                     .data()
-                    .chunks_exact(4)
-                    .zip(s.white.data().chunks_exact(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(s.white.data().as_chunks::<4>().0.iter())
                     .all(|(a, b)| a[3] == b[3]));
                 assert_ne!(s.image().data(), s.white.data());
                 atlas.set_pigment(0.0);
