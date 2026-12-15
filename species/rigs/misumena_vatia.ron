@@ -1,0 +1,18 @@
+(
+ scientific_name: "Misumena vatia",
+ rationale: "I6 reduced model; explicit hypothetical lengths and neutral geometry. Static screening unchanged.",
+ prosoma_missing_mm: (None,None,None),
+ abdomen_missing_mm: (None,None,None),
+ ground_clearance_mm: None,
+ abdomen_overlap_bl: 0.02,
+ root_surface_fraction: 0.98,
+ radii_mm: (0.06375, 0.06000, 0.07500, 0.06375, 0.05625, 0.04650, 0.03750),
+ proximal_bend: 0.18,
+ distal_bend: -0.22,
+ pairs: (
+   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:0.75,azimuth_deg:38.0,extension:0.74,planar_bend_right:-1),
+   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:0.25,azimuth_deg:72.0,extension:0.74,planar_bend_right:-1),
+   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:-0.25,azimuth_deg:108.0,extension:0.74,planar_bend_right:-1),
+   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:-0.75,azimuth_deg:146.0,extension:0.74,planar_bend_right:-1),
+ ),
+)

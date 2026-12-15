@@ -1,5 +1,6 @@
 //! I3: one authoritative physical arena, multiple independent hunters.
 //! Canonical rigs stay unchanged. All ecology positions are millimetres.
+use crate::biology::{BioState, Taxon};
 use crate::{
     cognition::{Cognition, Personality, DECISION_TICKS, VIBRATION_TICKS, VISUAL_TICKS},
     procedural_gait::{GroundCommand, Species, DT},
@@ -37,9 +38,11 @@ pub enum Encounter {
     Jump,
     Wolf,
     Corner,
+    Courtship,
+    Ambush,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub seed: u64,
     pub prey: bool,
@@ -51,6 +54,12 @@ pub struct Config {
     pub phidippus: u8,
     #[serde(default = "one")]
     pub trochosa: u8,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub maratus: u8,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub maratus_females: u8,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub misumena: u8,
 }
 
 impl Default for Config {
@@ -63,6 +72,9 @@ impl Default for Config {
             encounter: Encounter::Normal,
             phidippus: 1,
             trochosa: 1,
+            maratus: 0,
+            maratus_females: 0,
+            misumena: 0,
         }
     }
 }
@@ -84,6 +96,7 @@ struct Social {
 
 pub struct Animal {
     species: Species,
+    bio: BioState,
     hunt: Hunt,
     mm_per_u: f64,
     sense: Perception,
@@ -100,6 +113,13 @@ pub struct Animal {
 }
 
 impl Animal {
+    /// Legacy controller family, kept for regression APIs. Use taxon for biological identity.
+    pub fn taxon(&self) -> Taxon {
+        self.hunt.taxon()
+    }
+    pub fn biology(&self) -> BioState {
+        self.bio
+    }
     pub fn species(&self) -> Species {
         self.species
     }
@@ -193,6 +213,8 @@ struct LegacySave {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AnimalSnapshot {
     species: Species,
+    #[serde(default, skip_serializing_if = "BioState::is_default")]
+    bio: BioState,
     hunt: crate::procedural_hunt::HuntSnapshot,
     mm_per_u: f64,
     sense: Perception,
@@ -212,6 +234,7 @@ impl Animal {
     fn snapshot(&self) -> AnimalSnapshot {
         AnimalSnapshot {
             species: self.species,
+            bio: self.bio,
             hunt: self.hunt.snapshot(),
             mm_per_u: self.mm_per_u,
             sense: self.sense.clone(),
@@ -239,6 +262,7 @@ impl Animal {
             return Err("invalid snapshot animal identity or vitality".into());
         }
         self.hunt.restore_snapshot(state.hunt)?;
+        self.bio = state.bio;
         self.sense = state.sense;
         self.target = state.target;
         self.cooldown = state.cooldown;
@@ -302,11 +326,81 @@ pub struct SharedLife {
     totals: Totals,
 }
 
-fn bounds() -> Result<Rect, String> {
-    Rect::new(
-        Vec2::new(-WIDTH_MM / 2.0, -HEIGHT_MM / 2.0),
-        Vec2::new(WIDTH_MM / 2.0, HEIGHT_MM / 2.0),
-    )
+fn zero(x: &u8) -> bool {
+    *x == 0
+}
+impl Config {
+    pub fn expanded(self) -> bool {
+        self.maratus > 0 || self.maratus_females > 0 || self.misumena > 0
+    }
+    pub fn dimensions(self) -> (f64, f64) {
+        if self.expanded() {
+            (250.0, 175.0)
+        } else {
+            (WIDTH_MM, HEIGHT_MM)
+        }
+    }
+    fn population_cap(self) -> usize {
+        if self.expanded() {
+            28
+        } else {
+            POPULATION_CAP
+        }
+    }
+    fn start_population(self) -> usize {
+        if self.expanded() {
+            15
+        } else {
+            START_POPULATION
+        }
+    }
+}
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Config");
+        d.field("seed", &self.seed)
+            .field("prey", &self.prey)
+            .field("water", &self.water)
+            .field("prey_spacing", &self.prey_spacing)
+            .field("encounter", &self.encounter)
+            .field("phidippus", &self.phidippus)
+            .field("trochosa", &self.trochosa);
+        if self.expanded() {
+            d.field("maratus", &self.maratus)
+                .field("maratus_females", &self.maratus_females)
+                .field("misumena", &self.misumena);
+        }
+        d.finish()
+    }
+}
+fn flower_patches() -> [crate::biology::Patch; 4] {
+    use crate::biology::Patch;
+    [
+        Patch {
+            center: Vec2::new(-75.0, -36.0),
+            radius: 12.0,
+            yellow: 0.0,
+        },
+        Patch {
+            center: Vec2::new(68.0, -36.0),
+            radius: 12.0,
+            yellow: 1.0,
+        },
+        Patch {
+            center: Vec2::new(-65.0, 43.0),
+            radius: 12.0,
+            yellow: 1.0,
+        },
+        Patch {
+            center: Vec2::new(67.0, 44.0),
+            radius: 12.0,
+            yellow: 0.0,
+        },
+    ]
+}
+fn bounds(config: Config) -> Result<Rect, String> {
+    let (w, h) = config.dimensions();
+    Rect::new(Vec2::new(-w / 2.0, -h / 2.0), Vec2::new(w / 2.0, h / 2.0))
 }
 
 fn scaled_rect(rect: Rect, factor: f64) -> Result<Rect, String> {
@@ -336,26 +430,43 @@ impl SharedLife {
         if !(1..=6).contains(&config.prey_spacing) {
             return Err("prey spacing must be 1–6".into());
         }
-        let population = usize::from(config.phidippus) + usize::from(config.trochosa);
+        let population = [
+            config.phidippus,
+            config.trochosa,
+            config.maratus,
+            config.maratus_females,
+            config.misumena,
+        ]
+        .into_iter()
+        .map(usize::from)
+        .sum::<usize>();
         if !(1..=MAX_ANIMALS).contains(&population)
             || (config.encounter != Encounter::Normal
-                && (config.phidippus != 1 || config.trochosa != 1))
+                && match config.encounter {
+                    Encounter::Normal => false,
+                    Encounter::Courtship => {
+                        config.maratus != 1 || config.maratus_females != 1 || population != 2
+                    }
+                    Encounter::Ambush => config.misumena != 1 || population != 1,
+                    _ => config.phidippus != 1 || config.trochosa != 1 || config.expanded(),
+                })
         {
             return Err(
                 "shared population must be 1–8; encounter fixtures require one of each species"
                     .into(),
             );
         }
-        let base = bounds()?;
+        let base = bounds(config)?;
         let obstacles = vec![Rect::new(Vec2::new(13.0, -52.0), Vec2::new(27.0, -38.0))?];
         let empty = Arena::new(base, obstacles.clone(), Vec::new())?;
         let water = config.water.then_some(Vec2::new(0.0, 12.0));
         let mut terrain_rng = Pcg32::new(config.seed, 0x5445_5252);
         let mut points = Vec::new();
+        let expansion = if config.expanded() { 1.25 } else { 1.0 };
         for _ in 0..200 {
             let p = Vec2::new(
-                terrain_rng.range(-67.0, 67.0),
-                terrain_rng.range(-43.0, 43.0),
+                terrain_rng.range(-67.0 * expansion, 67.0 * expansion),
+                terrain_rng.range(-43.0 * expansion, 43.0 * expansion),
             );
             if empty.clear(p, p, 20.0) && points.iter().all(|&q: &Vec2| p.dist(q) > 12.0) {
                 points.push(p);
@@ -367,25 +478,41 @@ impl SharedLife {
         if points.len() < 4 {
             return Err("too few exploration locations".into());
         }
+        if config.expanded() {
+            points.extend(flower_patches().iter().map(|p| p.center));
+        }
         let arena = Arena::new(base, obstacles.clone(), points.clone())?;
         let mut animals: Vec<Animal> = Vec::new();
         // Stable IDs are slots; dead/consumed spiders are never removed or reused.
         let mut species_list = Vec::with_capacity(population);
         for round in 0..config.phidippus.max(config.trochosa) {
             if round < config.phidippus {
-                species_list.push(Species::Phidippus);
+                species_list.push(Taxon::Phidippus);
             }
             if round < config.trochosa {
-                species_list.push(Species::Trochosa);
+                species_list.push(Taxon::Trochosa);
             }
         }
-        for (id, species) in species_list.into_iter().enumerate() {
+        species_list.extend(std::iter::repeat_n(
+            Taxon::MaratusMale,
+            usize::from(config.maratus),
+        ));
+        species_list.extend(std::iter::repeat_n(
+            Taxon::MaratusFemale,
+            usize::from(config.maratus_females),
+        ));
+        species_list.extend(std::iter::repeat_n(
+            Taxon::Misumena,
+            usize::from(config.misumena),
+        ));
+        for (id, taxon) in species_list.into_iter().enumerate() {
+            let species = taxon.controller();
             let origin = if species == Species::Phidippus {
                 Vec2::new(-44.0, -13.0)
             } else {
                 Vec2::new(44.0, 22.0)
             };
-            let hunt = Hunt::load(root, species, Kind::Ant)?;
+            let hunt = Hunt::load_taxon(root, taxon, Kind::Ant)?;
             let mm_per_u = hunt.motor().rig().units.mm_to_u(1.0)?.recip();
             let factor = mm_per_u.recip();
             let first = species == Species::Phidippus;
@@ -431,6 +558,19 @@ impl SharedLife {
                         0.64,
                     )
                 }
+                Encounter::Courtship => {
+                    if taxon == Taxon::MaratusMale {
+                        (Vec2::new(-5.0, 0.0), 0.0, 0.42)
+                    } else {
+                        (
+                            animals[0].center()
+                                + Vec2::new(animals[0].body_radius_mm() + radius + 3.6, 0.0),
+                            std::f64::consts::PI,
+                            0.42,
+                        )
+                    }
+                }
+                Encounter::Ambush => (flower_patches()[0].center, 0.0, 0.83),
                 Encounter::Face => (
                     Vec2::new(if first { -12.0 } else { 12.0 }, 0.0),
                     if first { 0.0 } else { std::f64::consts::PI },
@@ -484,11 +624,14 @@ impl SharedLife {
                 Personality::default()
             };
             let body_mm = hunt.motor().rig().body_length_u * mm_per_u;
+            let mut sense = Perception::new(procedural_senses::profile(species), body_mm)?;
+            taxon.tune_senses(&mut sense);
             animals.push(Animal {
+                bio: BioState::default(),
                 species,
                 hunt,
                 mm_per_u,
-                sense: Perception::new(procedural_senses::profile(species), body_mm)?,
+                sense,
                 target: None,
                 cooldown: None,
                 vitality: Vitality {
@@ -517,9 +660,14 @@ impl SharedLife {
             totals: Totals::default(),
         };
         if config.prey {
-            for _ in 0..START_POPULATION {
+            for _ in 0..config.start_population() {
                 world.spawn()?;
             }
+        }
+        if config.encounter == Encounter::Ambush {
+            let a = &world.animals[0];
+            let point = a.center() + Vec2::new(1.35 * a.body_mm(), 0.0);
+            world.introduce_insect(Kind::Caterpillar, point, std::f64::consts::PI)?;
         }
         world.validate()?;
         Ok(world)
@@ -554,17 +702,21 @@ impl SharedLife {
     }
 
     fn spawn(&mut self) -> Result<(), String> {
-        if self.insects.len() >= POPULATION_CAP {
+        if self.insects.len() >= self.config.population_cap() {
             return Ok(());
         }
         let kind = Kind::ALL[(self.rng.next_u32() as usize) % Kind::ALL.len()];
         let (radius, _) = profile(kind);
         for _ in 0..40 {
             let p = Vec2::new(
-                self.rng
-                    .range(-WIDTH_MM / 2.0 + radius, WIDTH_MM / 2.0 - radius),
-                self.rng
-                    .range(-HEIGHT_MM / 2.0 + radius, HEIGHT_MM / 2.0 - radius),
+                self.rng.range(
+                    -self.config.dimensions().0 / 2.0 + radius,
+                    self.config.dimensions().0 / 2.0 - radius,
+                ),
+                self.rng.range(
+                    -self.config.dimensions().1 / 2.0 + radius,
+                    self.config.dimensions().1 / 2.0 - radius,
+                ),
             );
             if !self.arena.clear(p, p, radius)
                 || self
@@ -607,15 +759,31 @@ impl SharedLife {
             }
             if self.tick >= insect.turn_at {
                 let angle = self.rng.range(-1.15, 1.15);
-                insect
-                    .prey
-                    .redirect(Vec2::from_angle(insect.prey.heading() + angle));
+                let mut direction = Vec2::from_angle(insect.prey.heading() + angle);
+                if self.config.expanded() && insect.prey.kind == Kind::Fly {
+                    let pos = insect.prey.position.xy();
+                    if let Some(p) = flower_patches()
+                        .into_iter()
+                        .filter(|p| p.center.dist(pos) < 38.0)
+                        .min_by(|a, b| a.center.dist(pos).total_cmp(&b.center.dist(pos)))
+                    {
+                        direction = (direction + (p.center - pos).normalized_or_zero() * 0.42)
+                            .normalized_or_zero();
+                    }
+                }
+                insect.prey.redirect(direction);
                 insect.turn_at = self.tick + (self.rng.range(0.6, 3.2) / DT).ceil() as u64;
             }
             let p = insect.prey.position.xy();
             let hunter = animals
                 .iter()
                 .filter(|a| a.vitality.death.is_none())
+                .filter(|a| {
+                    insect.prey.kind != Kind::Ant
+                        || a.taxon() != Taxon::Misumena
+                        || p.dist(a.center())
+                            < insect.prey.radius() * 12.0 * (1.0 - a.bio.contrast_reduction)
+                })
                 .map(Animal::center)
                 .min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)))
                 .unwrap_or(Vec2::new(1e6, 1e6));
@@ -684,7 +852,10 @@ impl SharedLife {
             })
             .filter_map(|(slot, i)| {
                 let cue = a.sense.live(i.id)?;
-                if !a.hunt.hunt_motivation(cue) {
+                if !a.hunt.hunt_motivation(cue)
+                    || (a.taxon() == Taxon::Misumena
+                        && cue.position.dist(a.center()) > 1.42 * a.body_mm())
+                {
                     return None;
                 }
                 // Rank only the sensed estimate, never the true unseen pose.
@@ -750,12 +921,16 @@ impl SharedLife {
         let distance = delta.len();
         let heading = Vec2::from_angle(a.hunt.frame().body.yaw);
         let bearing = heading.cross(delta).atan2(heading.dot(delta)).abs();
-        let (range, half_angle, detail) = match a.species {
-            Species::Phidippus => (5.5, 150.0_f64, 3.4),
-            Species::Trochosa => (4.8, 112.0_f64, 2.6),
-            _ => (1.4, 91.0_f64, 0.75),
+        let (range, half_angle, detail) = if a.taxon() == Taxon::Misumena {
+            (2.5, 110.0_f64, 1.6)
+        } else {
+            match a.species {
+                Species::Phidippus => (5.5, 150.0_f64, 3.4),
+                Species::Trochosa => (4.8, 112.0_f64, 2.6),
+                _ => (1.4, 91.0_f64, 0.75),
+            }
         };
-        let visible = distance <= range * l
+        let visible = distance <= range * l * (1.0 - b.bio.contrast_reduction)
             && bearing <= half_angle.to_radians()
             && self.arena.clear(a.center(), b.center(), 0.0);
         let airborne = matches!(b.hunt.phase(), HuntPhase::Flight) || b.hunt.social_airborne();
@@ -920,7 +1095,7 @@ impl SharedLife {
             .filter_map(|(peer, cue)| {
                 let c = (*cue)?;
                 let b = &self.animals[peer];
-                if peer == index || b.carcass_consumed {
+                if peer == index || b.carcass_consumed || a.bio.partner == Some(peer) {
                     return None;
                 }
                 let gap = (a.center().dist(c.position) - a.body_radius_mm() - b.body_radius_mm())
@@ -943,6 +1118,7 @@ impl SharedLife {
     /// other actor's newly selected intention until the next world tick.
     fn social_plan(&mut self) -> Result<(), String> {
         self.refresh_peers();
+        self.courtship_plan();
         let count = self.animals.len();
         let mut planned = Vec::with_capacity(count);
         for index in 0..count {
@@ -1033,6 +1209,12 @@ impl SharedLife {
                     threatened,
                     escape_available: escape.is_some(),
                 });
+                if a.taxon() == Taxon::Misumena
+                    && matches!(mode, Mode::Ambush | Mode::Stalk)
+                    && gap_bl > 0.35
+                {
+                    mode = Mode::None;
+                }
                 if b.vitality.death.is_some() {
                     mode = if gap_bl < 0.72 {
                         if escape.is_some() {
@@ -1251,7 +1433,7 @@ impl SharedLife {
             Mode::Evade => {
                 if let Some(goal) = a.social.goal {
                     let dir = (goal - from).normalized_or_zero();
-                    if a.species == Species::Trochosa {
+                    if a.species == Species::Trochosa && a.taxon() != Taxon::Misumena {
                         facing = dir;
                         burst = true;
                     }
@@ -1287,7 +1469,9 @@ impl SharedLife {
                 }
                 let remaining = (distance - gap - 0.25).max(0.0);
                 let forward = Vec2::from_angle(body.yaw).dot(facing);
-                let speed = if a.species == Species::Phidippus {
+                let speed = if a.taxon() == Taxon::Misumena {
+                    0.0
+                } else if a.species == Species::Phidippus {
                     if mode == Mode::Stalk && since % 84 >= 64 {
                         0.0
                     } else {
@@ -1449,7 +1633,10 @@ impl SharedLife {
         self.sample(index)?;
         let social = self.animals[index].social.mode != Mode::None
             || self.animals[index].hunt.social_airborne();
-        if !social && (self.tick == 1 || self.tick.is_multiple_of(DECISION_TICKS)) {
+        if !social
+            && self.animals[index].bio.partner.is_none()
+            && (self.tick == 1 || self.tick.is_multiple_of(DECISION_TICKS))
+        {
             self.acquire(index);
         }
         let scale = self.animals[index].mm_per_u;
@@ -1476,6 +1663,14 @@ impl SharedLife {
             })
             .collect();
         self.animals[index].hunt.shared_peers(peers);
+        if social {
+            if let Some(peer) = self.animals[index].bio.partner {
+                self.animals[index].bio.clear_courtship(self.tick);
+                self.animals[peer].bio.clear_courtship(self.tick);
+            }
+        } else if self.animals[index].bio.partner.is_some() {
+            return self.courtship_motion(index);
+        }
         if self.tick == 1 || self.tick.is_multiple_of(DECISION_TICKS) {
             let a = &mut self.animals[index];
             let at = a.center();
@@ -1488,8 +1683,19 @@ impl SharedLife {
                 .interests()
                 .iter()
                 .map(|&p| {
+                    let substrate = if a.taxon() == Taxon::Misumena {
+                        flower_patches()
+                            .iter()
+                            .find(|patch| patch.contains(p))
+                            .map_or(0.0, |patch| {
+                                0.45 * (1.0 - (a.bio.pigment - patch.yellow).abs())
+                            })
+                    } else {
+                        0.0
+                    };
                     a.cognition.preference(p, self.tick, n.hunger)
                         - 0.45 * a.cognition.risk(at.lerp(p, 0.5), self.tick)
+                        + substrate
                 })
                 .collect();
             let shelter = a
@@ -1606,10 +1812,13 @@ impl SharedLife {
             return Err("shared world numerical tick horizon reached".into());
         }
         self.tick += 1;
-        let interval = 12 * TICKS_PER_SECOND * u64::from(self.config.prey_spacing);
+        let interval = (if self.config.expanded() { 8 } else { 12 })
+            * TICKS_PER_SECOND
+            * u64::from(self.config.prey_spacing);
         if self.config.prey && self.tick.is_multiple_of(interval) {
             self.spawn()?;
         }
+        self.update_pigment()?;
         self.move_insects();
         self.social_plan()?;
         // Rotate arbitration priority each tick; independent of call batching.
@@ -1641,7 +1850,7 @@ impl SharedLife {
 
     /// World invariants; a failed skill/geometry is never converted to food.
     pub fn validate(&self) -> Result<(), String> {
-        if self.insects.len() > POPULATION_CAP
+        if self.insects.len() > self.config.population_cap()
             || self.totals.spawned
                 != self.insects.len() as u64 + self.totals.consumed + self.totals.carcasses
         {
@@ -1663,6 +1872,13 @@ impl SharedLife {
             return Err("invalid social conservation".into());
         }
         for (index, a) in self.animals.iter().enumerate() {
+            if !a.bio.valid(self.animals.len(), index, self.tick)
+                || a.bio
+                    .partner
+                    .is_some_and(|p| self.animals[p].bio.partner != Some(index))
+            {
+                return Err("invalid biological state or partner".into());
+            }
             if a.peer_cues.len() != self.animals.len()
                 || a.social
                     .peer
@@ -1807,7 +2023,7 @@ impl SharedLife {
         heading: f64,
     ) -> Result<u64, String> {
         let (radius, _) = profile(kind);
-        if self.insects.len() >= POPULATION_CAP {
+        if self.insects.len() >= self.config.population_cap() {
             return Err("insect population cap reached".into());
         }
         if !position.is_finite()
@@ -1929,7 +2145,7 @@ impl SharedLife {
             || !state.water_ready.is_finite()
             || state.water_ready < 0.0
             || state.next_id == 0
-            || state.insects.len() > POPULATION_CAP
+            || state.insects.len() > save.config.population_cap()
         {
             return Err("invalid snapshot world state".into());
         }
@@ -1963,6 +2179,233 @@ impl SharedLife {
             return Err("snapshot restoration fingerprint mismatch".into());
         }
         Ok(world)
+    }
+}
+
+impl SharedLife {
+    pub fn dimensions(&self) -> (f64, f64) {
+        self.config.dimensions()
+    }
+    pub fn patches(&self) -> Vec<crate::biology::Patch> {
+        if !self.config.expanded() {
+            return Vec::new();
+        }
+        flower_patches().to_vec()
+    }
+    fn update_pigment(&mut self) -> Result<(), String> {
+        if !self.config.expanded() {
+            return Ok(());
+        }
+        let patches = flower_patches();
+        for a in &mut self.animals {
+            if a.taxon() != Taxon::Misumena || a.vitality.death.is_some() {
+                continue;
+            }
+            let background = patches
+                .iter()
+                .find(|p| p.contains(a.center()))
+                .map(|p| p.yellow);
+            let old = a.bio.pigment;
+            if let Some(target) = background {
+                a.bio.pigment = crate::biology::pigment_step(old, target, DT);
+            }
+            let motion =
+                a.hunt.motor().actual().velocity.len() / a.hunt.motor().rig().body_length_u;
+            a.bio.contrast_reduction =
+                1.0 - crate::biology::visibility(a.bio.pigment, background, motion);
+            a.hunt.pigment_cost((a.bio.pigment - old).abs())?;
+        }
+        Ok(())
+    }
+    fn courtship_plan(&mut self) {
+        if self.config.maratus == 0 || self.config.maratus_females == 0 {
+            return;
+        }
+        if self.tick != 1 && !self.tick.is_multiple_of(DECISION_TICKS) {
+            return;
+        }
+        let count = self.animals.len();
+        // Existing pairs survive only while both animals have the motivation
+        // and neither has a threatening third-party cue/active hunt.
+        let eligible = |a: &Animal| {
+            let n = a.hunt.needs();
+            a.vitality.death.is_none()
+                && a.social.mode == Mode::None
+                && a.target.is_none()
+                && a.hunt.social_available()
+                && !a.hunt.social_airborne()
+                && n.hunger < 0.79
+                && n.hydration > 0.42
+                && n.energy > 0.40
+                && n.fear < 0.38
+        };
+        for i in 0..count {
+            let Some(j) = self.animals[i].bio.partner else {
+                continue;
+            };
+            let a = &self.animals[i];
+            let b = &self.animals[j];
+            let close = a.center().dist(b.center()) < 5.0 * a.body_mm().max(b.body_mm());
+            let other_threat = a.peer_cues.iter().enumerate().any(|(k, c)| {
+                k != j
+                    && k != i
+                    && c.is_some_and(|c| {
+                        c.position.dist(a.center())
+                            < 2.0 * a.body_mm() + self.animals[k].body_radius_mm()
+                    })
+            });
+            if !eligible(a)
+                || !eligible(b)
+                || !close
+                || other_threat
+                || self.tick - a.bio.since > 240 * 45
+            {
+                self.animals[i].bio.clear_courtship(self.tick);
+                self.animals[j].bio.clear_courtship(self.tick);
+            }
+        }
+        for i in 0..count {
+            let a = &self.animals[i];
+            if a.taxon() != Taxon::MaratusMale
+                || a.bio.partner.is_some()
+                || self.tick < a.bio.cooldown
+                || !eligible(a)
+            {
+                continue;
+            }
+            let candidate = (0..count)
+                .filter(|&j| {
+                    let b = &self.animals[j];
+                    b.taxon() == Taxon::MaratusFemale
+                        && b.bio.partner.is_none()
+                        && self.tick >= b.bio.cooldown
+                        && eligible(b)
+                        && a.peer_cues[j].is_some_and(|c| {
+                            c.channel == Channel::Visual
+                                && self.tick.saturating_sub(c.seen) <= VISUAL_TICKS * 2
+                                && c.size_ratio.is_some()
+                        })
+                        && b.peer_cues[i].is_some_and(|c| {
+                            c.channel == Channel::Visual
+                                && self.tick.saturating_sub(c.seen) <= VISUAL_TICKS * 2
+                        })
+                        && b.hunt.needs().hunger < 0.72
+                        && a.center().dist(b.center()) < 3.6 * a.body_mm()
+                })
+                .min_by(|&j, &k| {
+                    a.center()
+                        .dist(self.animals[j].center())
+                        .total_cmp(&a.center().dist(self.animals[k].center()))
+                });
+            if let Some(j) = candidate {
+                self.animals[i].bio.partner = Some(j);
+                self.animals[j].bio.partner = Some(i);
+                self.animals[i].bio.since = self.tick;
+                self.animals[j].bio.since = self.tick;
+            }
+        }
+    }
+    fn courtship_motion(&mut self, index: usize) -> Result<(), String> {
+        let peer = self.animals[index]
+            .bio
+            .partner
+            .ok_or("missing courtship partner")?;
+        let a = &self.animals[index];
+        let b = &self.animals[peer];
+        let before = a.center();
+        let male = a.taxon() == Taxon::MaratusMale;
+        // The female may orient to a visual signal or a substrate vibration,
+        // never to an unobserved exact pose outside the local signal radius.
+        let visual = a.peer_cues[peer]
+            .filter(|c| c.channel == Channel::Visual && self.tick.saturating_sub(c.seen) < 60);
+        let heard = !male && b.bio.signal > 0.15 && before.dist(b.center()) < 3.0 * a.body_mm();
+        let point = visual.map(|c| c.position).or_else(|| {
+            heard.then(|| {
+                let cell = 0.30 * a.body_mm();
+                let p = b.center();
+                Vec2::new((p.x / cell).round() * cell, (p.y / cell).round() * cell)
+            })
+        });
+        let delta = point.map_or(Vec2::ZERO, |p| p - before);
+        let distance = delta.len();
+        let dir = delta.normalized_or_zero();
+        let heading = Vec2::from_angle(a.hunt.frame().body.yaw);
+        let error = heading.cross(dir).atan2(heading.dot(dir));
+        let profile = a.hunt.motor().profile();
+        let age = (self.tick - a.bio.since) as f64 * DT;
+        let gap = a.body_radius_mm() + b.body_radius_mm();
+        let facing = point.is_some() && error.abs() < 0.30;
+        let in_range = distance > gap + 0.45 && distance < gap + 1.8 * a.body_mm();
+        let step_phase = age.rem_euclid(2.2);
+        let velocity = if male && facing && distance > gap + 1.4 * a.body_mm() {
+            dir * profile.max_speed * 0.17
+        } else if male && facing && in_range && step_phase < 0.35 {
+            dir.rotate(if ((age / 2.2).floor() as u64).is_multiple_of(2) {
+                std::f64::consts::FRAC_PI_2
+            } else {
+                -std::f64::consts::FRAC_PI_2
+            }) * profile.max_speed
+                * 0.13
+        } else {
+            Vec2::ZERO
+        };
+        let wave = if male && facing && in_range && step_phase >= 0.55 {
+            0.35 + 0.65 * (age * std::f64::consts::TAU * 1.8).sin().powi(2)
+        } else {
+            0.0
+        };
+        let command = GroundCommand {
+            velocity,
+            yaw_rate: if point.is_some() {
+                (error * 3.0).clamp(-profile.max_yaw, profile.max_yaw)
+            } else {
+                0.0
+            },
+        };
+        let male_display = b.bio.display;
+        let traits = a.cognition.traits;
+        let n = a.hunt.needs();
+        let receptive = !male
+            && visual.is_some()
+            && facing
+            && in_range
+            && male_display > 0.1
+            && heard
+            && n.hunger < 0.67
+            && n.fear < 0.24
+            && n.energy > 0.50
+            && (traits.boldness + n.curiosity) > 0.65;
+        let a = &mut self.animals[index];
+        let checked = a.hunt.courtship_tick(command, wave)?;
+        a.distance_mm += before.dist(a.center());
+        a.bio.display = if checked { wave } else { 0.0 };
+        a.bio.signal = if male && checked {
+            0.4 + 0.6 * wave
+        } else {
+            0.0
+        };
+        a.bio.receptive = receptive;
+        // Abstract acceptance record: no physical copulation, eggs or births
+        // are manufactured. Both parties must maintain a received signal.
+        if receptive {
+            a.bio.accepted_ticks += 1;
+        } else {
+            a.bio.accepted_ticks = a.bio.accepted_ticks.saturating_sub(2);
+        }
+        a.vitality.advance(a.hunt.needs(), DT * SHARED_METABOLISM);
+        if a.vitality.death.is_some() {
+            a.death_tick = Some(self.tick);
+            a.bio.clear_courtship(self.tick);
+            self.animals[peer].bio.clear_courtship(self.tick);
+            return Ok(());
+        }
+        if !male && a.bio.accepted_ticks >= 240 * 3 {
+            a.bio.pairings += 1;
+            a.bio.clear_courtship(self.tick);
+            self.animals[peer].bio.pairings += 1;
+            self.animals[peer].bio.clear_courtship(self.tick);
+        }
+        Ok(())
     }
 }
 

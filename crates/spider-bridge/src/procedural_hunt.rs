@@ -80,6 +80,7 @@ struct SharedContext {
 
 pub struct Hunt {
     species: Species,
+    taxon: crate::biology::Taxon,
     motor: ProceduralGait,
     arena: Arena,
     prey: Vec<Prey>,
@@ -243,10 +244,18 @@ impl Hunt {
 
 impl Hunt {
     pub fn load(root: &Path, species: Species, kind: Kind) -> Result<Self, String> {
+        Self::load_taxon(root, crate::biology::Taxon::legacy(species), kind)
+    }
+    pub(crate) fn load_taxon(
+        root: &Path,
+        taxon: crate::biology::Taxon,
+        kind: Kind,
+    ) -> Result<Self, String> {
+        let species = taxon.controller();
         if species == Species::Latrodectus {
             return Err("the active hunt lab supports Phidippus and Trochosa".into());
         }
-        let motor = ProceduralGait::load(root, species)?;
+        let motor = ProceduralGait::load_taxon(root, taxon)?;
         let l = motor.rig().body_length_u;
         let arena = Arena::new(
             Rect::new(Vec2::new(-8.0 * l, -6.0 * l), Vec2::new(12.0 * l, 6.0 * l))?,
@@ -258,8 +267,11 @@ impl Hunt {
         )?;
         let position = arena.interests()[0];
         let prey = vec![Prey::new(kind, position, Vec2::new(1.0, 0.12), l)];
+        let mut perception = Perception::new(procedural_senses::profile(species), l)?;
+        taxon.tune_senses(&mut perception);
         Ok(Self {
             species,
+            taxon,
             frame: motor.frame().clone(),
             motor,
             arena,
@@ -269,7 +281,7 @@ impl Hunt {
             phase_time: 0.0,
             tick: 0,
             leap: None,
-            perception: Perception::new(procedural_senses::profile(species), l)?,
+            perception,
             physiology: Physiology::new(procedural_senses::profile(species), None)?,
             brain: Brain::new(procedural_senses::profile(species), Experience::default()),
             inspected_prey: false,
@@ -503,7 +515,9 @@ impl Hunt {
     fn leap_duration(&self, distance: f64) -> Option<f64> {
         let units = &self.motor.rig().units;
         let gravity = units.mm_to_u(9806.65).ok()?;
-        let limit = units.mm_to_u(970.0).ok()?;
+        let limit = units
+            .mm_to_u(if self.taxon.maratus() { 480.0 } else { 970.0 })
+            .ok()?;
         if !distance.is_finite() || distance <= 0.0 {
             return None;
         }
@@ -526,7 +540,12 @@ impl Hunt {
             let duration = self.leap_duration(offset.len())?;
             offset = target.position + velocity * (0.100 + duration) - from - mouth;
         }
-        (offset.len() <= 2.5 * l
+        (offset.len()
+            <= if self.taxon.maratus() {
+                2.0 * l
+            } else {
+                2.5 * l
+            }
             && self.leap_duration(offset.len()).is_some()
             && self
                 .arena
@@ -563,7 +582,9 @@ impl Hunt {
             .choose(Opportunity::Prey(class), self.needs(), cue.confidence);
         self.brain.begin();
         self.events.extend(self.prey[0].detect());
-        self.enter(if self.species == Species::Phidippus {
+        self.enter(if self.taxon == crate::biology::Taxon::Misumena {
+            HuntPhase::Stalk
+        } else if self.species == Species::Phidippus {
             HuntPhase::Orient
         } else {
             HuntPhase::Pursue
@@ -843,11 +864,14 @@ impl Hunt {
         let l = rig.body_length_u;
         // If a two-leg reach conflicts with anatomy, try either leg singly.
         // All nonparticipating feet remain on their actual support points.
-        for mask in [3_u8, 1, 2] {
+        for (pair, mask) in [(0, 3_u8), (0, 1), (0, 2), (1, 3), (1, 1), (1, 2)] {
+            if pair == 1 && self.taxon != crate::biology::Taxon::Misumena {
+                continue;
+            }
             let mut pose = base.clone();
             for (leg, model) in pose.legs.iter_mut().zip(&rig.legs) {
                 let bit = if model.home.y < 0.0 { 1 } else { 2 };
-                if model.pair != 0 || mask & bit == 0 {
+                if model.pair != pair || mask & bit == 0 {
                     continue;
                 }
                 let target = if let Some(at) = contact {
@@ -875,7 +899,7 @@ impl Hunt {
             };
             let touched = contact.is_some_and(|at| {
                 checked.legs.iter().zip(&rig.legs).any(|(leg, model)| {
-                    model.pair == 0
+                    model.pair == pair
                         && !leg.stance
                         && leg
                             .geometry
@@ -883,6 +907,9 @@ impl Hunt {
                             .is_ok_and(|g| g.joints[7].dist(at) <= 0.035 * l)
                 })
             });
+            if self.taxon == crate::biology::Taxon::Misumena && contact.is_some() && !touched {
+                continue;
+            }
             self.frame = checked;
             return touched;
         }
@@ -1069,6 +1096,11 @@ impl Hunt {
     }
 
     pub(crate) fn hunt_motivation(&self, cue: Evidence) -> bool {
+        if self.taxon.maratus()
+            && matches!(cue.class, Some(PreyClass::Cricket | PreyClass::Caterpillar))
+        {
+            return false;
+        }
         let n = self.needs();
         let hunt = n.hunger * (0.5 + 0.5 * cue.confidence) * (0.5 + 0.5 * n.energy) - 0.35 * n.fear;
         let rest = 0.65 * n.fatigue + 0.35 * (1.0 - n.energy);
@@ -1372,6 +1404,8 @@ impl Hunt {
             }
         } else if self.maintenance(now, hunter, l)? {
             // The routine already executed one checked motor tick.
+        } else if self.taxon == crate::biology::Taxon::Misumena && n.hunger > 0.30 {
+            self.ambush_idle(now, dt, hunter, l)?;
         } else if explore > rest.max(0.22) {
             let shared = self.shared.as_mut().ok_or("missing shared exploration")?;
             shared.routine = Routine::None;
@@ -1559,6 +1593,17 @@ impl Hunt {
         }
         let halted = GroundCommand::default();
         let live = self.perception.live(0);
+        if self.taxon.maratus()
+            && matches!(self.phase, HuntPhase::Orient | HuntPhase::Approach)
+            && live.is_some_and(|e| {
+                matches!(e.class, Some(PreyClass::Cricket | PreyClass::Caterpillar))
+            })
+        {
+            self.brain.finish(false, 0.0);
+            self.prey_age = 14.0;
+            self.enter(HuntPhase::Observe);
+            return self.idle_in_habitat(self.tick as f64 * dt, dt, hunter, l);
+        }
         if let Some(estimate) = live {
             self.last_sighting = Some(estimate);
             if let Some(class) = estimate.class {
@@ -1606,7 +1651,11 @@ impl Hunt {
                 self.enter(HuntPhase::Observe);
             }
         }
-        let reach = 0.32 * l;
+        let reach = if self.taxon == crate::biology::Taxon::Misumena {
+            0.49 * l
+        } else {
+            0.32 * l
+        };
         if self.physiology.needs_rest()
             && matches!(
                 self.phase,
@@ -1716,6 +1765,25 @@ impl Hunt {
                     self.enter(HuntPhase::Stalk);
                 }
             }
+            HuntPhase::Stalk if self.taxon == crate::biology::Taxon::Misumena => {
+                self.drive(observed, 0.0, 0.0)?;
+                let facing = Vec2::from_angle(self.frame.body.yaw)
+                    .dot((observed - hunter).normalized_or_zero())
+                    > 0.55;
+                if distance > 1.6 * l || self.phase_time > 3.0 {
+                    self.brain.finish(false, 0.0);
+                    self.prey_age = 14.0;
+                    self.enter(HuntPhase::Observe);
+                } else if facing
+                    && self.settled()
+                    && self.physiology.can_strike()
+                    && live.is_some_and(|e| e.height.is_some_and(|z| z < 0.18 * l))
+                    && distance < 1.00 * l
+                {
+                    self.events.extend(self.prey[0].attack());
+                    self.enter(HuntPhase::Lunge);
+                }
+            }
             HuntPhase::Stalk => {
                 let (lead, stand_off, trigger) = if self.selected() == Some(Strategy::CloseLunge) {
                     (0.025, 0.77, 1.05)
@@ -1768,7 +1836,31 @@ impl Hunt {
                     self.enter(HuntPhase::Land);
                 }
                 let grasp = self.grasp();
-                self.events.extend(self.prey[0].contact(grasp, reach));
+                if !self.taxon.maratus() || self.prey[0].radius() <= 0.24 * l {
+                    self.events.extend(self.prey[0].contact(grasp, reach));
+                }
+            }
+            HuntPhase::Lunge if self.taxon == crate::biology::Taxon::Misumena => {
+                self.ground(halted)?;
+                let prey = &self.prey[0];
+                let point = prey.position;
+                let dir = (point.xy() - self.frame.body.origin.xy()).normalized_or_zero();
+                let front = Vec2::from_angle(self.frame.body.yaw);
+                // Only close, forward physical contact may use true prey pose.
+                if front.dot(dir) > 0.38
+                    && point.xy().dist(self.frame.body.origin.xy()) < 1.2 * l
+                    && point.z < 0.25 * l
+                {
+                    let at =
+                        Vec3::from_xy(point.xy() - dir * prey.radius() * 0.6, point.z + 0.025 * l);
+                    let level = (self.phase_time / 0.065).clamp(0.0, 1.0);
+                    if self.social_posture(level, Some(at)) {
+                        self.events.extend(self.prey[0].contact(at, 0.035 * l));
+                    }
+                }
+                if self.prey[0].state == PreyState::Held || self.phase_time > 0.27 {
+                    self.enter(HuntPhase::Recover);
+                }
             }
             HuntPhase::Lunge => {
                 let arena = &self.arena;
@@ -1877,6 +1969,149 @@ impl Hunt {
         }
         self.present_ground_pose(l);
         self.frame.tick = self.tick;
+        Ok(())
+    }
+}
+
+impl Hunt {
+    pub fn taxon(&self) -> crate::biology::Taxon {
+        self.taxon
+    }
+
+    // Flower positions are the last four exploration landmarks in an I6
+    // habitat. Travel is lateral-capable, but waiting is real stationary time.
+    fn ambush_idle(&mut self, now: f64, dt: f64, hunter: Vec2, l: f64) -> Result<(), String> {
+        let count = self.arena.interests().len();
+        let start = count.saturating_sub(4);
+        let s = self.shared.as_mut().ok_or("missing ambush context")?;
+        s.routine = crate::cognition::Routine::None;
+        s.rest_goal = None;
+        if let Some(id) = s.goal {
+            if id < start || id >= count || self.travel_time > 44.0 {
+                if id < count {
+                    s.visits[id] = now;
+                }
+                s.goal = None;
+                self.travel_time = 0.0;
+            }
+        }
+        if s.goal.is_none() {
+            let margin = self.motor.rig().r_max;
+            s.goal = (start..count)
+                .filter(|&i| {
+                    self.arena
+                        .waypoint(hunter, self.arena.interests()[i], margin)
+                        .is_some()
+                })
+                .max_by(|&i, &j| {
+                    let score = |k: usize| {
+                        s.preferences[k] + ((now - s.visits[k]) / 35.0).min(2.0)
+                            - 0.17 * hunter.dist(self.arena.interests()[k]) / l
+                    };
+                    score(i).total_cmp(&score(j))
+                });
+            self.travel_time = 0.0;
+        }
+        self.travel_time += dt;
+        if let Some(id) = s.goal {
+            let goal = self.arena.interests()[id];
+            if hunter.dist(goal) < 0.38 * l {
+                self.phase = HuntPhase::Observe;
+                self.perception
+                    .remember_place(LandmarkKind::Interest, id, goal);
+                let yaw_rate = if self.travel_time.rem_euclid(6.0) < 0.9 {
+                    0.48
+                } else {
+                    0.0
+                };
+                self.ground(GroundCommand {
+                    velocity: Vec2::ZERO,
+                    yaw_rate,
+                })?;
+            } else {
+                self.phase = HuntPhase::Explore;
+                let waypoint = self
+                    .arena
+                    .waypoint(hunter, goal, self.motor.rig().r_max)
+                    .unwrap_or(hunter);
+                let delta = waypoint - hunter;
+                // Laterigrade approach: body orientation independent of travel.
+                self.ground(GroundCommand {
+                    velocity: delta.normalized_or_zero()
+                        * self.motor.profile().max_speed
+                        * 0.32
+                        * (delta.len() / (0.6 * l)).min(1.0),
+                    yaw_rate: 0.0,
+                })?;
+            }
+        } else {
+            self.phase = HuntPhase::Observe;
+            self.ground(GroundCommand::default())?;
+        }
+        Ok(())
+    }
+
+    // Checked third-pair courtship display. No foot teleports in the motor's
+    // stance state; the expressive pose is solved separately like grooming.
+    pub(crate) fn courtship_tick(
+        &mut self,
+        command: GroundCommand,
+        wave: f64,
+    ) -> Result<bool, String> {
+        self.social_tick(command, false, None, None, false)?;
+        if self.taxon != crate::biology::Taxon::MaratusMale || wave <= 0.0 || !self.settled() {
+            return Ok(false);
+        }
+        let rig = self.motor.rig();
+        let l = rig.body_length_u;
+        let base = self.frame.clone();
+        let body = base.body;
+        for level in [1.0, 0.7, 0.4] {
+            let mut pose = base.clone();
+            for (leg, model) in pose.legs.iter_mut().zip(&rig.legs) {
+                if model.pair != 2 {
+                    continue;
+                }
+                let outward = (model.home - model.root.xy())
+                    .rotate(body.yaw)
+                    .normalized_or_zero();
+                leg.target = leg.target
+                    + Vec3::from_xy(
+                        outward * (-0.18 * l * level * wave),
+                        0.35 * l * level * wave,
+                    );
+                leg.stance = false;
+            }
+            let feet = pose
+                .legs
+                .iter()
+                .filter(|p| p.stance)
+                .map(|p| p.target.xy())
+                .collect::<Vec<_>>();
+            let hull = spider_core::geometry::convex_hull(&feet);
+            if !spider_core::geometry::point_in_convex_polygon(
+                body.origin.xy() + rig.com.rotate(body.yaw),
+                &hull,
+                1e-8,
+            ) {
+                continue;
+            }
+            if let Ok(mut checked) = self.solve_posture(pose) {
+                // Abdomen angle is an expressive channel; the fan itself is
+                // not a new collision body until the final anatomical renderer.
+                checked.body.abdomen_pitch = 0.65 * wave * level;
+                self.frame = checked;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn pigment_cost(&mut self, delta: f64) -> Result<(), String> {
+        // Extra physiological work only for actual pigment synthesis/removal.
+        if delta > 0.0 {
+            self.physiology.advance(delta * 1.5, 0.2, false)?;
+        }
         Ok(())
     }
 }

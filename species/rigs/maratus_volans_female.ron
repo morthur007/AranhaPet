@@ -1,0 +1,18 @@
+(
+ scientific_name: "Maratus volans",
+ rationale: "I6 reduced model; explicit hypothetical lengths and neutral geometry. Static screening unchanged.",
+ prosoma_missing_mm: (None,None,None),
+ abdomen_missing_mm: (None,None,None),
+ ground_clearance_mm: None,
+ abdomen_overlap_bl: 0.02,
+ root_surface_fraction: 0.98,
+ radii_mm: (0.03740, 0.03520, 0.04400, 0.03740, 0.03300, 0.02728, 0.02200),
+ proximal_bend: 0.18,
+ distal_bend: -0.22,
+ pairs: (
+   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:0.75,azimuth_deg:43.0,extension:0.74,planar_bend_right:-1),
+   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:0.25,azimuth_deg:75.0,extension:0.74,planar_bend_right:-1),
+   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:-0.25,azimuth_deg:105.0,extension:0.74,planar_bend_right:-1),
+   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:-0.75,azimuth_deg:140.0,extension:0.74,planar_bend_right:-1),
+ ),
+)

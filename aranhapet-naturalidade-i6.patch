@@ -1,0 +1,1634 @@
+diff --git a/crates/spider-brain/src/senses.rs b/crates/spider-brain/src/senses.rs
+--- a/crates/spider-brain/src/senses.rs
++++ b/crates/spider-brain/src/senses.rs
+@@ -294,6 +294,15 @@
+         Ok(())
+     }
+ 
++    /// Reduced functional tuning for independently scaled phenotypes.
++    pub fn specialize_ranges(&mut self, peripheral:f64, inspection:f64, half_angle:f64, ground:f64, ground_gain:f64, period:f64) {
++        self.profile.peripheral.range=peripheral;
++        self.profile.peripheral.half_angle=half_angle.to_radians();
++        self.profile.inspection.range=inspection;
++        self.profile.ground_range=ground;
++        self.profile.ground_gain=ground_gain;
++        self.profile.period=period;
++    }
+     pub fn elapsed(&self) -> f64 {
+         self.now
+     }
+diff --git a/crates/spider-bridge/examples/procedural_world.rs b/crates/spider-bridge/examples/procedural_world.rs
+--- a/crates/spider-bridge/examples/procedural_world.rs
++++ b/crates/spider-bridge/examples/procedural_world.rs
+@@ -1,5 +1,5 @@
+ //! Run the integrated flat habitat, or resume an exact deterministic checkpoint.
+-use spider_bridge::shared_life::{Config, Encounter, SharedLife, HEIGHT_MM, WIDTH_MM};
++use spider_bridge::shared_life::{Config, Encounter, SharedLife};
+ use spider_core::vec3::Vec3;
+ use std::{
+     env,
+@@ -16,17 +16,16 @@
+     write!(
+         out,
+         "{{\"tick\":{},\"seconds\":{:.6},\"bounds\":[{},{}],\"water\":",
+-        world.tick(),
+-        world.elapsed(),
+-        WIDTH_MM,
+-        HEIGHT_MM
++        world.tick(), world.elapsed(), world.dimensions().0, world.dimensions().1
+     )?;
+     if let Some(p) = world.water() {
+         write!(out, "[{},{},{}]", p.x, p.y, u8::from(world.water_ready()))?;
+     } else {
+         write!(out, "null")?;
+     }
+-    write!(out, ",\"obstacles\":[")?;
++    write!(out, ",\"patches\":[")?;
++    for (i,p) in world.patches().iter().enumerate(){if i>0{write!(out,",")?;}write!(out,"[{}, {}, {}, {}]",p.center.x,p.center.y,p.radius,p.yellow)?;}
++    write!(out, "],\"obstacles\":[")?;
+     for (i, rect) in world.arena().obstacles().iter().enumerate() {
+         if i > 0 {
+             write!(out, ",")?;
+@@ -49,7 +48,7 @@
+         let n = hunt.needs();
+         let v = a.vitality();
+         write!(out, "{{\"id\":{},\"species\":\"{}\",\"phase\":\"{:?}\",\"length\":{:.4},\"health\":{:.5},\"hunger\":{:.5},\"energy\":{:.5},\"fatigue\":{:.5},\"hydration\":{:.5},\"curiosity\":{:.5},\"fear\":{:.5},\"meals\":{},\"distance\":{:.3},\"yaw\":{:.6},\"dead\":{},\"target\":",
+-            index, a.species().id(), hunt.phase(), a.body_mm(), v.health, n.hunger,
++            index, a.taxon().id(), hunt.phase(), a.body_mm(), v.health, n.hunger,
+             n.energy, n.fatigue, n.hydration, n.curiosity, n.fear, a.meals(),
+             a.distance_mm(), pose.body.yaw, v.death.is_some())?;
+         if let Some(id) = a.target() {
+@@ -81,6 +80,9 @@
+         } else {
+             write!(out, "null")?;
+         }
++        let bio=a.biology();
++        write!(out,",\"sex\":\"{}\",\"pigment\":{},\"camouflage\":{},\"display\":{},\"signal\":{},\"receptive\":{},\"pairings\":{},\"courtship\":",a.taxon().sex(),bio.pigment,bio.contrast_reduction,bio.display,bio.signal,bio.receptive,bio.pairings)?;
++        if let Some(id)=bio.partner{write!(out,"{id}")?;}else{write!(out,"null")?;}
+         write!(out, ",\"center\":")?;
+         point(out, pose.body.origin * s)?;
+         write!(out, ",\"bodies\":[")?;
+@@ -144,7 +146,7 @@
+         let n = a.hunt().needs();
+         let v = a.vitality();
+         writeln!(out, "{:.3}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.3}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}",
+-            world.elapsed(), a.species().id(), v.health, n.hunger, n.energy, n.fatigue,
++            world.elapsed(), a.taxon().id(), v.health, n.hunger, n.energy, n.fatigue,
+             n.hydration, a.meals(), a.distance_mm(), v.death, world.insects().len(),
+             t.spawned, t.captures, t.escapes, t.consumed, t.carcasses, t.attempts, t.drinks, a.hunt().phase(),a.social_mode(),a.peer_meals(),t.encounters,t.evades,t.displays,t.peer_attacks,t.peer_jumps,t.peer_bites,t.peer_kills,t.peer_meals,id,a.hunt().routine(),a.cognition().places(world.tick()).count(),a.cognition().routine_entries[0],a.cognition().routine_entries[1],a.cognition().routine_entries[2],a.cognition().learning.hunt.attempts,a.cognition().learning.attack.attempts)?;
+     }
+@@ -154,7 +156,7 @@
+ fn main() -> Result<(), Box<dyn std::error::Error>> {
+     let mut args = env::args().skip(1);
+     let output = PathBuf::from(args.next().ok_or(
+-        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay|--live] [--encounter face|jump|wolf|corner] [--phidippus N] [--trochosa N]")?);
++        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay|--live] [--encounter face|jump|wolf|corner|courtship|ambush] [--phidippus N] [--trochosa N] [--community] [--maratus N] [--maratus-females N] [--misumena N]")?);
+     let seconds = args.next().ok_or("missing seconds")?.parse::<u64>()?;
+     if !(1..=3600).contains(&seconds) {
+         return Err("seconds must be 1–3600".into());
+@@ -166,6 +168,10 @@
+     let mut live = false;
+     while let Some(arg) = args.next() {
+         match arg.as_str() {
++            "--community"=>{config.maratus=1;config.misumena=1;configured=true;}
++            "--maratus"=>{config.maratus=args.next().ok_or("missing Maratus male count")?.parse()?;configured=true;}
++            "--maratus-females"=>{config.maratus_females=args.next().ok_or("missing Maratus female count")?.parse()?;configured=true;}
++            "--misumena"=>{config.misumena=args.next().ok_or("missing Misumena count")?.parse()?;configured=true;}
+             "--replay" => replay = true,
+             "--live" => live = true,
+             "--phidippus" => {
+@@ -182,6 +188,8 @@
+                     Some("jump") => Encounter::Jump,
+                     Some("wolf") => Encounter::Wolf,
+                     Some("corner") => Encounter::Corner,
++                    Some("courtship")=>Encounter::Courtship,
++                    Some("ambush")=>Encounter::Ambush,
+                     _ => return Err("unknown encounter fixture".into()),
+                 };
+                 configured = true;
+@@ -224,6 +232,8 @@
+         }
+         return live_loop(world, &root, &output);
+     }
++    let mut biology = BufWriter::new(File::create(output.join("biology.tsv"))?);
++    writeln!(biology,"seconds\tid\tspecies\tsex\tpigment\tcamouflage\tpartner\tdisplay\tsignal\treceptive\taccepted_ticks\tpairings")?;
+     let mut timeline = BufWriter::new(File::create(output.join("survival.tsv"))?);
+     writeln!(timeline, "seconds\tspecies\thealth\thunger\tenergy\tfatigue\thydration\tmeals\tdistance_mm\tdeath\tpopulation\tspawned\tcaptures\tescapes\tconsumed\tcarcasses\tattempts\tdrinks\tphase\tsocial\tpeer_meals_individual\tencounters\tevades\tdisplays\tpeer_attacks\tpeer_jumps\tpeer_bites\tpeer_kills\tpeer_meals\tid\troutine\tknown_cells\tgrooms\tinspections\tshelters\tlearned_hunts\tlearned_attacks")?;
+     let mut trace = if replay {
+@@ -233,6 +243,7 @@
+     };
+     let stride = if replay { 4 } else { 240 };
+     report(&mut timeline, &world)?;
++        biology_report(&mut biology,&world)?;
+     if let Some(out) = &mut trace {
+         frame(out, &world)?;
+     }
+@@ -243,9 +254,11 @@
+         }
+         if (offset * stride).is_multiple_of(240) {
+             report(&mut timeline, &world)?;
++        biology_report(&mut biology,&world)?;
+         }
+     }
+     timeline.flush()?;
++    biology.flush()?;
+     if let Some(out) = &mut trace {
+         out.flush()?;
+     }
+@@ -279,7 +292,7 @@
+             writeln!(
+                 memory,
+                 "{id}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{:.6}",
+-                a.species().id(),
++                a.taxon().id(),
+                 p.position.x,
+                 p.position.y,
+                 p.visits,
+@@ -298,7 +311,7 @@
+             writeln!(
+                 learning,
+                 "{id}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{skill}\t{}\t{}\t{:.6}",
+-                a.species().id(),
++                a.taxon().id(),
+                 t.boldness,
+                 t.curiosity,
+                 t.activity,
+@@ -395,3 +408,11 @@
+     world.save(&checkpoint)?;
+     Ok(())
+ }
++
++
++fn biology_report(out:&mut impl Write,world:&SharedLife)->std::io::Result<()> {
++    for (id,a) in world.animals().iter().enumerate(){let b=a.biology();
++        writeln!(out,"{:.3}\t{id}\t{}\t{}\t{:.6}\t{:.6}\t{:?}\t{:.6}\t{:.6}\t{}\t{}\t{}",world.elapsed(),a.taxon().id(),a.taxon().sex(),b.pigment,b.contrast_reduction,b.partner,b.display,b.signal,b.receptive,b.accepted_ticks,b.pairings)?;
++    }
++    Ok(())
++}
+diff --git a/crates/spider-bridge/src/lib.rs b/crates/spider-bridge/src/lib.rs
+--- a/crates/spider-bridge/src/lib.rs
++++ b/crates/spider-bridge/src/lib.rs
+@@ -9,6 +9,7 @@
+ pub mod brain_host;
+ pub mod capability_units;
+ pub mod cognition;
++pub mod biology;
+ pub mod compact;
+ pub mod continuous;
+ pub mod continuous_session;
+diff --git a/crates/spider-bridge/src/procedural_gait.rs b/crates/spider-bridge/src/procedural_gait.rs
+--- a/crates/spider-bridge/src/procedural_gait.rs
++++ b/crates/spider-bridge/src/procedural_gait.rs
+@@ -259,12 +259,41 @@
+ 
+ impl ProceduralGait {
+     pub fn load(root: &Path, species: Species) -> Result<Self, String> {
++        Self::load_taxon(root, crate::biology::Taxon::legacy(species))
++    }
++    pub(crate) fn load_taxon(root:&Path,taxon:crate::biology::Taxon)->Result<Self,String>{
++        use crate::biology::Taxon;
++        let species=taxon.controller();
+         let root = root.join("species");
+-        let file = format!("{}.ron", species.id());
++        let file = format!("{}.ron", taxon.rig_id());
+         let morphology = Morphology::load(&root.join("morphology").join(&file))?;
+         let model = RigModel::load(&root.join("rigs").join(&file))?;
+         let limits = AuditLimits::load(&root.join("biomechanics/generic.ron"))?;
+-        let rig = ResearchRig::build(&morphology, &model, REFERENCE_L, limits)?;
++        let rig = if taxon.novel() {
++            // Search only declared neutral-posture hypotheses. Anatomy and
++            // existing static clearances remain fixed; no generic fallback.
++            let mut accepted=None;
++            let mut last=String::new();
++            'poses: for angles in [
++                model.pairs.map(|p|p.azimuth_deg),
++                [43.0,75.0,105.0,140.0],
++                [35.0,70.0,110.0,150.0],
++                [40.0,78.0,112.0,146.0],
++                [48.0,82.0,116.0,155.0],
++            ] {
++                for extension in [0.74,0.70,0.78,0.81] {
++                    for root_x in [[0.75,0.25,-0.25,-0.75],[0.84,0.28,-0.28,-0.84],[0.90,0.30,-0.30,-0.90]] {
++                        let mut candidate=model.clone();
++                        for ((pair,angle),root) in candidate.pairs.iter_mut().zip(angles).zip(root_x) {pair.azimuth_deg=angle;pair.extension=extension;pair.root_x_fraction=root;}
++                        match ResearchRig::build(&morphology,&candidate,REFERENCE_L,limits) {
++                            Ok(r)=>{accepted=Some(r);break 'poses;}
++                            Err(e)=>last=e,
++                        }
++                    }
++                }
++            }
++            accepted.ok_or_else(||format!("{}: no admissible I6 neutral pose: {last}",taxon.rig_id()))?
++        } else { ResearchRig::build(&morphology, &model, REFERENCE_L, limits)? };
+         let group = rig
+             .legs
+             .iter()
+@@ -283,7 +312,13 @@
+             .iter()
+             .map(|leg| leg.home.len())
+             .fold(0.0, f64::max);
+-        let profile = species.profile();
++        let profile = match taxon {
++            Taxon::MaratusMale | Taxon::MaratusFemale => GaitProfile::new(
++                1.9*REFERENCE_L, 3.0, Vec2::new(30.0,14.0),0.64,7.0,Vec2::new(24.0,10.0),(9.0,13.0,0.58)),
++            Taxon::Misumena => GaitProfile::new(
++                1.25*REFERENCE_L,1.9,Vec2::new(27.0,27.0),0.67,6.0,Vec2::new(22.0,22.0),(7.0,9.0,1.0)),
++            _=>species.profile(),
++        };
+         Ok(Self {
+             diagonal_cadence_boost: if species == Species::Phidippus {
+                 0.4
+diff --git a/crates/spider-bridge/src/procedural_hunt.rs b/crates/spider-bridge/src/procedural_hunt.rs
+--- a/crates/spider-bridge/src/procedural_hunt.rs
++++ b/crates/spider-bridge/src/procedural_hunt.rs
+@@ -80,6 +80,7 @@
+ 
+ pub struct Hunt {
+     species: Species,
++    taxon: crate::biology::Taxon,
+     motor: ProceduralGait,
+     arena: Arena,
+     prey: Vec<Prey>,
+@@ -243,10 +244,14 @@
+ 
+ impl Hunt {
+     pub fn load(root: &Path, species: Species, kind: Kind) -> Result<Self, String> {
++        Self::load_taxon(root,crate::biology::Taxon::legacy(species),kind)
++    }
++    pub(crate) fn load_taxon(root:&Path,taxon:crate::biology::Taxon,kind:Kind)->Result<Self,String>{
++        let species=taxon.controller();
+         if species == Species::Latrodectus {
+             return Err("the active hunt lab supports Phidippus and Trochosa".into());
+         }
+-        let motor = ProceduralGait::load(root, species)?;
++        let motor = ProceduralGait::load_taxon(root, taxon)?;
+         let l = motor.rig().body_length_u;
+         let arena = Arena::new(
+             Rect::new(Vec2::new(-8.0 * l, -6.0 * l), Vec2::new(12.0 * l, 6.0 * l))?,
+@@ -258,8 +263,10 @@
+         )?;
+         let position = arena.interests()[0];
+         let prey = vec![Prey::new(kind, position, Vec2::new(1.0, 0.12), l)];
++        let mut perception=Perception::new(procedural_senses::profile(species),l)?;
++        taxon.tune_senses(&mut perception);
+         Ok(Self {
+-            species,
++            species,taxon,
+             frame: motor.frame().clone(),
+             motor,
+             arena,
+@@ -269,7 +276,7 @@
+             phase_time: 0.0,
+             tick: 0,
+             leap: None,
+-            perception: Perception::new(procedural_senses::profile(species), l)?,
++            perception,
+             physiology: Physiology::new(procedural_senses::profile(species), None)?,
+             brain: Brain::new(procedural_senses::profile(species), Experience::default()),
+             inspected_prey: false,
+@@ -503,7 +510,7 @@
+     fn leap_duration(&self, distance: f64) -> Option<f64> {
+         let units = &self.motor.rig().units;
+         let gravity = units.mm_to_u(9806.65).ok()?;
+-        let limit = units.mm_to_u(970.0).ok()?;
++        let limit = units.mm_to_u(if self.taxon.maratus(){480.0}else{970.0}).ok()?;
+         if !distance.is_finite() || distance <= 0.0 {
+             return None;
+         }
+@@ -526,7 +533,7 @@
+             let duration = self.leap_duration(offset.len())?;
+             offset = target.position + velocity * (0.100 + duration) - from - mouth;
+         }
+-        (offset.len() <= 2.5 * l
++        (offset.len() <= if self.taxon.maratus(){2.0*l}else{2.5*l}
+             && self.leap_duration(offset.len()).is_some()
+             && self
+                 .arena
+@@ -563,11 +570,8 @@
+             .choose(Opportunity::Prey(class), self.needs(), cue.confidence);
+         self.brain.begin();
+         self.events.extend(self.prey[0].detect());
+-        self.enter(if self.species == Species::Phidippus {
+-            HuntPhase::Orient
+-        } else {
+-            HuntPhase::Pursue
+-        });
++        self.enter(if self.taxon==crate::biology::Taxon::Misumena {HuntPhase::Stalk}
++        else if self.species == Species::Phidippus { HuntPhase::Orient } else {HuntPhase::Pursue});
+     }
+ 
+     fn start_search(&mut self, hunter: Vec2, l: f64) {
+@@ -843,11 +847,12 @@
+         let l = rig.body_length_u;
+         // If a two-leg reach conflicts with anatomy, try either leg singly.
+         // All nonparticipating feet remain on their actual support points.
+-        for mask in [3_u8, 1, 2] {
++        for (pair,mask) in [(0,3_u8),(0,1),(0,2),(1,3),(1,1),(1,2)] {
++            if pair==1 && self.taxon!=crate::biology::Taxon::Misumena{continue;}
+             let mut pose = base.clone();
+             for (leg, model) in pose.legs.iter_mut().zip(&rig.legs) {
+                 let bit = if model.home.y < 0.0 { 1 } else { 2 };
+-                if model.pair != 0 || mask & bit == 0 {
++                if model.pair != pair || mask & bit == 0 {
+                     continue;
+                 }
+                 let target = if let Some(at) = contact {
+@@ -875,7 +880,7 @@
+             };
+             let touched = contact.is_some_and(|at| {
+                 checked.legs.iter().zip(&rig.legs).any(|(leg, model)| {
+-                    model.pair == 0
++                    model.pair == pair
+                         && !leg.stance
+                         && leg
+                             .geometry
+@@ -883,6 +888,7 @@
+                             .is_ok_and(|g| g.joints[7].dist(at) <= 0.035 * l)
+                 })
+             });
++            if self.taxon==crate::biology::Taxon::Misumena && contact.is_some() && !touched {continue;}
+             self.frame = checked;
+             return touched;
+         }
+@@ -1069,6 +1075,7 @@
+     }
+ 
+     pub(crate) fn hunt_motivation(&self, cue: Evidence) -> bool {
++        if self.taxon.maratus() && matches!(cue.class,Some(PreyClass::Cricket|PreyClass::Caterpillar)){return false;}
+         let n = self.needs();
+         let hunt = n.hunger * (0.5 + 0.5 * cue.confidence) * (0.5 + 0.5 * n.energy) - 0.35 * n.fear;
+         let rest = 0.65 * n.fatigue + 0.35 * (1.0 - n.energy);
+@@ -1372,6 +1379,8 @@
+             }
+         } else if self.maintenance(now, hunter, l)? {
+             // The routine already executed one checked motor tick.
++        } else if self.taxon==crate::biology::Taxon::Misumena && n.hunger>0.30 {
++            self.ambush_idle(now,dt,hunter,l)?;
+         } else if explore > rest.max(0.22) {
+             let shared = self.shared.as_mut().ok_or("missing shared exploration")?;
+             shared.routine = Routine::None;
+@@ -1559,6 +1568,11 @@
+         }
+         let halted = GroundCommand::default();
+         let live = self.perception.live(0);
++        if self.taxon.maratus() && matches!(self.phase,HuntPhase::Orient|HuntPhase::Approach)
++            && live.is_some_and(|e|matches!(e.class,Some(PreyClass::Cricket|PreyClass::Caterpillar))) {
++            self.brain.finish(false,0.0);self.prey_age=14.0;self.enter(HuntPhase::Observe);
++            return self.idle_in_habitat(self.tick as f64*dt,dt,hunter,l);
++        }
+         if let Some(estimate) = live {
+             self.last_sighting = Some(estimate);
+             if let Some(class) = estimate.class {
+@@ -1606,7 +1620,7 @@
+                 self.enter(HuntPhase::Observe);
+             }
+         }
+-        let reach = 0.32 * l;
++        let reach = if self.taxon==crate::biology::Taxon::Misumena {0.49*l}else{0.32*l};
+         if self.physiology.needs_rest()
+             && matches!(
+                 self.phase,
+@@ -1716,6 +1730,15 @@
+                     self.enter(HuntPhase::Stalk);
+                 }
+             }
++            HuntPhase::Stalk if self.taxon==crate::biology::Taxon::Misumena => {
++                self.drive(observed,0.0,0.0)?;
++                let facing=Vec2::from_angle(self.frame.body.yaw).dot((observed-hunter).normalized_or_zero())>0.55;
++                if distance>1.6*l || self.phase_time>3.0 {
++                    self.brain.finish(false,0.0);self.prey_age=14.0;self.enter(HuntPhase::Observe);
++                }else if facing && self.settled() && self.physiology.can_strike() && live.is_some_and(|e|e.height.is_some_and(|z|z<0.18*l)) && distance<1.00*l {
++                    self.events.extend(self.prey[0].attack());self.enter(HuntPhase::Lunge);
++                }
++            }
+             HuntPhase::Stalk => {
+                 let (lead, stand_off, trigger) = if self.selected() == Some(Strategy::CloseLunge) {
+                     (0.025, 0.77, 1.05)
+@@ -1768,7 +1791,22 @@
+                     self.enter(HuntPhase::Land);
+                 }
+                 let grasp = self.grasp();
+-                self.events.extend(self.prey[0].contact(grasp, reach));
++                if !self.taxon.maratus() || self.prey[0].radius()<=0.24*l {self.events.extend(self.prey[0].contact(grasp, reach));}
++            }
++            HuntPhase::Lunge if self.taxon==crate::biology::Taxon::Misumena => {
++                self.ground(halted)?;
++                let prey=&self.prey[0];let point=prey.position;
++                let dir=(point.xy()-self.frame.body.origin.xy()).normalized_or_zero();
++                let front=Vec2::from_angle(self.frame.body.yaw);
++                // Only close, forward physical contact may use true prey pose.
++                if front.dot(dir)>0.38 && point.xy().dist(self.frame.body.origin.xy())<1.2*l && point.z<0.25*l {
++                    let at=Vec3::from_xy(point.xy()-dir*prey.radius()*0.6,point.z+0.025*l);
++                    let level=(self.phase_time/0.065).clamp(0.0,1.0);
++                    if self.social_posture(level,Some(at)) {
++                        self.events.extend(self.prey[0].contact(at,0.035*l));
++                    }
++                }
++                if self.prey[0].state==PreyState::Held || self.phase_time>0.27 {self.enter(HuntPhase::Recover);}
+             }
+             HuntPhase::Lunge => {
+                 let arena = &self.arena;
+@@ -1944,3 +1982,84 @@
+         assert!(reacquired.success);
+     }
+ }
++
++impl Hunt {
++    pub fn taxon(&self) -> crate::biology::Taxon { self.taxon }
++
++    // Flower positions are the last four exploration landmarks in an I6
++    // habitat. Travel is lateral-capable, but waiting is real stationary time.
++    fn ambush_idle(&mut self, now:f64, dt:f64, hunter:Vec2, l:f64)->Result<(),String> {
++        let count=self.arena.interests().len();
++        let start=count.saturating_sub(4);
++        let s=self.shared.as_mut().ok_or("missing ambush context")?;
++        s.routine=crate::cognition::Routine::None;
++        s.rest_goal=None;
++        if let Some(id)=s.goal {
++            if id<start || id>=count || self.travel_time>44.0 {
++                if id<count {s.visits[id]=now;}
++                s.goal=None;self.travel_time=0.0;
++            }
++        }
++        if s.goal.is_none(){
++            let margin=self.motor.rig().r_max;
++            s.goal=(start..count).filter(|&i|self.arena.waypoint(hunter,self.arena.interests()[i],margin).is_some())
++                .max_by(|&i,&j|{
++                    let score=|k:usize|s.preferences[k]+((now-s.visits[k])/35.0).min(2.0)-0.17*hunter.dist(self.arena.interests()[k])/l;
++                    score(i).total_cmp(&score(j))
++                });
++            self.travel_time=0.0;
++        }
++        self.travel_time+=dt;
++        if let Some(id)=s.goal {
++            let goal=self.arena.interests()[id];
++            if hunter.dist(goal)<0.38*l {
++                self.phase=HuntPhase::Observe;
++                self.perception.remember_place(LandmarkKind::Interest,id,goal);
++                let yaw_rate=if self.travel_time.rem_euclid(6.0)<0.9 {0.48} else {0.0};
++                self.ground(GroundCommand{velocity:Vec2::ZERO,yaw_rate})?;
++            } else {
++                self.phase=HuntPhase::Explore;
++                let waypoint=self.arena.waypoint(hunter,goal,self.motor.rig().r_max).unwrap_or(hunter);
++                let delta=waypoint-hunter;
++                // Laterigrade approach: body orientation independent of travel.
++                self.ground(GroundCommand{velocity:delta.normalized_or_zero()*self.motor.profile().max_speed*0.32*(delta.len()/(0.6*l)).min(1.0),yaw_rate:0.0})?;
++            }
++        } else { self.phase=HuntPhase::Observe; self.ground(GroundCommand::default())?; }
++        Ok(())
++    }
++
++    // Checked third-pair courtship display. No foot teleports in the motor's
++    // stance state; the expressive pose is solved separately like grooming.
++    pub(crate) fn courtship_tick(&mut self, command:GroundCommand, wave:f64)->Result<bool,String> {
++        self.social_tick(command,false,None,None,false)?;
++        if self.taxon!=crate::biology::Taxon::MaratusMale || wave<=0.0 || !self.settled(){return Ok(false);}
++        let rig=self.motor.rig();let l=rig.body_length_u;
++        let base=self.frame.clone();let body=base.body;
++        for level in [1.0,0.7,0.4] {
++            let mut pose=base.clone();
++            for (leg,model) in pose.legs.iter_mut().zip(&rig.legs) {
++                if model.pair!=2{continue;}
++                let outward=(model.home-model.root.xy()).rotate(body.yaw).normalized_or_zero();
++                leg.target=leg.target+Vec3::from_xy(outward*(-0.18*l*level*wave),0.35*l*level*wave);
++                leg.stance=false;
++            }
++            let feet=pose.legs.iter().filter(|p|p.stance).map(|p|p.target.xy()).collect::<Vec<_>>();
++            let hull=spider_core::geometry::convex_hull(&feet);
++            if !spider_core::geometry::point_in_convex_polygon(body.origin.xy()+rig.com.rotate(body.yaw),&hull,1e-8){continue;}
++            if let Ok(mut checked)=self.solve_posture(pose){
++                // Abdomen angle is an expressive channel; the fan itself is
++                // not a new collision body until the final anatomical renderer.
++                checked.body.abdomen_pitch=0.65*wave*level;
++                self.frame=checked;
++                return Ok(true);
++            }
++        }
++        Ok(false)
++    }
++
++    pub(crate) fn pigment_cost(&mut self,delta:f64)->Result<(),String>{
++        // Extra physiological work only for actual pigment synthesis/removal.
++        if delta>0.0 {self.physiology.advance(delta*1.5,0.2,false)?;}
++        Ok(())
++    }
++}
+diff --git a/crates/spider-bridge/src/shared_life.rs b/crates/spider-bridge/src/shared_life.rs
+--- a/crates/spider-bridge/src/shared_life.rs
++++ b/crates/spider-bridge/src/shared_life.rs
+@@ -8,6 +8,7 @@
+     procedural_senses,
+     social::{self, Assessment, Channel, Cue, Mode},
+ };
++use crate::biology::{BioState,Taxon};
+ use serde::{Deserialize, Serialize};
+ use spider_brain::senses::{GroundPulse, Observer, Perception, Visual};
+ use spider_core::{rng::Pcg32, vec3::Vec3, Vec2};
+@@ -37,9 +38,11 @@
+     Jump,
+     Wolf,
+     Corner,
+-}
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++    Courtship,
++    Ambush,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct Config {
+     pub seed: u64,
+     pub prey: bool,
+@@ -51,6 +54,12 @@
+     pub phidippus: u8,
+     #[serde(default = "one")]
+     pub trochosa: u8,
++    #[serde(default,skip_serializing_if="zero")]
++    pub maratus:u8,
++    #[serde(default,skip_serializing_if="zero")]
++    pub maratus_females:u8,
++    #[serde(default,skip_serializing_if="zero")]
++    pub misumena:u8,
+ }
+ 
+ impl Default for Config {
+@@ -62,7 +71,7 @@
+             prey_spacing: 1,
+             encounter: Encounter::Normal,
+             phidippus: 1,
+-            trochosa: 1,
++            trochosa:1,maratus:0,maratus_females:0,misumena:0,
+         }
+     }
+ }
+@@ -84,6 +93,7 @@
+ 
+ pub struct Animal {
+     species: Species,
++    bio:BioState,
+     hunt: Hunt,
+     mm_per_u: f64,
+     sense: Perception,
+@@ -100,6 +110,9 @@
+ }
+ 
+ impl Animal {
++    /// Legacy controller family, kept for regression APIs. Use taxon for biological identity.
++    pub fn taxon(&self)->Taxon{self.hunt.taxon()}
++    pub fn biology(&self)->BioState{self.bio}
+     pub fn species(&self) -> Species {
+         self.species
+     }
+@@ -193,6 +206,8 @@
+ #[derive(serde::Serialize, serde::Deserialize)]
+ struct AnimalSnapshot {
+     species: Species,
++    #[serde(default,skip_serializing_if="BioState::is_default")]
++    bio:BioState,
+     hunt: crate::procedural_hunt::HuntSnapshot,
+     mm_per_u: f64,
+     sense: Perception,
+@@ -212,6 +227,7 @@
+     fn snapshot(&self) -> AnimalSnapshot {
+         AnimalSnapshot {
+             species: self.species,
++            bio:self.bio,
+             hunt: self.hunt.snapshot(),
+             mm_per_u: self.mm_per_u,
+             sense: self.sense.clone(),
+@@ -239,6 +255,7 @@
+             return Err("invalid snapshot animal identity or vitality".into());
+         }
+         self.hunt.restore_snapshot(state.hunt)?;
++        self.bio=state.bio;
+         self.sense = state.sense;
+         self.target = state.target;
+         self.cooldown = state.cooldown;
+@@ -302,11 +319,27 @@
+     totals: Totals,
+ }
+ 
+-fn bounds() -> Result<Rect, String> {
+-    Rect::new(
+-        Vec2::new(-WIDTH_MM / 2.0, -HEIGHT_MM / 2.0),
+-        Vec2::new(WIDTH_MM / 2.0, HEIGHT_MM / 2.0),
+-    )
++fn zero(x:&u8)->bool{*x==0}
++impl Config {
++    pub fn expanded(self)->bool{self.maratus>0||self.maratus_females>0||self.misumena>0}
++    pub fn dimensions(self)->(f64,f64){if self.expanded(){(250.0,175.0)}else{(WIDTH_MM,HEIGHT_MM)}}
++    fn population_cap(self)->usize{if self.expanded(){28}else{POPULATION_CAP}}
++    fn start_population(self)->usize{if self.expanded(){15}else{START_POPULATION}}
++}
++impl std::fmt::Debug for Config {
++    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
++        let mut d=f.debug_struct("Config");
++        d.field("seed",&self.seed).field("prey",&self.prey).field("water",&self.water).field("prey_spacing",&self.prey_spacing).field("encounter",&self.encounter).field("phidippus",&self.phidippus).field("trochosa",&self.trochosa);
++        if self.expanded(){d.field("maratus",&self.maratus).field("maratus_females",&self.maratus_females).field("misumena",&self.misumena);}
++        d.finish()
++    }
++}
++fn flower_patches()->[crate::biology::Patch;4]{
++    use crate::biology::Patch;
++    [Patch{center:Vec2::new(-75.0,-36.0),radius:12.0,yellow:0.0},Patch{center:Vec2::new(68.0,-36.0),radius:12.0,yellow:1.0},Patch{center:Vec2::new(-65.0,43.0),radius:12.0,yellow:1.0},Patch{center:Vec2::new(67.0,44.0),radius:12.0,yellow:0.0}]
++}
++fn bounds(config:Config) -> Result<Rect, String> {
++    let (w,h)=config.dimensions();Rect::new(Vec2::new(-w/2.0,-h/2.0),Vec2::new(w/2.0,h/2.0))
+ }
+ 
+ fn scaled_rect(rect: Rect, factor: f64) -> Result<Rect, String> {
+@@ -336,26 +369,27 @@
+         if !(1..=6).contains(&config.prey_spacing) {
+             return Err("prey spacing must be 1–6".into());
+         }
+-        let population = usize::from(config.phidippus) + usize::from(config.trochosa);
++        let population = [config.phidippus,config.trochosa,config.maratus,config.maratus_females,config.misumena].into_iter().map(usize::from).sum::<usize>();
+         if !(1..=MAX_ANIMALS).contains(&population)
+             || (config.encounter != Encounter::Normal
+-                && (config.phidippus != 1 || config.trochosa != 1))
++                && match config.encounter { Encounter::Normal=>false, Encounter::Courtship=>config.maratus!=1||config.maratus_females!=1||population!=2, Encounter::Ambush=>config.misumena!=1||population!=1, _=>config.phidippus!=1||config.trochosa!=1||config.expanded() })
+         {
+             return Err(
+                 "shared population must be 1–8; encounter fixtures require one of each species"
+                     .into(),
+             );
+         }
+-        let base = bounds()?;
++        let base = bounds(config)?;
+         let obstacles = vec![Rect::new(Vec2::new(13.0, -52.0), Vec2::new(27.0, -38.0))?];
+         let empty = Arena::new(base, obstacles.clone(), Vec::new())?;
+         let water = config.water.then_some(Vec2::new(0.0, 12.0));
+         let mut terrain_rng = Pcg32::new(config.seed, 0x5445_5252);
+         let mut points = Vec::new();
++        let expansion=if config.expanded(){1.25}else{1.0};
+         for _ in 0..200 {
+             let p = Vec2::new(
+-                terrain_rng.range(-67.0, 67.0),
+-                terrain_rng.range(-43.0, 43.0),
++                terrain_rng.range(-67.0*expansion, 67.0*expansion),
++                terrain_rng.range(-43.0*expansion, 43.0*expansion),
+             );
+             if empty.clear(p, p, 20.0) && points.iter().all(|&q: &Vec2| p.dist(q) > 12.0) {
+                 points.push(p);
+@@ -367,25 +401,30 @@
+         if points.len() < 4 {
+             return Err("too few exploration locations".into());
+         }
++        if config.expanded(){points.extend(flower_patches().iter().map(|p|p.center));}
+         let arena = Arena::new(base, obstacles.clone(), points.clone())?;
+         let mut animals: Vec<Animal> = Vec::new();
+         // Stable IDs are slots; dead/consumed spiders are never removed or reused.
+         let mut species_list = Vec::with_capacity(population);
+         for round in 0..config.phidippus.max(config.trochosa) {
+             if round < config.phidippus {
+-                species_list.push(Species::Phidippus);
++                species_list.push(Taxon::Phidippus);
+             }
+             if round < config.trochosa {
+-                species_list.push(Species::Trochosa);
+-            }
+-        }
+-        for (id, species) in species_list.into_iter().enumerate() {
++                species_list.push(Taxon::Trochosa);
++            }
++        }
++        species_list.extend(std::iter::repeat_n(Taxon::MaratusMale,usize::from(config.maratus)));
++        species_list.extend(std::iter::repeat_n(Taxon::MaratusFemale,usize::from(config.maratus_females)));
++        species_list.extend(std::iter::repeat_n(Taxon::Misumena,usize::from(config.misumena)));
++        for (id,taxon) in species_list.into_iter().enumerate() {
++            let species=taxon.controller();
+             let origin = if species == Species::Phidippus {
+                 Vec2::new(-44.0, -13.0)
+             } else {
+                 Vec2::new(44.0, 22.0)
+             };
+-            let hunt = Hunt::load(root, species, Kind::Ant)?;
++            let hunt = Hunt::load_taxon(root, taxon, Kind::Ant)?;
+             let mm_per_u = hunt.motor().rig().units.mm_to_u(1.0)?.recip();
+             let factor = mm_per_u.recip();
+             let first = species == Species::Phidippus;
+@@ -431,6 +470,11 @@
+                         0.64,
+                     )
+                 }
++                Encounter::Courtship => {
++                    if taxon==Taxon::MaratusMale {(Vec2::new(-5.0,0.0),0.0,0.42)}
++                    else {(animals[0].center()+Vec2::new(animals[0].body_radius_mm()+radius+3.6,0.0),std::f64::consts::PI,0.42)}
++                },
++                Encounter::Ambush => (flower_patches()[0].center,0.0,0.83),
+                 Encounter::Face => (
+                     Vec2::new(if first { -12.0 } else { 12.0 }, 0.0),
+                     if first { 0.0 } else { std::f64::consts::PI },
+@@ -484,11 +528,13 @@
+                 Personality::default()
+             };
+             let body_mm = hunt.motor().rig().body_length_u * mm_per_u;
+-            animals.push(Animal {
++            let mut sense=Perception::new(procedural_senses::profile(species),body_mm)?;
++            taxon.tune_senses(&mut sense);
++            animals.push(Animal { bio:BioState::default(),
+                 species,
+                 hunt,
+                 mm_per_u,
+-                sense: Perception::new(procedural_senses::profile(species), body_mm)?,
++                sense,
+                 target: None,
+                 cooldown: None,
+                 vitality: Vitality {
+@@ -517,9 +563,14 @@
+             totals: Totals::default(),
+         };
+         if config.prey {
+-            for _ in 0..START_POPULATION {
++            for _ in 0..config.start_population() {
+                 world.spawn()?;
+             }
++        }
++        if config.encounter==Encounter::Ambush {
++            let a=&world.animals[0];
++            let point=a.center()+Vec2::new(1.35*a.body_mm(),0.0);
++            world.introduce_insect(Kind::Caterpillar,point,std::f64::consts::PI)?;
+         }
+         world.validate()?;
+         Ok(world)
+@@ -554,17 +605,15 @@
+     }
+ 
+     fn spawn(&mut self) -> Result<(), String> {
+-        if self.insects.len() >= POPULATION_CAP {
++        if self.insects.len() >= self.config.population_cap() {
+             return Ok(());
+         }
+         let kind = Kind::ALL[(self.rng.next_u32() as usize) % Kind::ALL.len()];
+         let (radius, _) = profile(kind);
+         for _ in 0..40 {
+             let p = Vec2::new(
+-                self.rng
+-                    .range(-WIDTH_MM / 2.0 + radius, WIDTH_MM / 2.0 - radius),
+-                self.rng
+-                    .range(-HEIGHT_MM / 2.0 + radius, HEIGHT_MM / 2.0 - radius),
++                self.rng.range(-self.config.dimensions().0/2.0+radius,self.config.dimensions().0/2.0-radius),
++                self.rng.range(-self.config.dimensions().1/2.0+radius,self.config.dimensions().1/2.0-radius),
+             );
+             if !self.arena.clear(p, p, radius)
+                 || self
+@@ -607,15 +656,21 @@
+             }
+             if self.tick >= insect.turn_at {
+                 let angle = self.rng.range(-1.15, 1.15);
+-                insect
+-                    .prey
+-                    .redirect(Vec2::from_angle(insect.prey.heading() + angle));
++                let mut direction=Vec2::from_angle(insect.prey.heading()+angle);
++                if self.config.expanded() && insect.prey.kind==Kind::Fly {
++                    let pos=insect.prey.position.xy();
++                    if let Some(p)=flower_patches().into_iter().filter(|p|p.center.dist(pos)<38.0).min_by(|a,b|a.center.dist(pos).total_cmp(&b.center.dist(pos))) {
++                        direction=(direction+(p.center-pos).normalized_or_zero()*0.42).normalized_or_zero();
++                    }
++                }
++                insect.prey.redirect(direction);
+                 insect.turn_at = self.tick + (self.rng.range(0.6, 3.2) / DT).ceil() as u64;
+             }
+             let p = insect.prey.position.xy();
+             let hunter = animals
+                 .iter()
+                 .filter(|a| a.vitality.death.is_none())
++                .filter(|a| insect.prey.kind!=Kind::Ant || a.taxon()!=Taxon::Misumena || p.dist(a.center())<insect.prey.radius()*12.0*(1.0-a.bio.contrast_reduction))
+                 .map(Animal::center)
+                 .min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)))
+                 .unwrap_or(Vec2::new(1e6, 1e6));
+@@ -684,7 +739,7 @@
+             })
+             .filter_map(|(slot, i)| {
+                 let cue = a.sense.live(i.id)?;
+-                if !a.hunt.hunt_motivation(cue) {
++                if !a.hunt.hunt_motivation(cue) || (a.taxon()==Taxon::Misumena && cue.position.dist(a.center())>1.42*a.body_mm()) {
+                     return None;
+                 }
+                 // Rank only the sensed estimate, never the true unseen pose.
+@@ -750,13 +805,12 @@
+         let distance = delta.len();
+         let heading = Vec2::from_angle(a.hunt.frame().body.yaw);
+         let bearing = heading.cross(delta).atan2(heading.dot(delta)).abs();
+-        let (range, half_angle, detail) = match a.species {
++        let (range,half_angle,detail)=if a.taxon()==Taxon::Misumena {(2.5,110.0_f64,1.6)} else {match a.species {
+             Species::Phidippus => (5.5, 150.0_f64, 3.4),
+             Species::Trochosa => (4.8, 112.0_f64, 2.6),
+             _ => (1.4, 91.0_f64, 0.75),
+-        };
+-        let visible = distance <= range * l
+-            && bearing <= half_angle.to_radians()
++        }};
++        let visible = distance <= range * l * (1.0-b.bio.contrast_reduction) && bearing <= half_angle.to_radians()
+             && self.arena.clear(a.center(), b.center(), 0.0);
+         let airborne = matches!(b.hunt.phase(), HuntPhase::Flight) || b.hunt.social_airborne();
+         let speed = b.hunt.motor().actual().velocity.len() * b.mm_per_u;
+@@ -920,7 +974,7 @@
+             .filter_map(|(peer, cue)| {
+                 let c = (*cue)?;
+                 let b = &self.animals[peer];
+-                if peer == index || b.carcass_consumed {
++                if peer == index || b.carcass_consumed || a.bio.partner==Some(peer) {
+                     return None;
+                 }
+                 let gap = (a.center().dist(c.position) - a.body_radius_mm() - b.body_radius_mm())
+@@ -943,6 +997,7 @@
+     /// other actor's newly selected intention until the next world tick.
+     fn social_plan(&mut self) -> Result<(), String> {
+         self.refresh_peers();
++        self.courtship_plan();
+         let count = self.animals.len();
+         let mut planned = Vec::with_capacity(count);
+         for index in 0..count {
+@@ -1033,6 +1088,7 @@
+                     threatened,
+                     escape_available: escape.is_some(),
+                 });
++                if a.taxon()==Taxon::Misumena && matches!(mode,Mode::Ambush|Mode::Stalk) && gap_bl>0.35 {mode=Mode::None;}
+                 if b.vitality.death.is_some() {
+                     mode = if gap_bl < 0.72 {
+                         if escape.is_some() {
+@@ -1251,7 +1307,7 @@
+             Mode::Evade => {
+                 if let Some(goal) = a.social.goal {
+                     let dir = (goal - from).normalized_or_zero();
+-                    if a.species == Species::Trochosa {
++                    if a.species == Species::Trochosa && a.taxon()!=Taxon::Misumena {
+                         facing = dir;
+                         burst = true;
+                     }
+@@ -1287,7 +1343,7 @@
+                 }
+                 let remaining = (distance - gap - 0.25).max(0.0);
+                 let forward = Vec2::from_angle(body.yaw).dot(facing);
+-                let speed = if a.species == Species::Phidippus {
++                let speed = if a.taxon()==Taxon::Misumena {0.0} else if a.species == Species::Phidippus {
+                     if mode == Mode::Stalk && since % 84 >= 64 {
+                         0.0
+                     } else {
+@@ -1449,7 +1505,7 @@
+         self.sample(index)?;
+         let social = self.animals[index].social.mode != Mode::None
+             || self.animals[index].hunt.social_airborne();
+-        if !social && (self.tick == 1 || self.tick.is_multiple_of(DECISION_TICKS)) {
++        if !social && self.animals[index].bio.partner.is_none() && (self.tick == 1 || self.tick.is_multiple_of(DECISION_TICKS)) {
+             self.acquire(index);
+         }
+         let scale = self.animals[index].mm_per_u;
+@@ -1476,6 +1532,8 @@
+             })
+             .collect();
+         self.animals[index].hunt.shared_peers(peers);
++        if social { if let Some(peer)=self.animals[index].bio.partner {self.animals[index].bio.clear_courtship(self.tick);self.animals[peer].bio.clear_courtship(self.tick);} }
++        else if self.animals[index].bio.partner.is_some(){return self.courtship_motion(index);}
+         if self.tick == 1 || self.tick.is_multiple_of(DECISION_TICKS) {
+             let a = &mut self.animals[index];
+             let at = a.center();
+@@ -1488,8 +1546,11 @@
+                 .interests()
+                 .iter()
+                 .map(|&p| {
++                    let substrate=if a.taxon()==Taxon::Misumena {
++                        flower_patches().iter().find(|patch|patch.contains(p)).map_or(0.0,|patch|0.45*(1.0-(a.bio.pigment-patch.yellow).abs()))
++                    }else{0.0};
+                     a.cognition.preference(p, self.tick, n.hunger)
+-                        - 0.45 * a.cognition.risk(at.lerp(p, 0.5), self.tick)
++                        - 0.45 * a.cognition.risk(at.lerp(p, 0.5), self.tick)+substrate
+                 })
+                 .collect();
+             let shelter = a
+@@ -1606,10 +1667,11 @@
+             return Err("shared world numerical tick horizon reached".into());
+         }
+         self.tick += 1;
+-        let interval = 12 * TICKS_PER_SECOND * u64::from(self.config.prey_spacing);
++        let interval = (if self.config.expanded(){8}else{12}) * TICKS_PER_SECOND * u64::from(self.config.prey_spacing);
+         if self.config.prey && self.tick.is_multiple_of(interval) {
+             self.spawn()?;
+         }
++        self.update_pigment()?;
+         self.move_insects();
+         self.social_plan()?;
+         // Rotate arbitration priority each tick; independent of call batching.
+@@ -1641,7 +1703,7 @@
+ 
+     /// World invariants; a failed skill/geometry is never converted to food.
+     pub fn validate(&self) -> Result<(), String> {
+-        if self.insects.len() > POPULATION_CAP
++        if self.insects.len() > self.config.population_cap()
+             || self.totals.spawned
+                 != self.insects.len() as u64 + self.totals.consumed + self.totals.carcasses
+         {
+@@ -1663,6 +1725,7 @@
+             return Err("invalid social conservation".into());
+         }
+         for (index, a) in self.animals.iter().enumerate() {
++            if !a.bio.valid(self.animals.len(),index,self.tick) || a.bio.partner.is_some_and(|p|self.animals[p].bio.partner!=Some(index)){return Err("invalid biological state or partner".into());}
+             if a.peer_cues.len() != self.animals.len()
+                 || a.social
+                     .peer
+@@ -1807,7 +1870,7 @@
+         heading: f64,
+     ) -> Result<u64, String> {
+         let (radius, _) = profile(kind);
+-        if self.insects.len() >= POPULATION_CAP {
++        if self.insects.len() >= self.config.population_cap() {
+             return Err("insect population cap reached".into());
+         }
+         if !position.is_finite()
+@@ -1929,7 +1992,7 @@
+             || !state.water_ready.is_finite()
+             || state.water_ready < 0.0
+             || state.next_id == 0
+-            || state.insects.len() > POPULATION_CAP
++            || state.insects.len() > save.config.population_cap()
+         {
+             return Err("invalid snapshot world state".into());
+         }
+@@ -2032,3 +2095,111 @@
+         );
+     }
+ }
++
++impl SharedLife {
++    pub fn dimensions(&self)->(f64,f64){self.config.dimensions()}
++    pub fn patches(&self)->Vec<crate::biology::Patch>{
++        if !self.config.expanded(){return Vec::new();}
++        flower_patches().to_vec()
++    }
++    fn update_pigment(&mut self)->Result<(),String>{
++        if !self.config.expanded(){return Ok(());}
++        let patches=flower_patches();
++        for a in &mut self.animals {
++            if a.taxon()!=Taxon::Misumena || a.vitality.death.is_some(){continue;}
++            let background=patches.iter().find(|p|p.contains(a.center())).map(|p|p.yellow);
++            let old=a.bio.pigment;
++            if let Some(target)=background {a.bio.pigment=crate::biology::pigment_step(old,target,DT);}
++            let motion=a.hunt.motor().actual().velocity.len()/a.hunt.motor().rig().body_length_u;
++            a.bio.contrast_reduction=1.0-crate::biology::visibility(a.bio.pigment,background,motion);
++            a.hunt.pigment_cost((a.bio.pigment-old).abs())?;
++        }
++        Ok(())
++    }
++    fn courtship_plan(&mut self){
++        if self.config.maratus==0 || self.config.maratus_females==0{return;}
++        if self.tick!=1 && !self.tick.is_multiple_of(DECISION_TICKS){return;}
++        let count=self.animals.len();
++        // Existing pairs survive only while both animals have the motivation
++        // and neither has a threatening third-party cue/active hunt.
++        let eligible=|a:&Animal| {
++            let n=a.hunt.needs();
++            a.vitality.death.is_none() && a.social.mode==Mode::None && a.target.is_none()
++            && a.hunt.social_available() && !a.hunt.social_airborne()
++            && n.hunger<0.79 && n.hydration>0.42 && n.energy>0.40 && n.fear<0.38
++        };
++        for i in 0..count {
++            let Some(j)=self.animals[i].bio.partner else{continue;};
++            let a=&self.animals[i];let b=&self.animals[j];
++            let close=a.center().dist(b.center())<5.0*a.body_mm().max(b.body_mm());
++            let other_threat=a.peer_cues.iter().enumerate().any(|(k,c)| k!=j && k!=i && c.is_some_and(|c|c.position.dist(a.center())<2.0*a.body_mm()+self.animals[k].body_radius_mm()));
++            if !eligible(a)||!eligible(b)||!close||other_threat||self.tick-a.bio.since>240*45 {
++                self.animals[i].bio.clear_courtship(self.tick);
++                self.animals[j].bio.clear_courtship(self.tick);
++            }
++        }
++        for i in 0..count {
++            let a=&self.animals[i];
++            if a.taxon()!=Taxon::MaratusMale || a.bio.partner.is_some()||self.tick<a.bio.cooldown||!eligible(a){continue;}
++            let candidate=(0..count).filter(|&j|{
++                let b=&self.animals[j];
++                b.taxon()==Taxon::MaratusFemale && b.bio.partner.is_none() && self.tick>=b.bio.cooldown && eligible(b)
++                && a.peer_cues[j].is_some_and(|c|c.channel==Channel::Visual && self.tick.saturating_sub(c.seen)<=VISUAL_TICKS*2 && c.size_ratio.is_some())
++                && b.peer_cues[i].is_some_and(|c|c.channel==Channel::Visual && self.tick.saturating_sub(c.seen)<=VISUAL_TICKS*2)
++                && b.hunt.needs().hunger<0.72
++                && a.center().dist(b.center())<3.6*a.body_mm()
++            }).min_by(|&j,&k|a.center().dist(self.animals[j].center()).total_cmp(&a.center().dist(self.animals[k].center())));
++            if let Some(j)=candidate {
++                self.animals[i].bio.partner=Some(j);self.animals[j].bio.partner=Some(i);
++                self.animals[i].bio.since=self.tick;self.animals[j].bio.since=self.tick;
++            }
++        }
++    }
++    fn courtship_motion(&mut self,index:usize)->Result<(),String>{
++        let peer=self.animals[index].bio.partner.ok_or("missing courtship partner")?;
++        let a=&self.animals[index];let b=&self.animals[peer];
++        let before=a.center();let male=a.taxon()==Taxon::MaratusMale;
++        // The female may orient to a visual signal or a substrate vibration,
++        // never to an unobserved exact pose outside the local signal radius.
++        let visual=a.peer_cues[peer].filter(|c|c.channel==Channel::Visual && self.tick.saturating_sub(c.seen)<60);
++        let heard=!male && b.bio.signal>0.15 && before.dist(b.center())<3.0*a.body_mm();
++        let point=visual.map(|c|c.position).or_else(||heard.then(||{
++            let cell=0.30*a.body_mm();let p=b.center();Vec2::new((p.x/cell).round()*cell,(p.y/cell).round()*cell)
++        }));
++        let delta=point.map_or(Vec2::ZERO,|p|p-before);let distance=delta.len();
++        let dir=delta.normalized_or_zero();let heading=Vec2::from_angle(a.hunt.frame().body.yaw);
++        let error=heading.cross(dir).atan2(heading.dot(dir));
++        let profile=a.hunt.motor().profile();let age=(self.tick-a.bio.since) as f64*DT;
++        let gap=a.body_radius_mm()+b.body_radius_mm();
++        let facing=point.is_some()&&error.abs()<0.30;
++        let in_range=distance>gap+0.45 && distance<gap+1.8*a.body_mm();
++        let step_phase=age.rem_euclid(2.2);
++        let velocity=if male&&facing && distance>gap+1.4*a.body_mm(){dir*profile.max_speed*0.17}
++            else if male&&facing&&in_range&&step_phase<0.35 {
++                dir.rotate(if ((age/2.2).floor() as u64).is_multiple_of(2) {std::f64::consts::FRAC_PI_2}else{-std::f64::consts::FRAC_PI_2})*profile.max_speed*0.13
++            } else {Vec2::ZERO};
++        let wave=if male&&facing&&in_range&&step_phase>=0.55 {0.35+0.65*(age*std::f64::consts::TAU*1.8).sin().powi(2)}else{0.0};
++        let command=GroundCommand{velocity,yaw_rate:if point.is_some(){(error*3.0).clamp(-profile.max_yaw,profile.max_yaw)}else{0.0}};
++        let male_display=b.bio.display;let traits=a.cognition.traits;
++        let n=a.hunt.needs();
++        let receptive=!male && visual.is_some() && facing && in_range && male_display>0.1 && heard && n.hunger<0.67 && n.fear<0.24 && n.energy>0.50 && (traits.boldness+n.curiosity)>0.65;
++        let a=&mut self.animals[index];
++        let checked=a.hunt.courtship_tick(command,wave)?;
++        a.distance_mm+=before.dist(a.center());
++        a.bio.display=if checked{wave}else{0.0};
++        a.bio.signal=if male&&checked {0.4+0.6*wave}else{0.0};
++        a.bio.receptive=receptive;
++        // Abstract acceptance record: no physical copulation, eggs or births
++        // are manufactured. Both parties must maintain a received signal.
++        if receptive {a.bio.accepted_ticks+=1;}
++        else {a.bio.accepted_ticks=a.bio.accepted_ticks.saturating_sub(2);}
++        a.vitality.advance(a.hunt.needs(),DT*SHARED_METABOLISM);
++        if a.vitality.death.is_some(){a.death_tick=Some(self.tick);a.bio.clear_courtship(self.tick);self.animals[peer].bio.clear_courtship(self.tick);return Ok(());}
++        if !male&&a.bio.accepted_ticks>=240*3 {
++            a.bio.pairings+=1;a.bio.clear_courtship(self.tick);
++            self.animals[peer].bio.pairings+=1;
++            self.animals[peer].bio.clear_courtship(self.tick);
++        }
++        Ok(())
++    }
++}
+diff --git a/tools/live_world.html b/tools/live_world.html
+--- a/tools/live_world.html
++++ b/tools/live_world.html
+@@ -23,7 +23,7 @@
+ const TOKEN="__TOKEN__", $=id=>document.getElementById(id);
+ const canvas=$('view'),ctx=canvas.getContext('2d');
+ let current=null,busy=false,generation=0;
+-const names={phidippus_regius:'Phidippus',trochosa_ruricola:'Trochosa'}, colors=['#314c62','#75513b'];
++const names={phidippus_regius:'Phidippus',trochosa_ruricola:'Trochosa',maratus_volans:'Maratus',misumena_vatia:'Misumena'}, colors={phidippus_regius:'#314c62',trochosa_ruricola:'#75513b',maratus_volans:'#654b91',misumena_vatia:'#c6a63f'};
+ const routineNames={None:'',Groom:'limpeza',Inspect:'inspeção',Shelter:'buscar repouso'};
+ const socialNames={None:'',Evade:'evadir',Threat:'defesa',Stalk:'espreitar',Ambush:'emboscar',Strike:'agarrar',Feed:'alimentar-se da aranha'};
+ const preyColors={ant:'#604030',fly:'#446d74',cricket:'#65783b',caterpillar:'#9e8131'};
+@@ -38,6 +38,7 @@
+   const diag=$('diagnostic').checked;
+   if(diag){ctx.strokeStyle='#ced1ca';ctx.lineWidth=.1;for(let x=-f.bounds[0]/2;x<=f.bounds[0]/2;x+=10){ctx.beginPath();ctx.moveTo(x,-f.bounds[1]/2);ctx.lineTo(x,f.bounds[1]/2);ctx.stroke()}
+   for(let y=-f.bounds[1]/2;y<=f.bounds[1]/2;y+=10){ctx.beginPath();ctx.moveTo(-f.bounds[0]/2,y);ctx.lineTo(f.bounds[0]/2,y);ctx.stroke()}}
++  for(const [x,y,r,yellow] of (f.patches||[])){ctx.fillStyle=yellow?'#e8d88e':'#f8f8f0';ctx.beginPath();ctx.arc(x,y,r,0,2*Math.PI);ctx.fill();}
+   for(const [x,y,x2,y2] of f.obstacles){ctx.fillStyle='#9a9b94';ctx.fillRect(x,y,x2-x,y2-y)}
+   if(f.water){ctx.fillStyle=f.water[2]?'#559caf':'#a8b6b8';ctx.beginPath();ctx.ellipse(f.water[0],f.water[1],2.2,2.2,0,0,Math.PI*2);ctx.fill()}
+   for(const p of f.insects){
+@@ -47,7 +48,7 @@
+   }
+   for(const a of f.animals){
+     if(a.carcassConsumed)continue;
+-    const color=colors[a.species==='phidippus_regius'?0:1];ctx.globalAlpha=a.dead?.4:1;
++    const color=a.species==='misumena_vatia'?`rgb(${Math.round(245-8*(a.pigment||0))},${Math.round(245-37*(a.pigment||0))},${Math.round(235-151*(a.pigment||0))})`:colors[a.species]||'#555';ctx.globalAlpha=a.dead?.4:1;
+     if(diag && a.cue && a.social && a.social!=='None'){ctx.strokeStyle='#98612a';ctx.lineWidth=.25;ctx.setLineDash([1,1]);ctx.beginPath();ctx.moveTo(a.center[0],a.center[1]);ctx.lineTo(...a.cue.point);ctx.stroke();ctx.setLineDash([]);}
+     for(const l of a.legs){
+       if(!l.joints)continue;ctx.strokeStyle=diag?(l.stance?'#24734c':'#bf7d20'):color;ctx.lineWidth=.46;ctx.beginPath();
+@@ -55,7 +56,8 @@
+       if(diag){const p=l.joints.at(-1);ctx.fillStyle=ctx.strokeStyle;ctx.beginPath();ctx.arc(p[0],p[1],.3,0,Math.PI*2);ctx.fill()}
+     }
+     for(const [center,r] of a.bodies){ctx.fillStyle=color;ctx.beginPath();ctx.ellipse(center[0],center[1]-center[2]*.12,r[0],r[1],a.yaw,0,Math.PI*2);ctx.fill()}
+-    if(diag){ctx.fillStyle=color;ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
++    if(diag && a.display>0){ctx.strokeStyle='#654b91';ctx.lineWidth=.3;ctx.beginPath();ctx.arc(a.center[0],a.center[1],a.length*.7,0,2*Math.PI);ctx.stroke();}
++    if(diag){ctx.fillStyle='#333';ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id}${a.courtship!=null?' cortejo':''}${a.species==='misumena_vatia'?' camo '+Math.round((a.camouflage||0)*100)+'%':''} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
+     ctx.globalAlpha=1;
+   }
+   ctx.fillStyle='#555';ctx.font='2px system-ui';ctx.fillText('10 mm',-f.bounds[0]/2+3,f.bounds[1]/2-5);ctx.lineWidth=.4;ctx.beginPath();ctx.moveTo(-f.bounds[0]/2+3,f.bounds[1]/2-3);ctx.lineTo(-f.bounds[0]/2+13,f.bounds[1]/2-3);ctx.strokeStyle='#555';ctx.stroke();
+diff --git a/tools/live_world.py b/tools/live_world.py
+--- a/tools/live_world.py
++++ b/tools/live_world.py
+@@ -263,6 +263,10 @@
+     parser.add_argument("--seed", type=int)
+     parser.add_argument("--phidippus", type=int)
+     parser.add_argument("--trochosa", type=int)
++    parser.add_argument("--maratus", type=int)
++    parser.add_argument("--maratus-females", type=int)
++    parser.add_argument("--misumena", type=int)
++    parser.add_argument("--community", action="store_true")
+     parser.add_argument("--prey-spacing", type=int)
+     parser.add_argument("--no-prey", action="store_true")
+     parser.add_argument("--no-water", action="store_true")
+@@ -281,7 +285,7 @@
+     checkpoint = output / "world.ron"
+     checkpoint_existed = checkpoint.exists()
+     configured = (args.seed is not None or args.phidippus is not None or
+-                  args.trochosa is not None or args.prey_spacing is not None or
++                  args.trochosa is not None or args.maratus is not None or args.maratus_females is not None or args.misumena is not None or args.community or args.prey_spacing is not None or
+                   args.no_prey or args.no_water)
+     if checkpoint.exists() and args.fresh:
+         parser.error("para começar outro mundo, use um novo --output; checkpoint preservado")
+@@ -291,7 +295,9 @@
+             parser.error("checkpoint existente usa configuração salva; escolha outro --output")
+         extra += ["--resume", str(checkpoint)]
+     else:
+-        for key in ("seed", "phidippus", "trochosa", "prey_spacing"):
++        if args.community:
++            extra += ["--community"]
++        for key in ("seed", "phidippus", "trochosa", "maratus", "maratus_females", "misumena", "prey_spacing"):
+             value = getattr(args, key)
+             if value is not None:
+                 extra += ["--" + key.replace("_", "-"), str(value)]
+diff --git a/tools/shared_world_viewer.py b/tools/shared_world_viewer.py
+--- a/tools/shared_world_viewer.py
++++ b/tools/shared_world_viewer.py
+@@ -30,7 +30,7 @@
+ $('seek').max=data.length-1;
+ $('play').onclick=()=>{if(cursor>=data.length-1)cursor=0;playing=!playing;$('play').textContent=playing?'Pausar':'Reproduzir';last=null};
+ $('seek').oninput=()=>{cursor=Number($('seek').value);playing=false;$('play').textContent='Reproduzir';last=null};
+-const names={phidippus_regius:'Phidippus',trochosa_ruricola:'Trochosa'}, colors=['#314c62','#75513b'];
++const names={phidippus_regius:'Phidippus',trochosa_ruricola:'Trochosa',maratus_volans:'Maratus',misumena_vatia:'Misumena'}, colors={phidippus_regius:'#314c62',trochosa_ruricola:'#75513b',maratus_volans:'#654b91',misumena_vatia:'#c6a63f'};
+ const routineNames={None:'',Groom:'limpeza',Inspect:'inspeção',Shelter:'buscar repouso'};
+ const socialNames={None:'',Evade:'evadir',Threat:'defesa',Stalk:'espreitar',Ambush:'emboscar',Strike:'agarrar',Feed:'alimentar-se da aranha'};
+ const preyColors={ant:'#604030',fly:'#446d74',cricket:'#65783b',caterpillar:'#9e8131'};
+@@ -56,6 +56,7 @@
+   const diag=$('diagnostic').checked;
+   if(diag){ctx.strokeStyle='#ced1ca';ctx.lineWidth=.1;for(let x=-f.bounds[0]/2;x<=f.bounds[0]/2;x+=10){ctx.beginPath();ctx.moveTo(x,-f.bounds[1]/2);ctx.lineTo(x,f.bounds[1]/2);ctx.stroke()}
+   for(let y=-f.bounds[1]/2;y<=f.bounds[1]/2;y+=10){ctx.beginPath();ctx.moveTo(-f.bounds[0]/2,y);ctx.lineTo(f.bounds[0]/2,y);ctx.stroke()}}
++  for(const [x,y,r,yellow] of (f.patches||[])){ctx.fillStyle=yellow?'#e8d88e':'#f8f8f0';ctx.beginPath();ctx.arc(x,y,r,0,2*Math.PI);ctx.fill();}
+   for(const [x,y,x2,y2] of f.obstacles){ctx.fillStyle='#9a9b94';ctx.fillRect(x,y,x2-x,y2-y)}
+   if(f.water){ctx.fillStyle=f.water[2]?'#559caf':'#a8b6b8';ctx.beginPath();ctx.ellipse(f.water[0],f.water[1],2.2,2.2,0,0,Math.PI*2);ctx.fill()}
+   for(const p of f.insects){
+@@ -65,7 +66,7 @@
+   }
+   for(const a of f.animals){
+     if(a.carcassConsumed)continue;
+-    const color=colors[a.species==='phidippus_regius'?0:1];ctx.globalAlpha=a.dead?.4:1;
++    const color=a.species==='misumena_vatia'?`rgb(${Math.round(245-8*(a.pigment||0))},${Math.round(245-37*(a.pigment||0))},${Math.round(235-151*(a.pigment||0))})`:colors[a.species]||'#555';ctx.globalAlpha=a.dead?.4:1;
+     if(diag && a.cue && a.social && a.social!=='None'){ctx.strokeStyle='#98612a';ctx.lineWidth=.25;ctx.setLineDash([1,1]);ctx.beginPath();ctx.moveTo(a.center[0],a.center[1]);ctx.lineTo(...a.cue.point);ctx.stroke();ctx.setLineDash([]);}
+     for(const l of a.legs){
+       if(!l.joints)continue;ctx.strokeStyle=diag?(l.stance?'#24734c':'#bf7d20'):color;ctx.lineWidth=.46;ctx.beginPath();
+@@ -73,7 +74,8 @@
+       if(diag){const p=l.joints.at(-1);ctx.fillStyle=ctx.strokeStyle;ctx.beginPath();ctx.arc(p[0],p[1],.3,0,Math.PI*2);ctx.fill()}
+     }
+     for(const [center,r] of a.bodies){ctx.fillStyle=color;ctx.beginPath();ctx.ellipse(center[0],center[1]-center[2]*.12,r[0],r[1],a.yaw,0,Math.PI*2);ctx.fill()}
+-    if(diag){ctx.fillStyle=color;ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
++    if(diag && a.display>0){ctx.strokeStyle='#654b91';ctx.lineWidth=.3;ctx.beginPath();ctx.arc(a.center[0],a.center[1],a.length*.7,0,2*Math.PI);ctx.stroke();}
++    if(diag){ctx.fillStyle='#333';ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id}${a.courtship!=null?' cortejo':''}${a.species==='misumena_vatia'?' camo '+Math.round((a.camouflage||0)*100)+'%':''} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
+     ctx.globalAlpha=1;
+   }
+   ctx.fillStyle='#555';ctx.font='2px system-ui';ctx.fillText('10 mm',-f.bounds[0]/2+3,f.bounds[1]/2-5);ctx.lineWidth=.4;ctx.beginPath();ctx.moveTo(-f.bounds[0]/2+3,f.bounds[1]/2-3);ctx.lineTo(-f.bounds[0]/2+13,f.bounds[1]/2-3);ctx.strokeStyle='#555';ctx.stroke();
+@@ -106,7 +108,7 @@
+             if previous is not None and tick - previous != 4:
+                 raise ValueError("shared replay must be sampled every four ticks")
+             previous = tick
+-            if frame["bounds"] != [200, 140] or not 1 <= len(frame["animals"]) <= 8:
++            if frame["bounds"] not in ([200, 140], [250, 175]) or not 1 <= len(frame["animals"]) <= 8:
+                 raise ValueError("invalid shared arena")
+             current = [(a["id"], a["species"]) for a in frame["animals"]]
+             if len({a[0] for a in current}) != len(current) or (identity is not None and current != identity):
+diff --git a/crates/spider-bridge/src/biology.rs b/crates/spider-bridge/src/biology.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/spider-bridge/src/biology.rs
+@@ -0,0 +1,83 @@
++//! I6 biological phenotypes. Legacy Species remains the motor/strategy family.
++use crate::procedural_gait::Species;
++use serde::{Deserialize, Serialize};
++use spider_core::Vec2;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Taxon { Phidippus, Trochosa, Widow, MaratusMale, MaratusFemale, Misumena }
++impl Taxon {
++    pub const fn legacy(species: Species) -> Self { match species {
++        Species::Phidippus => Self::Phidippus, Species::Trochosa => Self::Trochosa, Species::Latrodectus => Self::Widow,
++    }}
++    pub const fn controller(self) -> Species { match self {
++        Self::Phidippus | Self::MaratusMale | Self::MaratusFemale => Species::Phidippus,
++        Self::Trochosa | Self::Misumena => Species::Trochosa, Self::Widow => Species::Latrodectus,
++    }}
++    pub const fn id(self) -> &'static str { match self {
++        Self::Phidippus => "phidippus_regius", Self::Trochosa => "trochosa_ruricola", Self::Widow => "latrodectus_occidentalis",
++        Self::MaratusMale | Self::MaratusFemale => "maratus_volans", Self::Misumena => "misumena_vatia",
++    }}
++    pub const fn rig_id(self) -> &'static str { match self {
++        Self::MaratusMale => "maratus_volans_male", Self::MaratusFemale => "maratus_volans_female", _ => self.id(),
++    }}
++    pub const fn sex(self) -> &'static str { match self {
++        Self::MaratusMale => "male", Self::Widow | Self::MaratusFemale | Self::Misumena | Self::Phidippus | Self::Trochosa => "female",
++    }}
++    pub const fn maratus(self) -> bool { matches!(self, Self::MaratusMale | Self::MaratusFemale) }
++    pub const fn novel(self) -> bool { self.maratus() || matches!(self, Self::Misumena) }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Patch { pub center: Vec2, pub radius: f64, pub yellow: f64 }
++impl Patch { pub fn contains(self,p:Vec2)->bool { self.center.dist(p)<=self.radius } }
++
++// Pigment time is separate from physics. One model day = 180 s, explicitly
++// accelerated for observation; 90% of a transition takes ~10 or ~4 model days.
++pub fn pigment_step(current:f64, target:f64, dt:f64)->f64 {
++    let tau=if target>current { 1800.0 / 10.0_f64.ln() } else { 720.0 / 10.0_f64.ln() };
++    (target+(current-target)*(-dt/tau).exp()).clamp(0.0,1.0)
++}
++// Detection is observer-dependent; this is a bounded contrast surrogate, not
++// measured spectral sensitivity. Never suppress physical proximity detection.
++pub fn visibility(pigment:f64, background:Option<f64>, motion_bl_s:f64)->f64 {
++    let Some(bg)=background else {return 1.0;};
++    let match_score=(1.0-(pigment-bg).abs()).clamp(0.0,1.0);
++    1.0-0.45*match_score*(1.0-motion_bl_s.abs()/0.4).clamp(0.0,1.0)
++}
++#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
++pub struct BioState {
++    pub pigment:f64, pub contrast_reduction:f64, pub partner:Option<usize>,
++    pub since:u64, pub cooldown:u64, pub display:f64, pub signal:f64,
++    pub receptive:bool, pub pairings:u64, pub accepted_ticks:u64,
++}
++impl BioState {
++    pub fn is_default(&self)->bool { *self==Self::default() }
++    pub fn clear_courtship(&mut self,tick:u64) {
++        if self.partner.is_some(){ self.cooldown=tick+240*12; }
++        self.partner=None;self.display=0.0;self.signal=0.0;self.receptive=false;self.accepted_ticks=0;
++    }
++    pub fn valid(&self,count:usize,id:usize,tick:u64)->bool {
++        [self.pigment,self.contrast_reduction,self.display,self.signal].into_iter().all(|x|(0.0..=1.0).contains(&x))
++        && self.partner.is_none_or(|p|p<count&&p!=id) && self.since<=tick
++    }
++}
++#[cfg(test)] mod tests {
++    use super::*;
++    #[test] fn gradual_reversible_and_bounded() {
++        assert!(pigment_step(0.0,1.0,1.0)<0.002);
++        assert!((pigment_step(0.0,1.0,1800.0)-0.9).abs()<1e-10);
++        assert!((pigment_step(1.0,0.0,720.0)-0.1).abs()<1e-10);
++        assert_eq!(visibility(0.0,Some(0.0),1.0),1.0);
++        assert!(visibility(0.0,Some(0.0),0.0)<visibility(1.0,Some(0.0),0.0));
++        assert_eq!(visibility(0.0,None,0.0),1.0);
++    }
++}
++impl Taxon {
++    pub(crate) fn tune_senses(self,p:&mut spider_brain::senses::Perception){
++        match self {
++            Self::MaratusMale|Self::MaratusFemale=>p.specialize_ranges(5.5,3.5,145.0,1.5,0.40,0.030),
++            Self::Misumena=>p.specialize_ranges(2.5,1.6,110.0,2.7,0.82,0.040),
++            _=>{}
++        }
++    }
++}
+diff --git a/crates/spider-bridge/tests/biology_i6.rs b/crates/spider-bridge/tests/biology_i6.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/spider-bridge/tests/biology_i6.rs
+@@ -0,0 +1,71 @@
++use spider_bridge::{biology::Taxon, shared_life::{Config,Encounter,SharedLife}};
++use std::path::PathBuf;
++fn root()->PathBuf {PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")}
++fn roundtrip(w:&mut SharedLife, label:&str){
++    let path=std::env::temp_dir().join(format!("aranha-i6-{}-{label}.ron",std::process::id()));
++    w.save(&path).unwrap();
++    let mut recovered=SharedLife::load(&root(),&path).unwrap();
++    std::fs::remove_file(path).unwrap();
++    assert_eq!(w.fingerprint(),recovered.fingerprint());
++    w.advance_ticks(113).unwrap();recovered.advance_ticks(113).unwrap();
++    assert_eq!(w.fingerprint(),recovered.fingerprint());
++}
++#[test]
++fn four_species_keep_physical_identity_and_shared_authority(){
++    let mut w=SharedLife::new(&root(),Config{maratus:1,misumena:1,..Config::default()}).unwrap();
++    assert_eq!(w.dimensions(),(250.0,175.0));
++    assert_eq!(w.patches().len(),4);
++    assert_eq!(w.animals().iter().map(|a|a.taxon()).collect::<Vec<_>>(),vec![Taxon::Phidippus,Taxon::Trochosa,Taxon::MaratusMale,Taxon::Misumena]);
++    for (a,len) in w.animals().iter().zip([11.7,11.6,4.5,8.5]){
++        assert!((a.body_mm()-len).abs()<1e-8);
++        assert_eq!(a.hunt().frame().legs.len(),8);
++    }
++    let crab=w.animals()[3].hunt().motor().rig();
++    assert!(crab.legs[0].anatomy.lengths.iter().sum::<f64>()>crab.legs[2].anatomy.lengths.iter().sum::<f64>());
++    w.advance_ticks(240*20).unwrap();w.validate().unwrap();roundtrip(&mut w,"community");
++}
++#[test]
++fn courtship_is_contextual_and_snapshot_safe(){
++    let mut w=SharedLife::new(&root(),Config{phidippus:0,trochosa:0,maratus:1,maratus_females:1,prey:false,encounter:Encounter::Courtship,..Config::default()}).unwrap();
++    assert_eq!(w.animals()[0].taxon(),Taxon::MaratusMale);
++    assert_eq!(w.animals()[1].taxon(),Taxon::MaratusFemale);
++    assert!(w.animals()[0].hunt().motor().rig().legs[2].anatomy.lengths.iter().sum::<f64>()>w.animals()[0].hunt().motor().rig().legs[3].anatomy.lengths.iter().sum::<f64>());
++    let mut invited=false;let mut raised=false;
++    for _ in 0..240*20 {
++        w.step().unwrap();let a=&w.animals()[0];
++        invited|=a.biology().partner==Some(1);
++        if a.biology().display>0.0 {
++            let frame=a.hunt().frame();
++            assert!(frame.legs[2].target.z>0.0&&frame.legs[6].target.z>0.0);
++            assert_eq!(frame.legs.iter().filter(|l|l.stance).count(),6);
++            assert!(frame.issues.is_empty());raised=true;break;
++        }
++    }
++    assert!(invited,"no compatible visual invitation");assert!(raised,"no checked third-pair display");
++    roundtrip(&mut w,"courtship");
++}
++#[test]
++fn singleton_never_displays_without_mate(){
++    let mut w=SharedLife::new(&root(),Config{phidippus:0,trochosa:0,maratus:1,prey:false,..Config::default()}).unwrap();
++    for _ in 0..240*12{w.step().unwrap();let b=w.animals()[0].biology();assert!(b.partner.is_none()&&b.display==0.0&&b.pairings==0);}
++    assert_eq!(w.totals().consumed,0);
++}
++#[test]
++fn crab_ambush_uses_real_contact_and_camouflage(){
++    let mut w=SharedLife::new(&root(),Config{phidippus:0,trochosa:0,misumena:1,prey:false,encounter:Encounter::Ambush,..Config::default()}).unwrap();
++    let mut masked=false;
++    for _ in 0..240*12{w.step().unwrap();masked|=w.animals()[0].biology().contrast_reduction>0.1;}
++    assert!(masked,"white patch did not modify visibility");
++    assert!(w.totals().attempts>0,"passing prey did not elicit ambush");
++    assert!(w.totals().captures>0,"no physical foreleg capture in ambush fixture");
++    assert_eq!(w.totals().spawned,1);w.validate().unwrap();roundtrip(&mut w,"ambush");
++}
++#[test]
++fn old_i5_snapshot_is_not_repopulated(){
++    let path=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/i5-world.ron");
++    let mut w=SharedLife::load(&root(),&path).unwrap();
++    assert_eq!(w.dimensions(),(200.0,140.0));
++    assert_eq!(w.animals().len(),1);assert_eq!(w.animals()[0].taxon(),Taxon::Phidippus);
++    assert_eq!(w.fingerprint(),18242389925201555746);
++    roundtrip(&mut w,"old-i5");
++}
+diff --git a/crates/spider-bridge/tests/fixtures/i5-world.ron b/crates/spider-bridge/tests/fixtures/i5-world.ron
+new file mode 100644
+--- /dev/null
++++ b/crates/spider-bridge/tests/fixtures/i5-world.ron
+@@ -0,0 +1 @@
++(version:4,config:(seed:45,prey:false,water:false,prey_spacing:1,encounter:Normal,phidippus:1,trochosa:0),static_signature:15358363375598315371,checksum:18242389925201555746,payload:"(tick:16,water_ready:0.0,animals:[(species:Phidippus,hunt:(motor:(frame:(tick:16,body:(origin:(x:-616.7521367521368,y:-182.22222222222226,z:35.807985628450005),yaw:0.0,pitch:0.0008725729655861702,roll:0.00036779727959659344,abdomen_pitch:0.0,abdomen_yaw:0.0),legs:[(name:\"L1\",target:(x:-516.3056678310747,y:-271.23938694156413,z:0.0),stance:true,anatomy:(lengths:(15.452444444444447,8.455111111111112,37.75644444444445,25.21955555555556,26.677333333333337,18.222222222222225,13.994666666666667),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-595.2008678624021,y:-197.66843391710233,z:35.78349949200977),(x:-583.8996731033011,y:-208.20697497437055,z:35.76976232409932),(x:-577.7160004992647,y:-213.97334649627203,z:35.76224576052567),(x:-551.6903204944754,y:-238.24267355313816,z:48.38020286861544),(x:-533.4836933793697,y:-255.2206194887523,z:52.41679342484162),(x:-529.2199470572347,y:-259.196625263063,z:26.38427608285363),(x:-523.5397222585699,y:-264.49351792331043,z:9.900121354797344),(x:-516.3056678310747,y:-271.23938694156413,z:0.0)),reach_margin:28.907582595003063))),(name:\"L2\",target:(x:-587.0174063047358,y:-288.99452734914115,z:0.0),stance:true,anatomy:(lengths:(12.598564102564104,6.946871794871796,33.674666666666674,18.250256410256412,19.66317948717949,14.011487179487181,12.598564102564104),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-609.5683860597018,y:-204.8331609019402,z:35.793401034936956),(x:-606.3076428758387,y:-217.00243851966664,z:35.7860799687567),(x:-604.5096629894095,y:-223.7126009443943,z:35.78204311918068),(x:-595.9281517316967,y:-255.73919329816965,z:41.667467645071504),(x:-591.204675958485,y:-273.367420837418,z:41.588540561806006),(x:-590.5574695572773,y:-275.7828247164962,z:22.08501330337897),(x:-589.3224302905888,y:-280.3920477248081,z:8.911118121986373),(x:-587.0174063047358,y:-288.99452734914115,z:0.0)),reach_margin:20.671424830890004))),(name:\"L3\",target:(x:-646.4868671995379,y:-288.99452734914115,z:0.0),stance:true,anatomy:(lengths:(11.185641025641027,8.359794871794874,33.674666666666674,15.424410256410258,16.837333333333337,18.250256410256412,14.011487179487181),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-623.9359019576261,y:-204.8331609019402,z:35.805937744073866),(x:-626.8309612521049,y:-215.63765972141695,z:35.8044900282239),(x:-628.9946371458732,y:-223.71260094439432,z:35.803408051114985),(x:-637.5104901564567,y:-255.49422190597906,z:42.97222885145615),(x:-641.500239164162,y:-270.3841795575679,z:43.50467203852823),(x:-642.182729257929,y:-272.9312692552387,z:26.87510995404425),(x:-643.9227509048267,y:-279.42512352655183,z:9.908258731398925),(x:-646.4868671995379,y:-288.99452734914115,z:0.0)),reach_margin:20.57958692398183))),(name:\"L4\",target:(x:-721.7354797416797,y:-267.67624652349934,z:0.0),stance:true,anatomy:(lengths:(11.185641025641027,9.861025641025643,40.62153846153847,13.982051282051284,29.43589743589744,26.639487179487183,15.453846153846156),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-638.303415556175,y:-197.66843391710233,z:35.82110961942048),(x:-646.8721127520414,y:-204.85842488847337,z:35.82594197459591),(x:-654.4260958062921,y:-211.1969695606031,z:35.830202077184765),(x:-681.8745681953005,y:-234.22897141724678,z:54.9670158393461),(x:-692.0731339501233,y:-242.78658373428922,z:59.239519324385384),(x:-701.2165139266425,y:-250.45879010011666,z:32.332124245303184),(x:-713.3627063788355,y:-260.6506551753506,z:10.925158734316334),(x:-721.7354797416797,y:-267.67624652349934,z:0.0)),reach_margin:29.305712548363758))),(name:\"R1\",target:(x:-516.3056678310747,y:-93.20505750288038,z:0.0),stance:true,anatomy:(lengths:(15.452444444444447,8.455111111111112,37.75644444444445,25.21955555555556,26.677333333333337,18.222222222222225,13.994666666666667),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-595.2008579480987,y:-166.77601052734218,z:35.79486163747953),(x:-583.8996564247311,y:-156.23746947007396,z:35.788876560431035),(x:-577.7159801194922,y:-150.47109794817248,z:35.78560170695167),(x:-551.6867961187319,y:-126.19849229320977,z:48.39001728482187),(x:-533.4790508572713,y:-109.21949592572699,z:52.417135021680195),(x:-529.2192598008953,y:-105.2471766827983,z:26.383407402185217),(x:-523.5415402284623,y:-99.95261776780865,z:9.897639932377702),(x:-516.3056678310747,y:-93.20505750288038,z:0.0)),reach_margin:28.90142046227325))),(name:\"R2\",target:(x:-587.0174063047358,y:-75.44991709530336,z:0.0),stance:true,anatomy:(lengths:(12.598564102564104,6.946871794871796,33.674666666666674,18.250256410256412,19.66317948717949,14.011487179487181,12.598564102564104),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-609.5683715466475,y:-159.6112835425043,z:35.810033512826145),(x:-606.3076205518136,y:-147.44200592477787,z:35.81166409804663),(x:-604.5096363584004,y:-140.73184350005022,z:35.812563205785025),(x:-595.9271904296987,y:-108.70169509817691,z:41.67723628669902),(x:-591.203737696358,y:-91.07351622294757,z:41.586887745376764),(x:-590.5575823762618,y:-88.66202992110819,z:22.08284086624451),(x:-589.3232546684543,y:-84.05545273016989,z:8.907953592548402),(x:-587.0174063047358,y:-75.44991709530336,z:0.0)),reach_margin:20.660276352634654))),(name:\"R3\",target:(x:-646.4868671995379,y:-75.44991709530336,z:0.0),stance:true,anatomy:(lengths:(11.185641025641027,8.359794871794874,33.674666666666674,15.424410256410258,16.837333333333337,18.250256410256412,14.011487179487181),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-623.9358874445719,y:-159.6112835425043,z:35.822570221963055),(x:-626.8309398040765,y:-148.80678472302756,z:35.829070233992255),(x:-628.9946105148641,y:-140.7318435000502,z:35.83392813771934),(x:-637.5116948359072,y:-108.94569701075226,z:42.98118923133042),(x:-641.5015414523216,y:-94.0554077710601,z:43.503532120483484),(x:-642.1829378595257,y:-91.51240535377016,z:26.87329966811877),(x:-643.921845741382,y:-85.02272196205922,z:9.904738506550732),(x:-646.4868671995379,y:-75.44991709530336,z:0.0)),reach_margin:20.568840852718942))),(name:\"R4\",target:(x:-721.7354797416797,y:-96.7681979209452,z:0.0),stance:true,anatomy:(lengths:(11.185641025641027,9.861025641025643,40.62153846153847,13.982051282051284,29.43589743589744,26.639487179487183,15.453846153846156),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-638.3034056418716,y:-166.77601052734218,z:35.83247176489024),(x:-646.8720982227713,y:-159.58601955597115,z:35.84259303652989),(x:-654.4260772085646,y:-153.24747488384142,z:35.851515736528),(x:-681.8798023288867,y:-130.2110744951554,z:54.975496000379785),(x:-692.079541211972,y:-121.65248116251966,z:59.24323134097338),(x:-701.2182517055145,y:-113.98419596468707,z:32.333132298112325),(x:-713.3607298780934,y:-103.79545153497945,z:10.922574436145942),(x:-721.7354797416797,y:-96.7681979209452,z:0.0)),reach_margin:29.300792622213763)))],issues:[],min_reach_margin:Some(20.568840852718942),min_capsule_clearance:Some(10.723076923077002),max_foot_speed:0.0,max_segment_delta_rad:0.0),filtered:(velocity:(x:0.0,y:0.0),yaw_rate:0.0),actual:(velocity:(x:0.0,y:0.0),yaw_rate:0.0),next_group:0,until_step:0.0,swing:None,limited:false),prey:[(kind:Ant,position:(x:3.3323260163628166,y:-275.15209006292855,z:0.0),velocity:(x:49.984890245442244,y:77.84685418427777),state:Free,nutrition:0.0,age:0.06666666666666667,stage_time:0.0,direction:(x:0.5403023058681398,y:0.8414709848078965),size:9.111111111111112)],events:[],phase:Observe,phase_time:0.06666666666666667,tick:16,frame:(tick:16,body:(origin:(x:-616.7521367521368,y:-182.22222222222226,z:35.807985628450005),yaw:0.0,pitch:0.0008725729655861702,roll:0.00036779727959659344,abdomen_pitch:0.0,abdomen_yaw:0.0),legs:[(name:\"L1\",target:(x:-516.3056678310747,y:-271.23938694156413,z:0.0),stance:true,anatomy:(lengths:(15.452444444444447,8.455111111111112,37.75644444444445,25.21955555555556,26.677333333333337,18.222222222222225,13.994666666666667),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-595.2008678624021,y:-197.66843391710233,z:35.78349949200977),(x:-583.8996731033011,y:-208.20697497437055,z:35.76976232409932),(x:-577.7160004992647,y:-213.97334649627203,z:35.76224576052567),(x:-551.6903204944754,y:-238.24267355313816,z:48.38020286861544),(x:-533.4836933793697,y:-255.2206194887523,z:52.41679342484162),(x:-529.2199470572347,y:-259.196625263063,z:26.38427608285363),(x:-523.5397222585699,y:-264.49351792331043,z:9.900121354797344),(x:-516.3056678310747,y:-271.23938694156413,z:0.0)),reach_margin:28.907582595003063))),(name:\"L2\",target:(x:-587.0174063047358,y:-288.99452734914115,z:0.0),stance:true,anatomy:(lengths:(12.598564102564104,6.946871794871796,33.674666666666674,18.250256410256412,19.66317948717949,14.011487179487181,12.598564102564104),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-609.5683860597018,y:-204.8331609019402,z:35.793401034936956),(x:-606.3076428758387,y:-217.00243851966664,z:35.7860799687567),(x:-604.5096629894095,y:-223.7126009443943,z:35.78204311918068),(x:-595.9281517316967,y:-255.73919329816965,z:41.667467645071504),(x:-591.204675958485,y:-273.367420837418,z:41.588540561806006),(x:-590.5574695572773,y:-275.7828247164962,z:22.08501330337897),(x:-589.3224302905888,y:-280.3920477248081,z:8.911118121986373),(x:-587.0174063047358,y:-288.99452734914115,z:0.0)),reach_margin:20.671424830890004))),(name:\"L3\",target:(x:-646.4868671995379,y:-288.99452734914115,z:0.0),stance:true,anatomy:(lengths:(11.185641025641027,8.359794871794874,33.674666666666674,15.424410256410258,16.837333333333337,18.250256410256412,14.011487179487181),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-623.9359019576261,y:-204.8331609019402,z:35.805937744073866),(x:-626.8309612521049,y:-215.63765972141695,z:35.8044900282239),(x:-628.9946371458732,y:-223.71260094439432,z:35.803408051114985),(x:-637.5104901564567,y:-255.49422190597906,z:42.97222885145615),(x:-641.500239164162,y:-270.3841795575679,z:43.50467203852823),(x:-642.182729257929,y:-272.9312692552387,z:26.87510995404425),(x:-643.9227509048267,y:-279.42512352655183,z:9.908258731398925),(x:-646.4868671995379,y:-288.99452734914115,z:0.0)),reach_margin:20.57958692398183))),(name:\"L4\",target:(x:-721.7354797416797,y:-267.67624652349934,z:0.0),stance:true,anatomy:(lengths:(11.185641025641027,9.861025641025643,40.62153846153847,13.982051282051284,29.43589743589744,26.639487179487183,15.453846153846156),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-638.303415556175,y:-197.66843391710233,z:35.82110961942048),(x:-646.8721127520414,y:-204.85842488847337,z:35.82594197459591),(x:-654.4260958062921,y:-211.1969695606031,z:35.830202077184765),(x:-681.8745681953005,y:-234.22897141724678,z:54.9670158393461),(x:-692.0731339501233,y:-242.78658373428922,z:59.239519324385384),(x:-701.2165139266425,y:-250.45879010011666,z:32.332124245303184),(x:-713.3627063788355,y:-260.6506551753506,z:10.925158734316334),(x:-721.7354797416797,y:-267.67624652349934,z:0.0)),reach_margin:29.305712548363758))),(name:\"R1\",target:(x:-516.3056678310747,y:-93.20505750288038,z:0.0),stance:true,anatomy:(lengths:(15.452444444444447,8.455111111111112,37.75644444444445,25.21955555555556,26.677333333333337,18.222222222222225,13.994666666666667),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-595.2008579480987,y:-166.77601052734218,z:35.79486163747953),(x:-583.8996564247311,y:-156.23746947007396,z:35.788876560431035),(x:-577.7159801194922,y:-150.47109794817248,z:35.78560170695167),(x:-551.6867961187319,y:-126.19849229320977,z:48.39001728482187),(x:-533.4790508572713,y:-109.21949592572699,z:52.417135021680195),(x:-529.2192598008953,y:-105.2471766827983,z:26.383407402185217),(x:-523.5415402284623,y:-99.95261776780865,z:9.897639932377702),(x:-516.3056678310747,y:-93.20505750288038,z:0.0)),reach_margin:28.90142046227325))),(name:\"R2\",target:(x:-587.0174063047358,y:-75.44991709530336,z:0.0),stance:true,anatomy:(lengths:(12.598564102564104,6.946871794871796,33.674666666666674,18.250256410256412,19.66317948717949,14.011487179487181,12.598564102564104),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-609.5683715466475,y:-159.6112835425043,z:35.810033512826145),(x:-606.3076205518136,y:-147.44200592477787,z:35.81166409804663),(x:-604.5096363584004,y:-140.73184350005022,z:35.812563205785025),(x:-595.9271904296987,y:-108.70169509817691,z:41.67723628669902),(x:-591.203737696358,y:-91.07351622294757,z:41.586887745376764),(x:-590.5575823762618,y:-88.66202992110819,z:22.08284086624451),(x:-589.3232546684543,y:-84.05545273016989,z:8.907953592548402),(x:-587.0174063047358,y:-75.44991709530336,z:0.0)),reach_margin:20.660276352634654))),(name:\"R3\",target:(x:-646.4868671995379,y:-75.44991709530336,z:0.0),stance:true,anatomy:(lengths:(11.185641025641027,8.359794871794874,33.674666666666674,15.424410256410258,16.837333333333337,18.250256410256412,14.011487179487181),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-623.9358874445719,y:-159.6112835425043,z:35.822570221963055),(x:-626.8309398040765,y:-148.80678472302756,z:35.829070233992255),(x:-628.9946105148641,y:-140.7318435000502,z:35.83392813771934),(x:-637.5116948359072,y:-108.94569701075226,z:42.98118923133042),(x:-641.5015414523216,y:-94.0554077710601,z:43.503532120483484),(x:-642.1829378595257,y:-91.51240535377016,z:26.87329966811877),(x:-643.921845741382,y:-85.02272196205922,z:9.904738506550732),(x:-646.4868671995379,y:-75.44991709530336,z:0.0)),reach_margin:20.568840852718942))),(name:\"R4\",target:(x:-721.7354797416797,y:-96.7681979209452,z:0.0),stance:true,anatomy:(lengths:(11.185641025641027,9.861025641025643,40.62153846153847,13.982051282051284,29.43589743589744,26.639487179487183,15.453846153846156),radii:(1.8222222222222224,1.6820512820512823,2.5230769230769234,2.1025641025641026,1.8222222222222224,1.401709401709402,1.1213675213675216),proximal_bend:0.18,distal_bend:-0.22),geometry:Ok((joints:((x:-638.3034056418716,y:-166.77601052734218,z:35.83247176489024),(x:-646.8720982227713,y:-159.58601955597115,z:35.84259303652989),(x:-654.4260772085646,y:-153.24747488384142,z:35.851515736528),(x:-681.8798023288867,y:-130.2110744951554,z:54.975496000379785),(x:-692.079541211972,y:-121.65248116251966,z:59.24323134097338),(x:-701.2182517055145,y:-113.98419596468707,z:32.333132298112325),(x:-713.3607298780934,y:-103.79545153497945,z:10.922574436145942),(x:-721.7354797416797,y:-96.7681979209452,z:0.0)),reach_margin:29.300792622213763)))],issues:[],min_reach_margin:Some(20.568840852718942),min_capsule_clearance:Some(10.723076923077002),max_foot_speed:0.0,max_segment_delta_rad:0.0),leap:None,perception:(species:Phidippus,profile:(peripheral:(range:5.5,half_angle:2.6179938779914944,resolution:0.16),inspection:(range:3.4,half_angle:0.5061454830783556,resolution:0.027),period:0.022,ground_range:1.9,ground_gain:0.46,memory:1.7),length:164.0,now:0.06666666666666667,next_scan:0.07616666666666666,epoch:3,readings:{(0,Peripheral):(evidence:(channel:Peripheral,position:(x:0.0,y:-288.64000000000004),height:None,velocity:None,class:None,uncertainty:26.240000000000002,confidence:0.62,sampled_at:0.05416666666666667),visual_epoch:3)},places:{},web:{}),physiology:(needs:(hunger:0.6400640000000001,energy:0.8306799999999991,fatigue:0.11890879999999993,hydration:0.8199680000000008,curiosity:0.5101840000000009,fear:0.0,silk:None),rates:(hunger:0.008,motion:0.095,recovery:0.088,water:0.004,fear_decay:1.25),silk:None),brain:(species:Phidippus,experience:({}),decision:None,attempt:None,outcome:None),inspected_prey:false,last_sighting:Some((channel:Peripheral,position:(x:0.0,y:-288.64000000000004),height:None,velocity:None,class:None,uncertainty:26.240000000000002,confidence:0.62,sampled_at:0.05416666666666667)),last_class:None,search_point:(x:0.0,y:0.0),search_direction:(x:0.0,y:0.0),search_index:0,lunge_direction:(x:0.0,y:0.0),ground_trim:(x:0.0,y:0.0),continuous:true,water:None,explore_index:0,travel_time:0.0,prey_age:0.06666666666666667,meals:0,shared:Some((traits:(boldness:0.6121945042791371,curiosity:0.30129877564583557,activity:0.5959004455720356,aggression:0.5601661362149115),preferences:[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],shelter:None,rest_goal:None,routine:r#None,routine_since:0.0,next_routine:5.0,routine_cycle:0,approach_bias:0.0,event:None,visits:[-100.0,-100.0,-100.0,-100.0,-100.0,-100.0,-100.0,-100.0,-100.0,-100.0,-100.0,-100.0,-100.0,-100.0],goal:None,peers:[],social_air:None,social_display:0.0))),mm_per_u:0.07134146341463414,sense:(species:Phidippus,profile:(peripheral:(range:5.5,half_angle:2.6179938779914944,resolution:0.16),inspection:(range:3.4,half_angle:0.5061454830783556,resolution:0.027),period:0.022,ground_range:1.9,ground_gain:0.46,memory:1.7),length:11.7,now:0.06666666666666667,next_scan:0.07616666666666666,epoch:3,readings:{(1,Peripheral):(evidence:(channel:Peripheral,position:(x:0.0,y:-20.592),height:None,velocity:None,class:None,uncertainty:1.8719999999999999,confidence:0.62,sampled_at:0.05416666666666667),visual_epoch:3)},places:{},web:{}),target:Some(1),cooldown:None,vitality:(health:1.0,death:None),death_tick:None,distance_mm:0.0,social:(mode:r#None,peer:None,cue:None,goal:None,since:0,until:0,jumped:false,touch:None,next_bite:0,gripped_until:0,feed:0.0),cognition:(traits:(boldness:0.6121945042791371,curiosity:0.30129877564583557,activity:0.5959004455720356,aggression:0.5601661362149115),learning:(evade:(attempts:0,successes:0),defend:(attempts:0,successes:0),attack:(attempts:0,successes:0),hunt:(attempts:0,successes:0)),cells:{(-4,-2):(visits:1,last_visit:1,risk:0.0,risk_at:0,food:0.0,food_at:0,water:false,safe:0.004)},last_cell:Some((-4,-2)),peers:{},trial:None,hunt_attempt:false,routine_entries:(0,0,0),last_routine:r#None),peer_cues:[None],peer_meals:0,carcass_consumed:false)],insects:[(id:1,prey:(kind:Ant,position:(x:0.2377330145819814,y:-19.629752766684533,z:0.0),velocity:(x:3.5659952187297206,y:5.553708499732011),state:Free,nutrition:0.0,age:0.06666666666666667,stage_time:0.0,direction:(x:0.5403023058681398,y:0.8414709848078965),size:0.65),owner:Some(0),turn_at:752,pulse:None)],rng:(state:2590485774328976757,inc:2695137971),next_id:2,totals:(spawned:1,captures:0,escapes:0,consumed:0,carcasses:0,attempts:1,drinks:0,encounters:0,evades:0,displays:0,peer_attacks:0,peer_jumps:0,peer_bites:0,peer_kills:0,peer_meals:0))")
+\ No newline at end of file
+diff --git a/docs/NATURALIDADE_I6.md b/docs/NATURALIDADE_I6.md
+new file mode 100644
+--- /dev/null
++++ b/docs/NATURALIDADE_I6.md
+@@ -0,0 +1,24 @@
++# I6 — expansão biológica: admissão funcional das novas espécies
++
++Base Git: `1b5e0a23548668fc9611853d35cdc5697dd1eb01` (I5 aprovada pelo ZIP do Fedora). Esta intervenção não modifica as três espécies nos laboratórios científicos A5/A6 nem a seda congelada. `Species` continua sendo o tipo histórico de controlador, `Taxon` é a identidade biológica usada no habitat compartilhado e nas exportações.
++
++## Evidência e hipóteses
++
++- Maratus volans: Girard, Kasumovic & Elias (2011), [Multi-modal courtship](https://doi.org/10.1371/journal.pone.0025390). Elevação e ondas do par III, movimentos laterais, leque e vibrações. Girard et al. (2015), [Female preference for multi-modal courtship](https://pmc.ncbi.nlm.nih.gov/articles/PMC4685782/): resposta da fêmea depende de sinais visuais e vibratórios. [Ficha taxonômica Maratus](https://keys.lucidcentral.com/salticidae/key/salticidae/Media/Html/entities/maratus_karsch_1878.htm) — 2–6 mm no gênero, alongamento do par III masculino, par IV feminino. Referências de 4,5 e 5 mm escolhidas como hipóteses representativas, não um espécime medido. O trabalho de salto em M. splendens (PMID 39936309) indica impulso do par III nessa espécie; não transferimos como medição de M. volans. Saltos mantêm motor balístico e a restrição física de aterrissagem.
++- Misumena vatia: [araneae NMBE](https://www.araneae.nmbe.ch/data/1375) fêmeas 7–11,5 mm; [European Society of Arachnology](https://european-arachnology.org/esa/?page_id=425) — par anterior alongado, emboscada e uso de flores. Morse (1984), How crab spiders hunt at flowers, J. Arachnol. 12:307 — escolha do sítio e variação de oportunidades. [Defrize et al. (2010)](https://pubmed.ncbi.nlm.nih.gov/20400626/) e [Ineffective crypsis in a crab spider](https://pubmed.ncbi.nlm.nih.gov/19889699/) demonstram que camuflagem depende do observador e não necessariamente aumenta o sucesso alimentar. [Spectral sensitivity](https://www.sciencedirect.com/science/article/abs/pii/S0022191011000394); mudança reversível em dias. A fêmea de 8,5 mm é um fenótipo hipotético.
++- Todos os comprimentos segmentares, alturas, diâmetros, velocidade, perfil sensorial e custos das três novas morfologias são **hipóteses de engenharia**, não medidas publicadas. Os totais RON são somas da hipótese, apesar do nome histórico `published_total_mm`. A busca limitada de pose neutra altera apenas ângulos, extensão e localização de raiz permitidos pelo modelo; não relaxa o gate estático. Se não existir pose admissível, a execução falha explicitamente. Não há fallback para um rig da espécie anterior.
++
++## Funcional
++
++- `--community`: uma Phidippus, uma Trochosa, um Maratus macho e uma Misumena fêmea. Um novo fenótipo ativa arena 250 × 175 mm, 15 insetos iniciais, máximo 28, reposição 8 s vs 12 s, mantendo densidade aproximadamente proporcional. O habitat antigo permanece 200 × 140 mm com a população I5. `--maratus-females N` adiciona fêmeas, respeitando o máximo total de oito.
++- Maratus: perfil motor reduzido, salto com velocidade máxima provisória 480 mm/s, limite de 2 BL na caça, desistência após identificação de grilo/lagarta, limite físico de tamanho no contato.
++- Misumena: espera em quatro áreas planas de flor e reposicionamento lateral; não persegue como Trochosa. Contato verificado pela IK dos pares I/II, com seis ou sete patas de apoio, antes de a presa passar à autoridade de manejo da boca. Sem captura por simples interseção de raio ampliado.
++- Pigmento escalar branco/amarelo: 90% da mudança branco→amarelo em 10 dias de modelo, inversa em 4; um dia de pigmento corresponde a 180 segundos de simulação. Esta aceleração é independente do relógio físico. Custo reduzido de síntese; redução visual limitada a 45% e anulada durante movimento rápido. Modula esquiva de formigas, não reflexo de contato. Moscas podem orientar seu movimento para áreas florais independentemente das aranhas. Não há bônus direto de captura.
++- Cortejo: convite compatível e mútuo por evidência visual, postura validada do par III, deslocamentos laterais entre ondas, sinais vibracionais de alcance limitado, resposta da fêmea e interrupção por necessidades/ameaças. A elevação abdominal é um canal expressivo; o leque ainda não é um corpo articulado com colisão própria. `pairings` significa aceitação do cortejo, não cópula ou nascimento. Não há ovos, gestação, filhotes ou crescimento nesta primeira admissão (a população e os IDs continuam fixos por habitat). Dimorfismo de Misumena é apenas a fêmea adulta nesta etapa.
++- Snapshot v4 com campos opcionais: configurações antigas preservam Debug e omitem os novos campos quando zero; o estado biológico entra no payload somente quando não-default. O teste utiliza um snapshot I5 real. Sem conversão automática de um habitat antigo para o grupo novo.
++
++## Testes
++
++`cargo fmt --all`; `bash tools/run_i6_checks.sh`. O pacote testa a identidade/escala, snapshot I5, comunidade, cortejo com pose real, ausência de cortejo solitário, emboscada com contato real, e reexecuta regressões. Três sementes de mundo livre: exige ao menos uma refeição espontânea de cada nova espécie no conjunto, nunca que todos sobrevivam. O ensaio de emboscada injeta somente uma lagarta na condição inicial; a captura não é concedida. A simulação controlada de cortejo começa com um casal, não com uma aceitação programada. Os parâmetros podem necessitar de calibração; a aprovação é condicionada aos resultados Rust.
++
++Interface diagnóstica: `python3 tools/live_world.py --community --output out/live-i6 --open`. Não trabalhou skins, leque ornamental ou janela desktop final. Os cenários e a interface exportam identidades reais e `biology.tsv`. O runner produz ZIP de logs, métricas, replays e checkpoints.
+diff --git a/species/morphology/maratus_volans_female.ron b/species/morphology/maratus_volans_female.ron
+new file mode 100644
+--- /dev/null
++++ b/species/morphology/maratus_volans_female.ron
+@@ -0,0 +1,16 @@
++(
++ scientific_name: "Maratus volans",
++ family: "Salticidae",
++ specimen: "I6 female engineering phenotype; no specimen-level segment measurements",
++ source: "https://doi.org/10.1371/journal.pone.0025390; https://keys.lucidcentral.com/salticidae/key/salticidae/Media/Html/entities/maratus_karsch_1878.htm",
++ body_reference: Hypothesis(5.0),
++ prosoma: (Hypothesis(1.95000), Hypothesis(1.65000), Hypothesis(1.00000)),
++ abdomen: (Hypothesis(3.05000), Hypothesis(1.95000), Hypothesis(1.30000)),
++ ground_clearance: Hypothesis(0.56),
++ legs: (
++   (segments: (Hypothesis(0.43050), Hypothesis(0.26650), Hypothesis(1.04550), Hypothesis(0.55350), Hypothesis(0.77900), Hypothesis(0.59450), Hypothesis(0.43050)), published_total_mm: 4.1, coverage: AllSeven, patella_tibia_mm: None),
++   (segments: (Hypothesis(0.39375), Hypothesis(0.24375), Hypothesis(0.95625), Hypothesis(0.50625), Hypothesis(0.71250), Hypothesis(0.54375), Hypothesis(0.39375)), published_total_mm: 3.75, coverage: AllSeven, patella_tibia_mm: None),
++   (segments: (Hypothesis(0.44100), Hypothesis(0.27300), Hypothesis(1.07100), Hypothesis(0.56700), Hypothesis(0.79800), Hypothesis(0.60900), Hypothesis(0.44100)), published_total_mm: 4.2, coverage: AllSeven, patella_tibia_mm: None),
++   (segments: (Hypothesis(0.50400), Hypothesis(0.31200), Hypothesis(1.22400), Hypothesis(0.64800), Hypothesis(0.91200), Hypothesis(0.69600), Hypothesis(0.50400)), published_total_mm: 4.8, coverage: AllSeven, patella_tibia_mm: None),
++ ),
++)
+diff --git a/species/morphology/maratus_volans_male.ron b/species/morphology/maratus_volans_male.ron
+new file mode 100644
+--- /dev/null
++++ b/species/morphology/maratus_volans_male.ron
+@@ -0,0 +1,16 @@
++(
++ scientific_name: "Maratus volans",
++ family: "Salticidae",
++ specimen: "I6 male engineering phenotype; no specimen-level segment measurements",
++ source: "https://doi.org/10.1371/journal.pone.0025390; https://keys.lucidcentral.com/salticidae/key/salticidae/Media/Html/entities/maratus_karsch_1878.htm",
++ body_reference: Hypothesis(4.5),
++ prosoma: (Hypothesis(1.80000), Hypothesis(1.55000), Hypothesis(1.00000)),
++ abdomen: (Hypothesis(2.70000), Hypothesis(1.75000), Hypothesis(1.20000)),
++ ground_clearance: Hypothesis(0.5),
++ legs: (
++   (segments: (Hypothesis(0.38850), Hypothesis(0.24050), Hypothesis(0.94350), Hypothesis(0.49950), Hypothesis(0.70300), Hypothesis(0.53650), Hypothesis(0.38850)), published_total_mm: 3.7, coverage: AllSeven, patella_tibia_mm: None),
++   (segments: (Hypothesis(0.36225), Hypothesis(0.22425), Hypothesis(0.87975), Hypothesis(0.46575), Hypothesis(0.65550), Hypothesis(0.50025), Hypothesis(0.36225)), published_total_mm: 3.45, coverage: AllSeven, patella_tibia_mm: None),
++   (segments: (Hypothesis(0.51450), Hypothesis(0.31850), Hypothesis(1.24950), Hypothesis(0.66150), Hypothesis(0.93100), Hypothesis(0.71050), Hypothesis(0.51450)), published_total_mm: 4.9, coverage: AllSeven, patella_tibia_mm: None),
++   (segments: (Hypothesis(0.45675), Hypothesis(0.28275), Hypothesis(1.10925), Hypothesis(0.58725), Hypothesis(0.82650), Hypothesis(0.63075), Hypothesis(0.45675)), published_total_mm: 4.35, coverage: AllSeven, patella_tibia_mm: None),
++ ),
++)
+diff --git a/species/morphology/misumena_vatia.ron b/species/morphology/misumena_vatia.ron
+new file mode 100644
+--- /dev/null
++++ b/species/morphology/misumena_vatia.ron
+@@ -0,0 +1,16 @@
++(
++ scientific_name: "Misumena vatia",
++ family: "Thomisidae",
++ specimen: "I6 female engineering phenotype; no specimen-level segment measurements",
++ source: "https://www.araneae.nmbe.ch/data/1375; https://european-arachnology.org/esa/?page_id=425",
++ body_reference: Hypothesis(8.5),
++ prosoma: (Hypothesis(3.50000), Hypothesis(3.20000), Hypothesis(1.50000)),
++ abdomen: (Hypothesis(5.00000), Hypothesis(4.60000), Hypothesis(2.20000)),
++ ground_clearance: Hypothesis(0.92),
++ legs: (
++   (segments: (Hypothesis(1.18650), Hypothesis(0.73450), Hypothesis(2.88150), Hypothesis(1.52550), Hypothesis(2.14700), Hypothesis(1.63850), Hypothesis(1.18650)), published_total_mm: 11.3, coverage: AllSeven, patella_tibia_mm: None),
++   (segments: (Hypothesis(1.09200), Hypothesis(0.67600), Hypothesis(2.65200), Hypothesis(1.40400), Hypothesis(1.97600), Hypothesis(1.50800), Hypothesis(1.09200)), published_total_mm: 10.4, coverage: AllSeven, patella_tibia_mm: None),
++   (segments: (Hypothesis(0.72450), Hypothesis(0.44850), Hypothesis(1.75950), Hypothesis(0.93150), Hypothesis(1.31100), Hypothesis(1.00050), Hypothesis(0.72450)), published_total_mm: 6.9, coverage: AllSeven, patella_tibia_mm: None),
++   (segments: (Hypothesis(0.78750), Hypothesis(0.48750), Hypothesis(1.91250), Hypothesis(1.01250), Hypothesis(1.42500), Hypothesis(1.08750), Hypothesis(0.78750)), published_total_mm: 7.5, coverage: AllSeven, patella_tibia_mm: None),
++ ),
++)
+diff --git a/species/rigs/maratus_volans_female.ron b/species/rigs/maratus_volans_female.ron
+new file mode 100644
+--- /dev/null
++++ b/species/rigs/maratus_volans_female.ron
+@@ -0,0 +1,18 @@
++(
++ scientific_name: "Maratus volans",
++ rationale: "I6 reduced model; explicit hypothetical lengths and neutral geometry. Static screening unchanged.",
++ prosoma_missing_mm: (None,None,None),
++ abdomen_missing_mm: (None,None,None),
++ ground_clearance_mm: None,
++ abdomen_overlap_bl: 0.02,
++ root_surface_fraction: 0.98,
++ radii_mm: (0.03740, 0.03520, 0.04400, 0.03740, 0.03300, 0.02728, 0.02200),
++ proximal_bend: 0.18,
++ distal_bend: -0.22,
++ pairs: (
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:0.75,azimuth_deg:43.0,extension:0.74,planar_bend_right:-1),
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:0.25,azimuth_deg:75.0,extension:0.74,planar_bend_right:-1),
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:-0.25,azimuth_deg:105.0,extension:0.74,planar_bend_right:-1),
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:-0.75,azimuth_deg:140.0,extension:0.74,planar_bend_right:-1),
++ ),
++)
+diff --git a/species/rigs/maratus_volans_male.ron b/species/rigs/maratus_volans_male.ron
+new file mode 100644
+--- /dev/null
++++ b/species/rigs/maratus_volans_male.ron
+@@ -0,0 +1,18 @@
++(
++ scientific_name: "Maratus volans",
++ rationale: "I6 reduced model; explicit hypothetical lengths and neutral geometry. Static screening unchanged.",
++ prosoma_missing_mm: (None,None,None),
++ abdomen_missing_mm: (None,None,None),
++ ground_clearance_mm: None,
++ abdomen_overlap_bl: 0.02,
++ root_surface_fraction: 0.98,
++ radii_mm: (0.03400, 0.03200, 0.04000, 0.03400, 0.03000, 0.02480, 0.02000),
++ proximal_bend: 0.18,
++ distal_bend: -0.22,
++ pairs: (
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:0.75,azimuth_deg:43.0,extension:0.74,planar_bend_right:-1),
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:0.25,azimuth_deg:75.0,extension:0.74,planar_bend_right:-1),
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:-0.25,azimuth_deg:105.0,extension:0.74,planar_bend_right:-1),
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:-0.75,azimuth_deg:140.0,extension:0.74,planar_bend_right:-1),
++ ),
++)
+diff --git a/species/rigs/misumena_vatia.ron b/species/rigs/misumena_vatia.ron
+new file mode 100644
+--- /dev/null
++++ b/species/rigs/misumena_vatia.ron
+@@ -0,0 +1,18 @@
++(
++ scientific_name: "Misumena vatia",
++ rationale: "I6 reduced model; explicit hypothetical lengths and neutral geometry. Static screening unchanged.",
++ prosoma_missing_mm: (None,None,None),
++ abdomen_missing_mm: (None,None,None),
++ ground_clearance_mm: None,
++ abdomen_overlap_bl: 0.02,
++ root_surface_fraction: 0.98,
++ radii_mm: (0.06375, 0.06000, 0.07500, 0.06375, 0.05625, 0.04650, 0.03750),
++ proximal_bend: 0.18,
++ distal_bend: -0.22,
++ pairs: (
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:0.75,azimuth_deg:38.0,extension:0.74,planar_bend_right:-1),
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:0.25,azimuth_deg:72.0,extension:0.74,planar_bend_right:-1),
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:-0.25,azimuth_deg:108.0,extension:0.74,planar_bend_right:-1),
++   (coxa_mm:None,trochanter_mm:None,patella_share:None,root_x_fraction:-0.75,azimuth_deg:146.0,extension:0.74,planar_bend_right:-1),
++ ),
++)
+diff --git a/tools/i6_live_smoke.py b/tools/i6_live_smoke.py
+new file mode 100644
+--- /dev/null
++++ b/tools/i6_live_smoke.py
+@@ -0,0 +1,20 @@
++#!/usr/bin/env python3
++import json,subprocess,sys
++from pathlib import Path
++
++def main():
++    binary=Path(sys.argv[1]).resolve();output=Path(sys.argv[2]).resolve();output.mkdir(parents=True,exist_ok=True)
++    with (output/'stderr.log').open('w') as err:
++        with subprocess.Popen([str(binary),str(output),'1','--community','--live'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,text=True,bufsize=1) as p:
++            def read():
++                line=p.stdout.readline()
++                if not line or line.startswith('ERR'):raise RuntimeError(line or 'engine ended')
++                return json.loads(line)
++            def cmd(s):
++                p.stdin.write(s+'\n');p.stdin.flush();return read()
++            f=read();assert f['bounds']==[250,175];assert len({a['species'] for a in f['animals']})==4
++            saved=cmd('step 17');assert cmd('save')==saved;cmd('step 31');assert cmd('load')==saved
++            assert cmd('quit')==saved
++            assert p.wait(timeout=10)==0
++    print('I6 four-species live protocol and exact load PASS')
++if __name__=='__main__':main()
+diff --git a/tools/i6_report.py b/tools/i6_report.py
+new file mode 100644
+--- /dev/null
++++ b/tools/i6_report.py
+@@ -0,0 +1,31 @@
++#!/usr/bin/env python3
++"""I6 evidence: no guarantee of survival; explicit functional gates."""
++import csv
++from pathlib import Path
++import sys
++
++def rows(path):
++    with path.open() as f:return list(csv.DictReader(f,delimiter='\t'))
++
++def main():
++    root=Path(sys.argv[1]); totals={}; errors=[]; result=[]
++    for scenario in ('world','seed913','seed2731','ambush','courtship','single'):
++        d=root/scenario
++        if not (d/'survival.tsv').is_file():errors.append('missing '+scenario);continue
++        life=rows(d/'survival.tsv');bio=rows(d/'biology.tsv');latest={r['id']:r for r in life}
++        for id,r in latest.items():
++            related=[b for b in bio if b['id']==id];b=related[-1]
++            vals=[scenario,id,r['species'],b['sex'],r['health'],r['hunger'],r['meals'],r['distance_mm'],r['death'],str(max(float(x['camouflage']) for x in related)),str(max(float(x['display']) for x in related)),b['pairings']]
++            result.append(vals)
++            if scenario in ('world','seed913','seed2731'):
++                totals[r['species']]=totals.get(r['species'],0)+int(r['meals'])
++        if scenario=='single' and any(float(b['display'])>0 or b['partner']!='None' for b in bio):errors.append('solitary display')
++    (root/'biology_summary.tsv').write_text('scenario\tid\tspecies\tsex\thealth\thunger\tmeals\tdistance_mm\tdeath\tmax_camouflage\tmax_display\taccepted_pairs\n'+'\n'.join('\t'.join(r) for r in result)+'\n')
++    # Ecological performance is a gate across independent worlds, not an
++    # individual survival guarantee. Unit tests check controlled mechanisms.
++    for species in ('maratus_volans','misumena_vatia'):
++        if totals.get(species,0)==0:errors.append('no spontaneous meal across independent worlds: '+species)
++    print('Spontaneous meals:',totals)
++    for e in errors:print('FAIL:',e)
++    return bool(errors)
++if __name__=='__main__':raise SystemExit(main())
+diff --git a/tools/run_i6_checks.sh b/tools/run_i6_checks.sh
+new file mode 100644
+--- /dev/null
++++ b/tools/run_i6_checks.sh
+@@ -0,0 +1,56 @@
++#!/usr/bin/env bash
++set -uo pipefail
++cd "$(dirname "$0")/.."
++out=${1:-out/naturalidade-i6}
++mkdir -p "$out"; out=$(cd "$out" && pwd)
++logs="$out/logs"; mkdir -p "$logs"; : > "$out/status.tsv"
++{ git rev-parse HEAD; git status --short; rustc --version; cargo --version; } > "$out/provenance.txt" 2>&1
++run() {
++    local name=$1; shift
++    printf '\n=== %s ===\n' "$name"
++    "$@" > "$logs/$name.log" 2>&1
++    local result=$?
++    if (( result == 0 )); then printf '%s\tPASS\n' "$name" | tee -a "$out/status.tsv"
++    else printf '%s\tFAIL (%s)\n' "$name" "$result" | tee -a "$out/status.tsv"; tail -n 100 "$logs/$name.log"; fi
++}
++run fmt cargo fmt --all -- --check
++run clippy cargo clippy --locked --workspace --all-targets -- -D warnings
++run new-biology cargo test --locked --release -p spider-bridge --test biology_i6
++run snapshot-tests cargo test --locked --release -p spider-bridge --test snapshot_i5
++run shared-tests cargo test --locked --release -p spider-bridge --test shared_life --test cognition_i4 --test social_interactions
++run legacy-tests cargo test --locked --release -p spider-bridge --lib --test procedural_hunt --test procedural_gait --test procedural_web --test planar_web
++run build cargo build --locked --release -p spider-bridge --example procedural_world
++bin=target/release/examples/procedural_world
++if [[ -x "$bin" ]] && grep -q $'^build\tPASS$' "$out/status.tsv"; then
++    run world "$bin" "$out/world" 180 --community --seed 45 --replay
++    run seed913 "$bin" "$out/seed913" 180 --community --seed 913
++    run seed2731 "$bin" "$out/seed2731" 180 --community --seed 2731
++    run ambush "$bin" "$out/ambush" 20 --phidippus 0 --trochosa 0 --misumena 1 --no-prey --encounter ambush --replay
++    run courtship "$bin" "$out/courtship" 40 --phidippus 0 --trochosa 0 --maratus 1 --maratus-females 1 --no-prey --encounter courtship --replay
++    run single "$bin" "$out/single" 30 --phidippus 0 --trochosa 0 --maratus 1 --no-prey --replay
++    run scarcity "$bin" "$out/scarcity" 900 --phidippus 0 --trochosa 0 --maratus 1 --misumena 1 --no-prey --no-water
++    run resume "$bin" "$out/resume" 15 --resume "$out/world/world.ron"
++    run uninterrupted "$bin" "$out/uninterrupted" 195 --community --seed 45
++    run fingerprint cmp "$out/resume/fingerprint.txt" "$out/uninterrupted/fingerprint.txt"
++    run live-smoke python3 tools/test_live_world.py "$bin" "$out/live-smoke"
++    run i6-live-smoke python3 tools/i6_live_smoke.py "$bin" "$out/live-new"
++    for name in world ambush courtship single; do
++        if [[ -f "$out/$name/world.jsonl" ]]; then run "html-$name" python3 tools/shared_world_viewer.py "$out/$name/world.jsonl" "$out/$name.html"; fi
++    done
++    run biology-gate python3 tools/i6_report.py "$out"
++fi
++(
++ cd "$out" || exit 1
++ python3 - <<'PYZIP'
++from pathlib import Path
++from zipfile import ZipFile, ZIP_DEFLATED
++name='aranhapet-naturalidade-i6-resultados.zip'
++with ZipFile(name,'w',ZIP_DEFLATED,compresslevel=5) as z:
++    for p in sorted(Path('.').rglob('*')):
++        if p.is_file() and p.name not in {name,'.live.lock'} and p.suffix!='.jsonl':
++            z.write(p,p.as_posix())
++PYZIP
++)
++cat "$out/status.tsv"
++printf '\nResultados: %s/aranhapet-naturalidade-i6-resultados.zip\n' "$out"
++if grep -q $'\tFAIL' "$out/status.tsv"; then exit 1; fi

@@ -263,6 +263,10 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--phidippus", type=int)
     parser.add_argument("--trochosa", type=int)
+    parser.add_argument("--maratus", type=int)
+    parser.add_argument("--maratus-females", type=int)
+    parser.add_argument("--misumena", type=int)
+    parser.add_argument("--community", action="store_true")
     parser.add_argument("--prey-spacing", type=int)
     parser.add_argument("--no-prey", action="store_true")
     parser.add_argument("--no-water", action="store_true")
@@ -281,7 +285,7 @@ def main():
     checkpoint = output / "world.ron"
     checkpoint_existed = checkpoint.exists()
     configured = (args.seed is not None or args.phidippus is not None or
-                  args.trochosa is not None or args.prey_spacing is not None or
+                  args.trochosa is not None or args.maratus is not None or args.maratus_females is not None or args.misumena is not None or args.community or args.prey_spacing is not None or
                   args.no_prey or args.no_water)
     if checkpoint.exists() and args.fresh:
         parser.error("para começar outro mundo, use um novo --output; checkpoint preservado")
@@ -291,7 +295,9 @@ def main():
             parser.error("checkpoint existente usa configuração salva; escolha outro --output")
         extra += ["--resume", str(checkpoint)]
     else:
-        for key in ("seed", "phidippus", "trochosa", "prey_spacing"):
+        if args.community:
+            extra += ["--community"]
+        for key in ("seed", "phidippus", "trochosa", "maratus", "maratus_females", "misumena", "prey_spacing"):
             value = getattr(args, key)
             if value is not None:
                 extra += ["--" + key.replace("_", "-"), str(value)]

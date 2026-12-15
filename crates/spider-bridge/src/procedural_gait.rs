@@ -259,12 +259,58 @@ impl ProceduralGait {
 
 impl ProceduralGait {
     pub fn load(root: &Path, species: Species) -> Result<Self, String> {
+        Self::load_taxon(root, crate::biology::Taxon::legacy(species))
+    }
+    pub(crate) fn load_taxon(root: &Path, taxon: crate::biology::Taxon) -> Result<Self, String> {
+        use crate::biology::Taxon;
+        let species = taxon.controller();
         let root = root.join("species");
-        let file = format!("{}.ron", species.id());
+        let file = format!("{}.ron", taxon.rig_id());
         let morphology = Morphology::load(&root.join("morphology").join(&file))?;
         let model = RigModel::load(&root.join("rigs").join(&file))?;
         let limits = AuditLimits::load(&root.join("biomechanics/generic.ron"))?;
-        let rig = ResearchRig::build(&morphology, &model, REFERENCE_L, limits)?;
+        let rig = if taxon.novel() {
+            // Search only declared neutral-posture hypotheses. Anatomy and
+            // existing static clearances remain fixed; no generic fallback.
+            let mut accepted = None;
+            let mut last = String::new();
+            'poses: for angles in [
+                model.pairs.map(|p| p.azimuth_deg),
+                [43.0, 75.0, 105.0, 140.0],
+                [35.0, 70.0, 110.0, 150.0],
+                [40.0, 78.0, 112.0, 146.0],
+                [48.0, 82.0, 116.0, 155.0],
+            ] {
+                for extension in [0.74, 0.70, 0.78, 0.81] {
+                    for root_x in [
+                        [0.75, 0.25, -0.25, -0.75],
+                        [0.84, 0.28, -0.28, -0.84],
+                        [0.90, 0.30, -0.30, -0.90],
+                    ] {
+                        let mut candidate = model.clone();
+                        for ((pair, angle), root) in
+                            candidate.pairs.iter_mut().zip(angles).zip(root_x)
+                        {
+                            pair.azimuth_deg = angle;
+                            pair.extension = extension;
+                            pair.root_x_fraction = root;
+                        }
+                        match ResearchRig::build(&morphology, &candidate, REFERENCE_L, limits) {
+                            Ok(r) => {
+                                accepted = Some(r);
+                                break 'poses;
+                            }
+                            Err(e) => last = e,
+                        }
+                    }
+                }
+            }
+            accepted.ok_or_else(|| {
+                format!("{}: no admissible I6 neutral pose: {last}", taxon.rig_id())
+            })?
+        } else {
+            ResearchRig::build(&morphology, &model, REFERENCE_L, limits)?
+        };
         let group = rig
             .legs
             .iter()
@@ -283,7 +329,27 @@ impl ProceduralGait {
             .iter()
             .map(|leg| leg.home.len())
             .fold(0.0, f64::max);
-        let profile = species.profile();
+        let profile = match taxon {
+            Taxon::MaratusMale | Taxon::MaratusFemale => GaitProfile::new(
+                1.9 * REFERENCE_L,
+                3.0,
+                Vec2::new(30.0, 14.0),
+                0.64,
+                7.0,
+                Vec2::new(24.0, 10.0),
+                (9.0, 13.0, 0.58),
+            ),
+            Taxon::Misumena => GaitProfile::new(
+                1.25 * REFERENCE_L,
+                1.9,
+                Vec2::new(27.0, 27.0),
+                0.67,
+                6.0,
+                Vec2::new(22.0, 22.0),
+                (7.0, 9.0, 1.0),
+            ),
+            _ => species.profile(),
+        };
         Ok(Self {
             diagonal_cadence_boost: if species == Species::Phidippus {
                 0.4

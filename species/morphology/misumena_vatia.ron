@@ -1,0 +1,16 @@
+(
+ scientific_name: "Misumena vatia",
+ family: "Thomisidae",
+ specimen: "I6 female engineering phenotype; no specimen-level segment measurements",
+ source: "https://www.araneae.nmbe.ch/data/1375; https://european-arachnology.org/esa/?page_id=425",
+ body_reference: Hypothesis(8.5),
+ prosoma: (Hypothesis(3.50000), Hypothesis(3.20000), Hypothesis(1.50000)),
+ abdomen: (Hypothesis(5.00000), Hypothesis(4.60000), Hypothesis(2.20000)),
+ ground_clearance: Hypothesis(0.92),
+ legs: (
+   (segments: (Hypothesis(1.18650), Hypothesis(0.73450), Hypothesis(2.88150), Hypothesis(1.52550), Hypothesis(2.14700), Hypothesis(1.63850), Hypothesis(1.18650)), published_total_mm: 11.3, coverage: AllSeven, patella_tibia_mm: None),
+   (segments: (Hypothesis(1.09200), Hypothesis(0.67600), Hypothesis(2.65200), Hypothesis(1.40400), Hypothesis(1.97600), Hypothesis(1.50800), Hypothesis(1.09200)), published_total_mm: 10.4, coverage: AllSeven, patella_tibia_mm: None),
+   (segments: (Hypothesis(0.72450), Hypothesis(0.44850), Hypothesis(1.75950), Hypothesis(0.93150), Hypothesis(1.31100), Hypothesis(1.00050), Hypothesis(0.72450)), published_total_mm: 6.9, coverage: AllSeven, patella_tibia_mm: None),
+   (segments: (Hypothesis(0.78750), Hypothesis(0.48750), Hypothesis(1.91250), Hypothesis(1.01250), Hypothesis(1.42500), Hypothesis(1.08750), Hypothesis(0.78750)), published_total_mm: 7.5, coverage: AllSeven, patella_tibia_mm: None),
+ ),
+)

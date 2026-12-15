@@ -30,7 +30,7 @@ let cursor=0,playing=true,last=null,previous=-1;
 $('seek').max=data.length-1;
 $('play').onclick=()=>{if(cursor>=data.length-1)cursor=0;playing=!playing;$('play').textContent=playing?'Pausar':'Reproduzir';last=null};
 $('seek').oninput=()=>{cursor=Number($('seek').value);playing=false;$('play').textContent='Reproduzir';last=null};
-const names={phidippus_regius:'Phidippus',trochosa_ruricola:'Trochosa'}, colors=['#314c62','#75513b'];
+const names={phidippus_regius:'Phidippus',trochosa_ruricola:'Trochosa',maratus_volans:'Maratus',misumena_vatia:'Misumena'}, colors={phidippus_regius:'#314c62',trochosa_ruricola:'#75513b',maratus_volans:'#654b91',misumena_vatia:'#c6a63f'};
 const routineNames={None:'',Groom:'limpeza',Inspect:'inspeção',Shelter:'buscar repouso'};
 const socialNames={None:'',Evade:'evadir',Threat:'defesa',Stalk:'espreitar',Ambush:'emboscar',Strike:'agarrar',Feed:'alimentar-se da aranha'};
 const preyColors={ant:'#604030',fly:'#446d74',cricket:'#65783b',caterpillar:'#9e8131'};
@@ -56,6 +56,7 @@ function draw(f){
   const diag=$('diagnostic').checked;
   if(diag){ctx.strokeStyle='#ced1ca';ctx.lineWidth=.1;for(let x=-f.bounds[0]/2;x<=f.bounds[0]/2;x+=10){ctx.beginPath();ctx.moveTo(x,-f.bounds[1]/2);ctx.lineTo(x,f.bounds[1]/2);ctx.stroke()}
   for(let y=-f.bounds[1]/2;y<=f.bounds[1]/2;y+=10){ctx.beginPath();ctx.moveTo(-f.bounds[0]/2,y);ctx.lineTo(f.bounds[0]/2,y);ctx.stroke()}}
+  for(const [x,y,r,yellow] of (f.patches||[])){ctx.fillStyle=yellow?'#e8d88e':'#f8f8f0';ctx.beginPath();ctx.arc(x,y,r,0,2*Math.PI);ctx.fill();}
   for(const [x,y,x2,y2] of f.obstacles){ctx.fillStyle='#9a9b94';ctx.fillRect(x,y,x2-x,y2-y)}
   if(f.water){ctx.fillStyle=f.water[2]?'#559caf':'#a8b6b8';ctx.beginPath();ctx.ellipse(f.water[0],f.water[1],2.2,2.2,0,0,Math.PI*2);ctx.fill()}
   for(const p of f.insects){
@@ -65,7 +66,7 @@ function draw(f){
   }
   for(const a of f.animals){
     if(a.carcassConsumed)continue;
-    const color=colors[a.species==='phidippus_regius'?0:1];ctx.globalAlpha=a.dead?.4:1;
+    const color=a.species==='misumena_vatia'?`rgb(${Math.round(245-8*(a.pigment||0))},${Math.round(245-37*(a.pigment||0))},${Math.round(235-151*(a.pigment||0))})`:colors[a.species]||'#555';ctx.globalAlpha=a.dead?.4:1;
     if(diag && a.cue && a.social && a.social!=='None'){ctx.strokeStyle='#98612a';ctx.lineWidth=.25;ctx.setLineDash([1,1]);ctx.beginPath();ctx.moveTo(a.center[0],a.center[1]);ctx.lineTo(...a.cue.point);ctx.stroke();ctx.setLineDash([]);}
     for(const l of a.legs){
       if(!l.joints)continue;ctx.strokeStyle=diag?(l.stance?'#24734c':'#bf7d20'):color;ctx.lineWidth=.46;ctx.beginPath();
@@ -73,7 +74,8 @@ function draw(f){
       if(diag){const p=l.joints.at(-1);ctx.fillStyle=ctx.strokeStyle;ctx.beginPath();ctx.arc(p[0],p[1],.3,0,Math.PI*2);ctx.fill()}
     }
     for(const [center,r] of a.bodies){ctx.fillStyle=color;ctx.beginPath();ctx.ellipse(center[0],center[1]-center[2]*.12,r[0],r[1],a.yaw,0,Math.PI*2);ctx.fill()}
-    if(diag){ctx.fillStyle=color;ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
+    if(diag && a.display>0){ctx.strokeStyle='#654b91';ctx.lineWidth=.3;ctx.beginPath();ctx.arc(a.center[0],a.center[1],a.length*.7,0,2*Math.PI);ctx.stroke();}
+    if(diag){ctx.fillStyle='#333';ctx.font='2px system-ui';ctx.fillText(`${names[a.species]} #${a.id}${a.courtship!=null?' cortejo':''}${a.species==='misumena_vatia'?' camo '+Math.round((a.camouflage||0)*100)+'%':''} ${socialNames[a.social]||routineNames[a.routine]||a.phase} · z=${a.center[2].toFixed(1)}`,a.center[0]+2,a.center[1]-2)}
     ctx.globalAlpha=1;
   }
   ctx.fillStyle='#555';ctx.font='2px system-ui';ctx.fillText('10 mm',-f.bounds[0]/2+3,f.bounds[1]/2-5);ctx.lineWidth=.4;ctx.beginPath();ctx.moveTo(-f.bounds[0]/2+3,f.bounds[1]/2-3);ctx.lineTo(-f.bounds[0]/2+13,f.bounds[1]/2-3);ctx.strokeStyle='#555';ctx.stroke();
@@ -106,7 +108,7 @@ def load_trace(path):
             if previous is not None and tick - previous != 4:
                 raise ValueError("shared replay must be sampled every four ticks")
             previous = tick
-            if frame["bounds"] != [200, 140] or not 1 <= len(frame["animals"]) <= 8:
+            if frame["bounds"] not in ([200, 140], [250, 175]) or not 1 <= len(frame["animals"]) <= 8:
                 raise ValueError("invalid shared arena")
             current = [(a["id"], a["species"]) for a in frame["animals"]]
             if len({a[0] for a in current}) != len(current) or (identity is not None and current != identity):

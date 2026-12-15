@@ -294,6 +294,23 @@ impl Perception {
         Ok(())
     }
 
+    /// Reduced functional tuning for independently scaled phenotypes.
+    pub fn specialize_ranges(
+        &mut self,
+        peripheral: f64,
+        inspection: f64,
+        half_angle: f64,
+        ground: f64,
+        ground_gain: f64,
+        period: f64,
+    ) {
+        self.profile.peripheral.range = peripheral;
+        self.profile.peripheral.half_angle = half_angle.to_radians();
+        self.profile.inspection.range = inspection;
+        self.profile.ground_range = ground;
+        self.profile.ground_gain = ground_gain;
+        self.profile.period = period;
+    }
     pub fn elapsed(&self) -> f64 {
         self.now
     }

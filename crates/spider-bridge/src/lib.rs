@@ -5,6 +5,7 @@
 extern crate self as spider_bridge;
 pub mod r5_profile;
 
+pub mod biology;
 pub mod biomechanics;
 pub mod brain_host;
 pub mod capability_units;

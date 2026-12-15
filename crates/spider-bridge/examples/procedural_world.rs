@@ -1,5 +1,5 @@
 //! Run the integrated flat habitat, or resume an exact deterministic checkpoint.
-use spider_bridge::shared_life::{Config, Encounter, SharedLife, HEIGHT_MM, WIDTH_MM};
+use spider_bridge::shared_life::{Config, Encounter, SharedLife};
 use spider_core::vec3::Vec3;
 use std::{
     env,
@@ -18,15 +18,26 @@ fn frame(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
         "{{\"tick\":{},\"seconds\":{:.6},\"bounds\":[{},{}],\"water\":",
         world.tick(),
         world.elapsed(),
-        WIDTH_MM,
-        HEIGHT_MM
+        world.dimensions().0,
+        world.dimensions().1
     )?;
     if let Some(p) = world.water() {
         write!(out, "[{},{},{}]", p.x, p.y, u8::from(world.water_ready()))?;
     } else {
         write!(out, "null")?;
     }
-    write!(out, ",\"obstacles\":[")?;
+    write!(out, ",\"patches\":[")?;
+    for (i, p) in world.patches().iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?;
+        }
+        write!(
+            out,
+            "[{}, {}, {}, {}]",
+            p.center.x, p.center.y, p.radius, p.yellow
+        )?;
+    }
+    write!(out, "],\"obstacles\":[")?;
     for (i, rect) in world.arena().obstacles().iter().enumerate() {
         if i > 0 {
             write!(out, ",")?;
@@ -49,7 +60,7 @@ fn frame(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
         let n = hunt.needs();
         let v = a.vitality();
         write!(out, "{{\"id\":{},\"species\":\"{}\",\"phase\":\"{:?}\",\"length\":{:.4},\"health\":{:.5},\"hunger\":{:.5},\"energy\":{:.5},\"fatigue\":{:.5},\"hydration\":{:.5},\"curiosity\":{:.5},\"fear\":{:.5},\"meals\":{},\"distance\":{:.3},\"yaw\":{:.6},\"dead\":{},\"target\":",
-            index, a.species().id(), hunt.phase(), a.body_mm(), v.health, n.hunger,
+            index, a.taxon().id(), hunt.phase(), a.body_mm(), v.health, n.hunger,
             n.energy, n.fatigue, n.hydration, n.curiosity, n.fear, a.meals(),
             a.distance_mm(), pose.body.yaw, v.death.is_some())?;
         if let Some(id) = a.target() {
@@ -78,6 +89,13 @@ fn frame(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
         write!(out,",\"routine\":\"{:?}\",\"traits\":[{:.3},{:.3},{:.3},{:.3}],\"risk\":{:.4},\"knownCells\":{},\"socialPeer\":",hunt.routine(),t.boldness,t.curiosity,t.activity,t.aggression,cognition.risk(a.center(),world.tick()),cognition.places(world.tick()).count())?;
         if let Some(peer) = a.social_peer() {
             write!(out, "{peer}")?;
+        } else {
+            write!(out, "null")?;
+        }
+        let bio = a.biology();
+        write!(out,",\"sex\":\"{}\",\"pigment\":{},\"camouflage\":{},\"display\":{},\"signal\":{},\"receptive\":{},\"pairings\":{},\"courtship\":",a.taxon().sex(),bio.pigment,bio.contrast_reduction,bio.display,bio.signal,bio.receptive,bio.pairings)?;
+        if let Some(id) = bio.partner {
+            write!(out, "{id}")?;
         } else {
             write!(out, "null")?;
         }
@@ -144,7 +162,7 @@ fn report(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
         let n = a.hunt().needs();
         let v = a.vitality();
         writeln!(out, "{:.3}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.3}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}",
-            world.elapsed(), a.species().id(), v.health, n.hunger, n.energy, n.fatigue,
+            world.elapsed(), a.taxon().id(), v.health, n.hunger, n.energy, n.fatigue,
             n.hydration, a.meals(), a.distance_mm(), v.death, world.insects().len(),
             t.spawned, t.captures, t.escapes, t.consumed, t.carcasses, t.attempts, t.drinks, a.hunt().phase(),a.social_mode(),a.peer_meals(),t.encounters,t.evades,t.displays,t.peer_attacks,t.peer_jumps,t.peer_bites,t.peer_kills,t.peer_meals,id,a.hunt().routine(),a.cognition().places(world.tick()).count(),a.cognition().routine_entries[0],a.cognition().routine_entries[1],a.cognition().routine_entries[2],a.cognition().learning.hunt.attempts,a.cognition().learning.attack.attempts)?;
     }
@@ -154,7 +172,7 @@ fn report(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let output = PathBuf::from(args.next().ok_or(
-        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay|--live] [--encounter face|jump|wolf|corner] [--phidippus N] [--trochosa N]")?);
+        "usage: procedural_world OUTPUT SECONDS [--seed N] [--no-prey] [--no-water] [--prey-spacing N] [--resume FILE] [--replay|--live] [--encounter face|jump|wolf|corner|courtship|ambush] [--phidippus N] [--trochosa N] [--community] [--maratus N] [--maratus-females N] [--misumena N]")?);
     let seconds = args.next().ok_or("missing seconds")?.parse::<u64>()?;
     if !(1..=3600).contains(&seconds) {
         return Err("seconds must be 1–3600".into());
@@ -166,6 +184,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut live = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--community" => {
+                config.maratus = 1;
+                config.misumena = 1;
+                configured = true;
+            }
+            "--maratus" => {
+                config.maratus = args.next().ok_or("missing Maratus male count")?.parse()?;
+                configured = true;
+            }
+            "--maratus-females" => {
+                config.maratus_females =
+                    args.next().ok_or("missing Maratus female count")?.parse()?;
+                configured = true;
+            }
+            "--misumena" => {
+                config.misumena = args.next().ok_or("missing Misumena count")?.parse()?;
+                configured = true;
+            }
             "--replay" => replay = true,
             "--live" => live = true,
             "--phidippus" => {
@@ -182,6 +218,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some("jump") => Encounter::Jump,
                     Some("wolf") => Encounter::Wolf,
                     Some("corner") => Encounter::Corner,
+                    Some("courtship") => Encounter::Courtship,
+                    Some("ambush") => Encounter::Ambush,
                     _ => return Err("unknown encounter fixture".into()),
                 };
                 configured = true;
@@ -224,6 +262,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return live_loop(world, &root, &output);
     }
+    let mut biology = BufWriter::new(File::create(output.join("biology.tsv"))?);
+    writeln!(biology,"seconds\tid\tspecies\tsex\tpigment\tcamouflage\tpartner\tdisplay\tsignal\treceptive\taccepted_ticks\tpairings")?;
     let mut timeline = BufWriter::new(File::create(output.join("survival.tsv"))?);
     writeln!(timeline, "seconds\tspecies\thealth\thunger\tenergy\tfatigue\thydration\tmeals\tdistance_mm\tdeath\tpopulation\tspawned\tcaptures\tescapes\tconsumed\tcarcasses\tattempts\tdrinks\tphase\tsocial\tpeer_meals_individual\tencounters\tevades\tdisplays\tpeer_attacks\tpeer_jumps\tpeer_bites\tpeer_kills\tpeer_meals\tid\troutine\tknown_cells\tgrooms\tinspections\tshelters\tlearned_hunts\tlearned_attacks")?;
     let mut trace = if replay {
@@ -233,6 +273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let stride = if replay { 4 } else { 240 };
     report(&mut timeline, &world)?;
+    biology_report(&mut biology, &world)?;
     if let Some(out) = &mut trace {
         frame(out, &world)?;
     }
@@ -243,9 +284,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if (offset * stride).is_multiple_of(240) {
             report(&mut timeline, &world)?;
+            biology_report(&mut biology, &world)?;
         }
     }
     timeline.flush()?;
+    biology.flush()?;
     if let Some(out) = &mut trace {
         out.flush()?;
     }
@@ -279,7 +322,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             writeln!(
                 memory,
                 "{id}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{:.6}",
-                a.species().id(),
+                a.taxon().id(),
                 p.position.x,
                 p.position.y,
                 p.visits,
@@ -298,7 +341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             writeln!(
                 learning,
                 "{id}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{skill}\t{}\t{}\t{:.6}",
-                a.species().id(),
+                a.taxon().id(),
                 t.boldness,
                 t.curiosity,
                 t.activity,
@@ -393,5 +436,27 @@ fn live_loop(
     }
     // EOF is an orderly close, not a reset of the world.
     world.save(&checkpoint)?;
+    Ok(())
+}
+
+fn biology_report(out: &mut impl Write, world: &SharedLife) -> std::io::Result<()> {
+    for (id, a) in world.animals().iter().enumerate() {
+        let b = a.biology();
+        writeln!(
+            out,
+            "{:.3}\t{id}\t{}\t{}\t{:.6}\t{:.6}\t{:?}\t{:.6}\t{:.6}\t{}\t{}\t{}",
+            world.elapsed(),
+            a.taxon().id(),
+            a.taxon().sex(),
+            b.pigment,
+            b.contrast_reduction,
+            b.partner,
+            b.display,
+            b.signal,
+            b.receptive,
+            b.accepted_ticks,
+            b.pairings
+        )?;
+    }
     Ok(())
 }

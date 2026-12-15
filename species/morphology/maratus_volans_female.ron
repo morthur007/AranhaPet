@@ -1,0 +1,16 @@
+(
+ scientific_name: "Maratus volans",
+ family: "Salticidae",
+ specimen: "I6 female engineering phenotype; no specimen-level segment measurements",
+ source: "https://doi.org/10.1371/journal.pone.0025390; https://keys.lucidcentral.com/salticidae/key/salticidae/Media/Html/entities/maratus_karsch_1878.htm",
+ body_reference: Hypothesis(5.0),
+ prosoma: (Hypothesis(1.95000), Hypothesis(1.65000), Hypothesis(1.00000)),
+ abdomen: (Hypothesis(3.05000), Hypothesis(1.95000), Hypothesis(1.30000)),
+ ground_clearance: Hypothesis(0.56),
+ legs: (
+   (segments: (Hypothesis(0.43050), Hypothesis(0.26650), Hypothesis(1.04550), Hypothesis(0.55350), Hypothesis(0.77900), Hypothesis(0.59450), Hypothesis(0.43050)), published_total_mm: 4.1, coverage: AllSeven, patella_tibia_mm: None),
+   (segments: (Hypothesis(0.39375), Hypothesis(0.24375), Hypothesis(0.95625), Hypothesis(0.50625), Hypothesis(0.71250), Hypothesis(0.54375), Hypothesis(0.39375)), published_total_mm: 3.75, coverage: AllSeven, patella_tibia_mm: None),
+   (segments: (Hypothesis(0.44100), Hypothesis(0.27300), Hypothesis(1.07100), Hypothesis(0.56700), Hypothesis(0.79800), Hypothesis(0.60900), Hypothesis(0.44100)), published_total_mm: 4.2, coverage: AllSeven, patella_tibia_mm: None),
+   (segments: (Hypothesis(0.50400), Hypothesis(0.31200), Hypothesis(1.22400), Hypothesis(0.64800), Hypothesis(0.91200), Hypothesis(0.69600), Hypothesis(0.50400)), published_total_mm: 4.8, coverage: AllSeven, patella_tibia_mm: None),
+ ),
+)
