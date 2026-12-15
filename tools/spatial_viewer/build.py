@@ -37,7 +37,7 @@ def read_rig(frame):
     }
 
 
-HUNT_PHASES = {"Observe", "Rest", "Orient", "Approach", "Pursue", "Intercept", "Search", "Stalk", "Prepare",
+HUNT_PHASES = {"Explore", "Drink", "Observe", "Rest", "Orient", "Approach", "Pursue", "Intercept", "Search", "Stalk", "Prepare",
                "Impulse", "Flight", "Lunge", "Land", "Recover", "Feed", "Done"}
 PREY_STATES = {"Free", "Detected", "Attacked", "Held", "Immobilized", "Escaped", "Consumed"}
 ECO_EVENTS = {"Landed", "TookOff", "Vibration", "Detected", "Attacked",
@@ -75,7 +75,7 @@ def read_hunt(hunt):
             "prey": prey, "obstacles": obstacles}
 
 
-WEB_PHASES = {"Survey", "Rest", "Weave", "Watch", "Respond", "Wrap", "Feed", "Repair", "Done"}
+WEB_PHASES = {"Drink", "Survey", "Rest", "Weave", "Watch", "Respond", "Wrap", "Feed", "Repair", "Done"}
 WEB_EVENTS = {"Laid", "Crossed", "Bypassed", "Snared", "Escaped", "Broken",
               "Vibration", "Repaired", "Immobilized", "Fed"}
 VISITOR_STATES = {"Crossing", "Bypassed", "Escaped", "Retained", "Immobilized", "Consumed"}
@@ -226,6 +226,17 @@ def read_frames(path):
                 frame["needs"] = read_needs(f["needs"])
             if "experience" in f:
                 frame["experience"] = read_experience(f["experience"])
+            if "life" in f:
+                life = f["life"]
+                if (not isinstance(life, dict)
+                        or not finite_vector([life.get("seconds"), life.get("rate"), life.get("health")], 3)
+                        or life["seconds"] < 0 or not 1 <= life["rate"] <= 60
+                        or not 0 <= life["health"] <= 1
+                        or type(life.get("meals")) is not int or life["meals"] < 0
+                        or life.get("death") not in (None, "Starvation", "Dehydration", "Exhaustion")):
+                    raise ValueError("invalid vital state")
+                frame["life"] = {key: life[key] for key in ("seconds", "health", "meals", "death")}
+                frame["tickRate"] = life["rate"]
             frames.append(frame)
     if not frames:
         raise ValueError("empty pose trace")

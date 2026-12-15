@@ -3,7 +3,6 @@ use spider_bridge::{
     procedural_gait::Species,
     procedural_hunt::{Hunt, HuntPhase},
 };
-use spider_core::Vec2;
 use spider_eco::ground::Kind;
 use std::{
     env,
@@ -17,52 +16,8 @@ mod procedural_perception;
 #[path = "common/procedural_pose.rs"]
 mod procedural_pose;
 
-fn xy(p: Vec2) -> [f64; 2] {
-    [p.x, p.y]
-}
-
-fn write(
-    out: &mut impl Write,
-    hunt: &Hunt,
-    species: Species,
-    tick: u64,
-    speed_bl_s: f64,
-) -> std::io::Result<()> {
-    let mut frame = hunt.frame().clone();
-    frame.tick = tick;
-    procedural_pose::write_pose(out, &frame, hunt.motor(), species, 1, |out| {
-        write!(
-            out,
-            ",\"hunt\":{{\"phase\":\"{:?}\",\"speedBL\":{speed_bl_s},\"events\":[",
-            hunt.phase()
-        )?;
-        for (i, event) in hunt.events().iter().enumerate() {
-            if i != 0 {
-                write!(out, ",")?;
-            }
-            write!(out, "\"{event:?}\"")?;
-        }
-        write!(out, "],\"prey\":[")?;
-        for (i, prey) in hunt.prey().iter().enumerate() {
-            if i != 0 {
-                write!(out, ",")?;
-            }
-            write!(out, "{{\"kind\":\"{}\",\"state\":\"{:?}\",\"position\":{:?},\"radius\":{},\"nutrition\":{},\"heading\":{}}}",
-                prey.kind.id(), prey.state, procedural_pose::point(prey.position), prey.radius(), prey.nutrition, prey.heading())?;
-        }
-        write!(out, "],\"obstacles\":[")?;
-        for (i, rect) in hunt.arena().obstacles().iter().enumerate() {
-            if i != 0 {
-                write!(out, ",")?;
-            }
-            write!(out, "{:?}", [xy(rect.min), xy(rect.max)])?;
-        }
-        write!(out, "]}}")?;
-        procedural_perception::write_senses(&mut *out, hunt.perception(), Some(0), None)?;
-        procedural_perception::write_needs(&mut *out, hunt.needs())?;
-        procedural_perception::write_experience(out, hunt.brain())
-    })
-}
+#[path = "common/hunt_trace.rs"]
+mod hunt_trace;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
@@ -141,7 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut tick = 0;
             let dt = hunt.motor().lab_tick_seconds();
             let body_length = hunt.motor().rig().body_length_u;
-            write(&mut trace, &hunt, species, tick, 0.0)?;
+            hunt_trace::write(&mut trace, &hunt, species, tick, 0.0, "")?;
             while hunt.phase() != HuntPhase::Done && tick < (12.0 / dt) as u64 {
                 let previous = hunt.frame().body.origin.xy();
                 hunt.step()?;
@@ -154,7 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _ => {}
                     }
                 }
-                write(&mut trace, &hunt, species, tick, speed)?;
+                hunt_trace::write(&mut trace, &hunt, species, tick, speed, "")?;
             }
             trace.flush()?;
             writeln!(

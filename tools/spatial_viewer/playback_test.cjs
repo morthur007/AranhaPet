@@ -90,6 +90,8 @@ elements.clear();
 const webStages = ['Weave', 'Watch', 'Repair', 'Done'];
 for (const pose of poses) {
     delete pose.hunt;
+    pose.life = {seconds: pose.tick / 10, health: pose.tick === 3 ? 0 : .8,
+        meals: 1, death: pose.tick === 3 ? 'Starvation' : null};
     pose.needs = {hunger: .58, energy: .7, fatigue: .3, hydration: .8,
         curiosity: .55, fear: pose.tick === 2 ? .4 : 0, silk: .6};
     pose.experience = {
@@ -147,4 +149,5 @@ assert.equal(element('play').textContent, 'Repetir');
 assert.match(element('experience-strategy').textContent, /Ir à presa rapidamente/);
 assert.match(element('experience-candidates').textContent, /71% estimado/);
 assert.match(element('experience-outcome').textContent, /sucesso.*custo 0.12/);
+assert.match(element('status').textContent, /Morte por inanição.*Refeições 1/);
 console.log('Web replay regression: PASS');

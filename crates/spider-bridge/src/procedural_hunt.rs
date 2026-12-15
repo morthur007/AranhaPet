@@ -1,6 +1,7 @@
 //! Deterministic skill controller for the flat-world hunt laboratory.
 use crate::{
     procedural_gait::{GroundCommand, ProceduralGait, Species},
+    procedural_habitat::{Water, WaterMemory},
     procedural_needs, procedural_senses,
 };
 use spider_brain::experience::{Brain, Experience, Opportunity, Strategy};
@@ -29,6 +30,8 @@ fn smooth(value: f64) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HuntPhase {
     Observe,
+    Explore,
+    Drink,
     Rest,
     Orient,
     Approach,
@@ -76,6 +79,12 @@ pub struct Hunt {
     search_index: usize,
     lunge_direction: Vec2,
     ground_trim: Vec2,
+    continuous: bool,
+    water: Option<Water>,
+    explore_index: usize,
+    travel_time: f64,
+    prey_age: f64,
+    meals: u64,
 }
 
 impl Hunt {
@@ -117,6 +126,12 @@ impl Hunt {
             search_index: 0,
             lunge_direction: Vec2::ZERO,
             ground_trim: Vec2::ZERO,
+            continuous: false,
+            water: None,
+            explore_index: 0,
+            travel_time: 0.0,
+            prey_age: 0.0,
+            meals: 0,
         })
     }
 
@@ -435,8 +450,132 @@ impl Hunt {
         )
     }
 
+    pub(crate) fn restore_interests(&mut self, places: &[(usize, [f64; 2])]) -> Result<(), String> {
+        if places.len() > 64 {
+            return Err("too many habitat landmarks".into());
+        }
+        for &(id, [x, y]) in places {
+            let point = Vec2::new(x, y);
+            if !point.is_finite() || !self.arena.clear(point, point, 0.0) {
+                return Err("invalid habitat landmark".into());
+            }
+            self.perception
+                .remember_place(LandmarkKind::Interest, id, point);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn water_memory(&self) -> Option<WaterMemory> {
+        self.water
+            .as_ref()
+            .map(|water| water.snapshot(self.tick as f64 * self.motor.lab_tick_seconds()))
+    }
+
+    pub(crate) fn restore_water(&mut self, memory: Option<WaterMemory>) -> Result<(), String> {
+        match (&mut self.water, memory) {
+            (Some(water), Some(memory)) => water.restore(memory),
+            (None, None) => Ok(()),
+            _ => Err("water source does not match saved habitat".into()),
+        }
+    }
+
+    pub(crate) fn continuous(mut self, water: bool) -> Self {
+        self.continuous = true;
+        self.prey.clear();
+        let l = self.motor.rig().body_length_u;
+        self.water = water.then(|| Water::new(Vec2::new(-1.4 * l, -1.5 * l)));
+        self
+    }
+
+    pub(crate) fn admit_prey(&mut self, kind: Kind, lane: usize) {
+        if !self.prey.is_empty() {
+            return;
+        }
+        let l = self.motor.rig().body_length_u;
+        let (point, direction) = match lane % 3 {
+            0 => (Vec2::new(2.3, 0.65), Vec2::new(1.0, 0.12)),
+            1 => (Vec2::new(4.2, -0.8), Vec2::new(-1.0, 0.35)),
+            _ => (Vec2::new(0.8, 2.8), Vec2::new(0.8, -0.6)),
+        };
+        self.prey.push(Prey::new(kind, point * l, direction, l));
+        self.prey_age = 0.0;
+    }
+
+    pub(crate) fn meals(&self) -> u64 {
+        self.meals
+    }
+
+    fn clear_prey(&mut self) {
+        self.brain.finish(false, 0.0);
+        self.prey.clear();
+        self.perception.forget_target(0);
+        self.last_sighting = None;
+        self.last_class = None;
+        self.inspected_prey = false;
+        self.enter(HuntPhase::Observe);
+    }
+
+    fn idle_in_habitat(&mut self, now: f64, dt: f64, hunter: Vec2, l: f64) -> Result<(), String> {
+        let before = self.frame.body;
+        let drinking = self
+            .water
+            .as_ref()
+            .filter(|water| self.needs().hydration < 0.51 && water.available(now))
+            .map(|water| water.point);
+        if self.physiology.needs_rest()
+            || self.phase == HuntPhase::Rest && !self.physiology.rested()
+        {
+            self.phase = HuntPhase::Rest;
+            self.ground(GroundCommand::default())?;
+        } else if let Some(point) = drinking {
+            self.phase = HuntPhase::Drink;
+            self.drive(point, 0.53, 0.10 * l)?;
+            if hunter.dist(point) < 0.23 * l {
+                let portion = self.water.as_mut().expect("active water source").take(now);
+                self.physiology.drink(portion)?;
+                self.enter(HuntPhase::Observe);
+            }
+        } else if self.physiology.wants_food() && self.needs().curiosity > 0.35 {
+            const ROUTE: [Vec2; 4] = [
+                Vec2::new(0.2, 0.0),
+                Vec2::new(2.8, 0.55),
+                Vec2::new(4.4, 1.7),
+                Vec2::new(0.0, 1.45),
+            ];
+            let point = ROUTE[self.explore_index] * l;
+            self.phase = HuntPhase::Explore;
+            self.travel_time += dt;
+            if hunter.dist(point) < 0.45 * l || self.travel_time > 5.0 {
+                self.explore_index = (self.explore_index + 1) % ROUTE.len();
+                self.travel_time = 0.0;
+                if hunter.dist(point) < 0.45 * l {
+                    self.perception.remember_place(
+                        LandmarkKind::Interest,
+                        self.explore_index + 100,
+                        point,
+                    );
+                }
+            }
+            let destination = ROUTE[self.explore_index] * l;
+            let forward = Vec2::from_angle(before.yaw);
+            let facing = forward.dot((destination - hunter).normalized_or_zero()) >= 0.96;
+            self.drive(destination, if facing { 0.20 } else { 0.0 }, 0.25 * l)?;
+        } else {
+            self.phase = HuntPhase::Observe;
+            self.ground(GroundCommand::default())?;
+        }
+        let effort = procedural_needs::effort(&self.motor, before, self.frame.body);
+        self.physiology.advance(
+            dt,
+            effort,
+            matches!(self.phase, HuntPhase::Rest | HuntPhase::Observe),
+        )?;
+        self.frame.tick = self.tick;
+        Ok(())
+    }
+
     pub fn step(&mut self) -> Result<(), String> {
-        if self.phase == HuntPhase::Done {
+        if self.phase == HuntPhase::Done && !self.continuous {
             return Ok(());
         }
         let dt = self.motor.lab_tick_seconds();
@@ -484,6 +623,55 @@ impl Hunt {
             if hunter.dist(place) < 0.75 * l && self.arena.clear(hunter, place, 0.0) {
                 self.perception
                     .remember_place(LandmarkKind::Interest, id, place);
+            }
+        }
+        if self.continuous {
+            if let Some(water) = &mut self.water {
+                if hunter.dist(water.point) < 3.0 * l && self.arena.clear(hunter, water.point, 0.0)
+                {
+                    water.observe();
+                    self.perception
+                        .remember_place(LandmarkKind::Interest, 200, water.point);
+                }
+            }
+            self.prey_age += dt;
+            if self.phase == HuntPhase::Done
+                || self.prey_age > 13.0
+                    && matches!(
+                        self.phase,
+                        HuntPhase::Observe
+                            | HuntPhase::Explore
+                            | HuntPhase::Drink
+                            | HuntPhase::Rest
+                            | HuntPhase::Orient
+                            | HuntPhase::Approach
+                            | HuntPhase::Pursue
+                            | HuntPhase::Intercept
+                            | HuntPhase::Stalk
+                            | HuntPhase::Search
+                    )
+            {
+                self.clear_prey();
+            }
+            let at_liberty = matches!(
+                self.phase,
+                HuntPhase::Observe | HuntPhase::Explore | HuntPhase::Drink | HuntPhase::Rest
+            );
+            if self.prey.is_empty()
+                || at_liberty
+                    && (self.perception.live(0).is_none()
+                        || !self.physiology.wants_food()
+                        || !self.physiology.can_strike()
+                        || self.needs().hydration < 0.46
+                            && self
+                                .water
+                                .as_ref()
+                                .is_some_and(|w| w.available(self.tick as f64 * dt)))
+            {
+                return self.idle_in_habitat(self.tick as f64 * dt, dt, hunter, l);
+            }
+            if matches!(self.phase, HuntPhase::Explore | HuntPhase::Drink) {
+                self.enter(HuntPhase::Observe);
             }
         }
         let halted = GroundCommand::default();
@@ -752,7 +940,7 @@ impl Hunt {
                     self.enter(HuntPhase::Observe);
                 }
             }
-            HuntPhase::Done => {}
+            HuntPhase::Done | HuntPhase::Explore | HuntPhase::Drink => {}
         }
         let grasp = self.grasp();
         self.events.extend(self.prey[0].handle(
@@ -780,7 +968,9 @@ impl Hunt {
         }
         self.brain.advance(dt, measured.max(skill_load));
         if self.prey[0].state == PreyState::Consumed {
-            self.brain.finish(true, self.prey[0].nutrition);
+            if self.brain.finish(true, self.prey[0].nutrition).is_some() {
+                self.meals += 1;
+            }
         } else if self.phase != HuntPhase::Search && self.events.contains(&Event::Escaped) {
             self.brain.finish(false, 0.0);
         }

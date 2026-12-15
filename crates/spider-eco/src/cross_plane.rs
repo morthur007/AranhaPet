@@ -24,6 +24,7 @@ pub struct Visitor {
     elapsed: f64,
     duration: f64,
     handling_time: f64,
+    retained_for: f64,
 }
 
 impl Visitor {
@@ -41,6 +42,7 @@ impl Visitor {
             elapsed: 0.0,
             duration: 0.82,
             handling_time: 0.0,
+            retained_for: 0.0,
         }
     }
 
@@ -66,6 +68,28 @@ impl Visitor {
     pub fn retain(&mut self, at: Vec2) {
         self.state = VisitorState::Retained;
         self.position = Vec3::from_xy(at, 0.0);
+    }
+
+    pub fn strain_silk(&mut self, dt: f64) -> bool {
+        if self.state != VisitorState::Retained {
+            return false;
+        }
+        self.retained_for += dt;
+        if self.retained_for < (6.0 / (0.5 + self.impact)).clamp(2.5, 9.0) {
+            return false;
+        }
+        self.state = VisitorState::Escaped;
+        // Exit along its lane on the next tick.
+        true
+    }
+
+    pub fn release(&mut self) {
+        if matches!(
+            self.state,
+            VisitorState::Retained | VisitorState::Immobilized
+        ) {
+            self.state = VisitorState::Escaped;
+        }
     }
 
     pub fn handle(&mut self, dt: f64) {

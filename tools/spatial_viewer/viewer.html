@@ -65,12 +65,12 @@ function drawPrey(prey, time, signedAltitude=false){
 
 const identity=p=>p;let index=0,playing=true,az=-.8,elev=.85,zoom=frames[0].hunt ? 0.55 : 1,dirty=true,last=null,carry=0;
 let fixedCenter=frames[0].body.slice(0,2);$('seek').max=frames.length-1;
-const huntPhase={Rest:'Descansar',Observe:'Observar',Orient:'Orientar',Approach:'Aproximar',Pursue:'Perseguir',Intercept:'Interceptar',Search:'Buscar último rastro',Stalk:'Espreita',Prepare:'Preparar salto',Impulse:'Impulsionar',Flight:'Em voo',Lunge:'Bote',Land:'Pousar',Recover:'Recuperar',Feed:'Alimentar-se',Done:'Alimentação concluída'};
+const huntPhase={Explore:'Explorar',Drink:'Buscar água',Rest:'Descansar',Observe:'Observar',Orient:'Orientar',Approach:'Aproximar',Pursue:'Perseguir',Intercept:'Interceptar',Search:'Buscar último rastro',Stalk:'Espreita',Prepare:'Preparar salto',Impulse:'Impulsionar',Flight:'Em voo',Lunge:'Bote',Land:'Pousar',Recover:'Recuperar',Feed:'Alimentar-se',Done:'Alimentação concluída'};
 const preyState={Free:'livre',Detected:'detectada',Attacked:'atacada',Held:'retida',Immobilized:'imobilizada',Escaped:'fugiu',Consumed:'consumida'};
 const preyKind={ant:'Formiga',fly:'Mosca',cricket:'Grilo',caterpillar:'Lagarta'};
 const strategyName={leap:'Salto direto',close_leap:'Aproximar mais antes do salto',predictive_lunge:'Bote com interceptação',close_lunge:'Bote de curta distância',swift_wrap:'Ir à presa rapidamente',deliberate_wrap:'Aproximar com cautela',sweep_last_sighting:'Varrer região do último avistamento',check_landmark:'Checar ponto de referência',wide_web:'Teia ampla',focused_web:'Teia compacta em outro ponto'};
 const senseChannel={peripheral:'Visão periférica',inspection:'Inspeção visual',ground:'Vibração terrestre',silk:'Vibração da teia'};
-const webPhase={Rest:'Descansar',Survey:'Procurar ancoragens',Weave:'Tecer',Watch:'Esperar na teia',Respond:'Ir até a presa',Wrap:'Envolver a presa',Feed:'Alimentar-se',Repair:'Reparar fio',Done:'Alimentação concluída'};
+const webPhase={Drink:'Buscar água',Rest:'Descansar',Survey:'Procurar ancoragens',Weave:'Tecer',Watch:'Esperar na teia',Respond:'Ir até a presa',Wrap:'Envolver a presa',Feed:'Alimentar-se',Repair:'Reparar fio',Done:'Alimentação concluída'};
 const webEvents={Laid:'Fio colocado',Crossed:'Cruzou o plano',Bypassed:'Cruzou sem tocar na teia',Snared:'Presa retida',Escaped:'Presa escapou',Broken:'Fio rompeu',Vibration:'Vibração chegou ao centro',Repaired:'Fio reparado',Immobilized:'Presa imobilizada',Fed:'Presa consumida'};
 const visitorState={Crossing:'em trânsito',Bypassed:'passou fora dos fios',Escaped:'escapou',Retained:'retida no plano',Immobilized:'imobilizada',Consumed:'consumida'};
 const events={Landed:'Pouso da presa',TookOff:'Decolagem da presa',Vibration:'Vibração',Detected:'Detecção',Attacked:'Ataque',Held:'Retenção',Escaped:'Fuga',Immobilized:'Imobilização',Consumed:'Consumo'};
@@ -171,7 +171,7 @@ const webDetail=()=>{
         ...Array.from(new Set(recent)).slice(-3).map(event=>webEvents[event])
     ].join(' · ');
 };
-const detail=f.web ? webDetail() : f.hunt
+let detail=f.web ? webDetail() : f.hunt
     ? [huntPhase[f.hunt.phase], ...(f.hunt.speedBL === undefined ? [] : [`${f.hunt.speedBL.toFixed(1)} BL/s`]), ...f.hunt.prey.map(p=>`${preyKind[p.kind]} ${preyState[p.state]}${p.nutrition>0?' '+Math.round(p.nutrition*100)+'%':''}`), ...f.hunt.events.map(event=>events[event])].join(' · ')
     : f.rig ? `${f.speed.toFixed(1)} u/s · ${f.yawRate.toFixed(2)} rad/s${f.limited?' · movimento limitado':''}` : `${f.issues} alertas shadow`;
 for(const cue of $('hunt-cues').children ?? []){
@@ -193,6 +193,11 @@ if(f.needs){
             $('need-value-'+need).textContent=Math.round(value*100)+'%';
         }
     }
+}
+if(f.life){
+    const cause={Starvation:'inanição',Dehydration:'desidratação',Exhaustion:'exaustão'};
+    const state=f.life.death ? 'Morte por '+cause[f.life.death] : 'Saúde '+Math.round(f.life.health*100)+'%';
+    detail+=` · Mundo ${f.life.seconds.toFixed(1)} s · ${state} · Refeições ${f.life.meals}`;
 }
 if(f.experience){
     $('experience-panel').hidden=false;

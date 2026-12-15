@@ -10,7 +10,9 @@ pub enum SenseSpecies {
     Latrodectus,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum PreyClass {
     Ant,
     Fly,
@@ -322,6 +324,11 @@ impl Perception {
         })
     }
 
+    /// Clear old evidence before an ecology slot is reused.
+    pub fn forget_target(&mut self, id: u64) {
+        self.readings.retain(|(target, _), _| *target != id);
+    }
+
     /// Identity survives a coarse reacquisition until the last inspection
     /// expires. It is never attached to new peripheral or vibration evidence.
     pub fn remembered_class(&self, id: u64) -> Option<PreyClass> {
@@ -350,6 +357,18 @@ impl Perception {
 
     pub fn places(&self) -> impl Iterator<Item = &Landmark> {
         self.places.values()
+    }
+
+    pub fn forget_web(&mut self) {
+        self.places
+            .retain(|(kind, _), _| *kind != LandmarkKind::SilkAnchor);
+        self.web.clear();
+    }
+
+    pub fn interests(&self) -> impl Iterator<Item = (usize, [f64; 2])> + '_ {
+        self.places.iter().filter_map(|(&(kind, id), place)| {
+            (kind == LandmarkKind::Interest).then_some((id, [place.position.x, place.position.y]))
+        })
     }
 
     /// Receive a pulse that has already propagated through real strands.

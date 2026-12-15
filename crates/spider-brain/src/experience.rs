@@ -3,9 +3,10 @@ use crate::{
     physiology::Needs,
     senses::{PreyClass, SenseSpecies},
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Opportunity {
     Prey(Option<PreyClass>),
     Silk,
@@ -13,7 +14,7 @@ pub enum Opportunity {
     WebSite,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Strategy {
     Leap,
     CloseLeap,
@@ -60,7 +61,7 @@ impl Strategy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Record {
     pub attempts: u64,
     pub successes: u64,
@@ -80,10 +81,19 @@ impl Record {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Experience(BTreeMap<(Opportunity, Strategy), Record>);
 
 impl Experience {
+    pub fn valid(&self) -> bool {
+        self.0.values().all(|row| {
+            row.successes <= row.attempts
+                && row.attempts < u64::MAX / 2
+                && (0.0..=1.0).contains(&row.mean_cost)
+                && (0.0..=1.0).contains(&row.mean_benefit)
+        })
+    }
+
     pub fn record(&self, context: Opportunity, skill: Strategy) -> Record {
         self.0.get(&(context, skill)).copied().unwrap_or_default()
     }

@@ -31,3 +31,14 @@ Consulte [`CANDIDATO_CORRIGIDO5.md`](CANDIDATO_CORRIGIDO5.md), [`docs/RELATORIO_
 ## Estágio 4
 
 Execute `bash tools/run_stage4_checks.sh` para validar o runtime canônico e medir o primeiro degrau da corrida. O estado do gate e o contrato da fachada estão em [docs/ESTAGIO4.md](docs/ESTAGIO4.md).
+
+## AranhaPet — vida contínua
+
+```sh
+cargo run --locked --release -p spider-bridge --example procedural_life -- out/vida 120 --replay
+```
+
+O modo procedural simula as três espécies, registra refeições e mortes,
+e salva a experiência de cada indivíduo. As opções de escassez, a
+retomada de uma sessão e o runner de replays estão em
+[docs/INTERVENCAO_4_5.md](docs/INTERVENCAO_4_5.md).

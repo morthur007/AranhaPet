@@ -1,6 +1,9 @@
 //! Autonomous planar cobweb construction, signal-driven response and repair.
 use crate::procedural_gait::{GroundCommand, ProceduralGait, Species};
-use crate::{procedural_needs, procedural_senses};
+use crate::{
+    procedural_habitat::{Water, WaterMemory},
+    procedural_needs, procedural_senses,
+};
 use spider_brain::experience::{Brain, Decision, Experience, Opportunity, Outcome, Strategy};
 use spider_brain::physiology::{Needs, Physiology};
 use spider_brain::senses::{LandmarkKind, Observer, Perception, Visual, WebCue};
@@ -20,6 +23,7 @@ use std::path::Path;
 pub enum WebPhase {
     Survey,
     Rest,
+    Drink,
     Weave,
     Watch,
     Respond,
@@ -134,6 +138,10 @@ pub struct WebSession {
     first_watch: Option<f64>,
     next_wave: usize,
     feeds: u32,
+    continuous: bool,
+    water: Option<Water>,
+    drink_resume: WebPhase,
+    response_started: f64,
 }
 
 impl WebSession {
@@ -210,6 +218,10 @@ impl WebSession {
             first_watch: None,
             next_wave: 0,
             feeds: 0,
+            continuous: false,
+            water: None,
+            drink_resume: WebPhase::Survey,
+            response_started: 0.0,
         })
     }
 
@@ -288,6 +300,7 @@ impl WebSession {
 
     fn choose_layout(&mut self) {
         let needs = self.needs();
+        self.site = self.arena.interests()[0];
         self.layout = self.brain.choose(Opportunity::WebSite, needs, 0.90);
         if self
             .layout
@@ -387,9 +400,83 @@ impl WebSession {
         Ok(())
     }
 
+    pub(crate) fn restore_interests(&mut self, places: &[(usize, [f64; 2])]) -> Result<(), String> {
+        if places.len() > 64 {
+            return Err("too many habitat landmarks".into());
+        }
+        for &(id, [x, y]) in places {
+            let point = Vec2::new(x, y);
+            if !point.is_finite() || !self.arena.clear(point, point, 0.0) {
+                return Err("invalid habitat landmark".into());
+            }
+            self.perception
+                .remember_place(LandmarkKind::Interest, id, point);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn water_memory(&self) -> Option<WaterMemory> {
+        self.water.as_ref().map(|water| water.snapshot(self.clock))
+    }
+
+    pub(crate) fn restore_water(&mut self, memory: Option<WaterMemory>) -> Result<(), String> {
+        match (&mut self.water, memory) {
+            (Some(water), Some(memory)) => water.restore(memory),
+            (None, None) => Ok(()),
+            _ => Err("water source does not match saved habitat".into()),
+        }
+    }
+
+    pub(crate) fn continuous(mut self, water: bool) -> Self {
+        self.continuous = true;
+        self.water = water.then(|| Water::new(Vec2::new(-135.0, 110.0)));
+        self
+    }
+
+    pub(crate) fn admit_visitor(&mut self, lane: usize) {
+        const LANES: [(Kind, Vec2, f64, f64); 6] = [
+            (Kind::Fly, Vec2::new(-32.0, 266.0), 0.24, 1.0),
+            (Kind::Cricket, Vec2::new(4.0, -65.0), 1.45, -1.0),
+            (Kind::Ant, Vec2::new(2.0, 105.0), 0.29, 1.0),
+            (Kind::Fly, Vec2::new(28.0, 101.0), 0.32, -1.0),
+            (Kind::Ant, Vec2::new(-81.0, 117.0), 0.25, 1.0),
+            (Kind::Cricket, Vec2::new(-99.0, -73.0), 0.80, -1.0),
+        ];
+        let (kind, point, impact, direction) = LANES[lane % LANES.len()];
+        let visitor = Visitor::new(kind, point, 8.0, impact, direction);
+        if let Some(id) = self.visitors.iter().enumerate().position(|(id, prey)| {
+            (prey.finished() || prey.state == VisitorState::Consumed)
+                && !self.signals.iter().any(|signal| signal.prey == id)
+                && self.active.is_none_or(|response| response.prey != id)
+        }) {
+            self.perception.forget_target(id as u64);
+            self.visitors[id] = visitor;
+        } else if self.visitors.len() < 24 {
+            self.visitors.push(visitor);
+        }
+    }
+
+    fn relocate(&mut self) {
+        self.assess_layout(false);
+        self.layout = None;
+        self.layout_outcome = None;
+        self.web = Web::new();
+        self.perception.forget_web();
+        for visitor in &mut self.visitors {
+            visitor.release();
+        }
+        self.nodes = [None; 9];
+        self.last_node = 0;
+        self.next_visit = 0;
+        self.first_watch = None;
+        self.signals.clear();
+        self.active = None;
+        self.phase = WebPhase::Survey;
+    }
+
     fn environment(&mut self, dt: f64) {
         self.web.relax(dt);
-        if let Some(start) = self.first_watch {
+        if let Some(start) = self.first_watch.filter(|_| !self.continuous) {
             while let Some(&(time, kind, at, force, direction)) = WAVES.get(self.next_wave) {
                 if self.clock - start < time {
                     break;
@@ -400,10 +487,19 @@ impl WebSession {
             }
         }
         for (prey_id, prey) in self.visitors.iter_mut().enumerate() {
+            if self.continuous && prey.strain_silk(dt) {
+                self.events.push(WebEvent::Escaped);
+                self.signals.retain(|signal| {
+                    signal.prey != prey_id || !matches!(signal.crossing, Crossing::Caught { .. })
+                });
+            }
             let Some((from, to)) = prey.advance(dt) else {
                 continue;
             };
-            if from.z == 0.0 || (to.z != 0.0 && from.z.signum() == to.z.signum()) {
+            if prey.state != VisitorState::Crossing
+                || from.z == 0.0
+                || (to.z != 0.0 && from.z.signum() == to.z.signum())
+            {
                 continue;
             }
             self.events.push(WebEvent::Crossed);
@@ -488,9 +584,58 @@ impl WebSession {
         {
             self.rest_until(0.0);
         }
+        if self.continuous {
+            if let Some(water) = &mut self.water {
+                let origin = body.origin.xy();
+                if origin.dist(water.point) < 3.0 * self.motor.rig().body_length_u
+                    && self.arena.clear(origin, water.point, 0.0)
+                {
+                    water.observe();
+                    self.perception
+                        .remember_place(LandmarkKind::Interest, 200, water.point);
+                }
+            }
+            if matches!(
+                self.phase,
+                WebPhase::Survey | WebPhase::Weave | WebPhase::Watch | WebPhase::Rest
+            ) && self.needs().hydration < 0.51
+                && self
+                    .water
+                    .as_ref()
+                    .is_some_and(|water| water.available(self.clock))
+            {
+                self.drink_resume = self.phase;
+                self.phase = WebPhase::Drink;
+            }
+            if matches!(
+                self.phase,
+                WebPhase::Respond | WebPhase::Wrap | WebPhase::Feed
+            ) && self.active.is_some_and(|response| {
+                self.visitors[response.prey].state == VisitorState::Escaped
+                    || self.clock - self.response_started > 12.0
+            }) {
+                if let Some(response) = self.active.take() {
+                    self.visitors[response.prey].release();
+                }
+                self.brain.finish(false, 0.0);
+                self.phase = WebPhase::Watch;
+            }
+        }
         let action = self.phase;
         let food_before = self.visitors.iter().map(|prey| prey.nutrition).sum::<f64>();
         match action {
+            WebPhase::Drink => {
+                let point = self.water.as_ref().ok_or("missing water source")?.point;
+                if self.walk(point, 0.43)? {
+                    let portion = self
+                        .water
+                        .as_mut()
+                        .ok_or("missing water source")?
+                        .take(self.clock);
+                    self.physiology.drink(portion)?;
+                    self.phase = self.drink_resume;
+                }
+            }
             WebPhase::Rest => {
                 let radius = self.motor.rig().r_max;
                 let arena = &self.arena;
@@ -562,6 +707,7 @@ impl WebSession {
                                     .choose(Opportunity::Silk, self.needs(), cue.confidence);
                                 self.brain.begin();
                             }
+                            self.response_started = self.clock;
                             self.active = Some(Response {
                                 cue,
                                 prey: signal.prey,
@@ -572,13 +718,20 @@ impl WebSession {
                     }
                 }
                 if self.phase == WebPhase::Watch
-                    && self
-                        .first_watch
-                        .is_some_and(|start| self.clock - start > 7.0)
+                    && self.first_watch.is_some_and(|start| {
+                        self.clock - start > if self.continuous { 52.0 } else { 7.0 }
+                    })
                     && self.signals.is_empty()
                 {
-                    self.assess_layout(false);
-                    self.phase = WebPhase::Done;
+                    if !self.continuous {
+                        self.assess_layout(false);
+                        self.phase = WebPhase::Done;
+                    } else if self.layout_outcome.is_none()
+                        && self.physiology.wants_food()
+                        && self.silk_remaining() > 3_600.0
+                    {
+                        self.relocate();
+                    }
                 }
             }
             WebPhase::Repair => {
@@ -641,7 +794,12 @@ impl WebSession {
                         (WebPhase::Feed, VisitorState::Consumed) => {
                             self.feeds += 1;
                             self.events.push(WebEvent::Fed);
-                            self.phase = WebPhase::Done;
+                            self.phase = if self.continuous {
+                                WebPhase::Watch
+                            } else {
+                                WebPhase::Done
+                            };
+                            self.active = None;
                         }
                         _ => {}
                     }

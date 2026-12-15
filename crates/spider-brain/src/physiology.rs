@@ -1,7 +1,7 @@
 //! Reduced internal needs for procedural sessions, with rates per elapsed second.
 use crate::{linear, senses::SenseSpecies};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Needs {
     pub hunger: f64,
     pub energy: f64,

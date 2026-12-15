@@ -18,7 +18,7 @@ const CREEP_FRACTION: f64 = 0.20;
 const EPS: f64 = 1e-8;
 const TURN_EXCURSION: f64 = 0.23;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Species {
     Phidippus,
     Trochosa,
@@ -129,7 +129,8 @@ struct Swing {
     group: usize,
     progress: f64,
     cadence: f64,
-    start: [Vec2; 8],
+    start: [Vec3; 8],
+    recovery_lift: Option<f64>,
     end: [Vec2; 8],
 }
 
@@ -139,8 +140,8 @@ impl Swing {
         let ease = t * t * (3.0 - 2.0 * t);
         let arch = 4.0 * t * (1.0 - t);
         Vec3::from_xy(
-            self.start[leg].lerp(self.end[leg], ease),
-            lift * arch * arch,
+            self.start[leg].xy().lerp(self.end[leg], ease),
+            self.start[leg].z * (1.0 - ease) + self.recovery_lift.unwrap_or(lift) * arch * arch,
         )
     }
 }
@@ -293,6 +294,9 @@ impl ProceduralGait {
         {
             return Err("nonfinite ground command".into());
         }
+        if let Some(swing) = self.swing.filter(|swing| swing.recovery_lift.is_some()) {
+            return self.recovery_tick(swing);
+        }
         let target =
             command.velocity.normalized_or_zero() * command.velocity.len().min(p.max_speed);
         let velocity_delta = target - self.filtered.velocity;
@@ -356,7 +360,7 @@ impl ProceduralGait {
         if swing.is_none() && aligned && equivalent_speed > EPS && until_step == 0.0 {
             let duration = (1.0 - p.duty_factor) / cadence;
             let ahead = duration + p.duty_factor / (2.0 * cadence);
-            let start = std::array::from_fn(|i| self.frame.legs[i].target.xy());
+            let start = std::array::from_fn(|i| self.frame.legs[i].target);
             let neutral: [Vec2; 8] =
                 std::array::from_fn(|i| old.origin.xy() + self.rig.legs[i].home.rotate(old.yaw));
             let proposed = std::array::from_fn(|i| {
@@ -395,6 +399,7 @@ impl ProceduralGait {
                 progress: 0.0,
                 cadence,
                 start,
+                recovery_lift: None,
                 end,
             });
             until_step = 0.5;
@@ -422,24 +427,7 @@ impl ProceduralGait {
             let Some((geometry, clearance)) = self.solve_pose(body.origin, yaw, feet, swing) else {
                 continue;
             };
-            self.frame.tick += 1;
-            self.frame.body = body;
-            self.frame.min_reach_margin = geometry.iter().map(|g| g.reach_margin).reduce(f64::min);
-            self.frame.min_capsule_clearance = Some(clearance);
-            self.frame.max_foot_speed = 0.0;
-            self.frame.max_segment_delta_rad = 0.0;
-            for (i, leg) in self.frame.legs.iter_mut().enumerate() {
-                self.frame.max_foot_speed =
-                    self.frame.max_foot_speed.max(leg.target.dist(feet[i]) / DT);
-                self.frame.max_segment_delta_rad = self.frame.max_segment_delta_rad.max(
-                    leg.geometry
-                        .as_ref()
-                        .map_or(0.0, |old| segment_delta(old, &geometry[i])),
-                );
-                leg.target = feet[i];
-                leg.stance = stance[i];
-                leg.geometry = Ok(geometry[i]);
-            }
+            self.install_pose(body, feet, stance, geometry, clearance);
             self.filtered = filtered;
             self.actual = GroundCommand {
                 velocity: filtered.velocity * scale,
@@ -451,11 +439,115 @@ impl ProceduralGait {
             self.next_group = next_group;
             return Ok(&self.frame);
         }
+        // A turn or a braking transition can trap a planned swing at the
+        // edge of the kinematic envelope. Recover with the body held in
+        // place and the other tetrad planted throughout.
+        if let Some(recovery) = self.plan_recovery() {
+            return self.recovery_tick(recovery);
+        }
         Err(format!(
             "{}: no admissible ground pose at tick {}",
             self.rig.scientific_name,
             self.frame.tick + 1
         ))
+    }
+
+    fn plan_recovery(&self) -> Option<Swing> {
+        let body = self.frame.body;
+        let start = std::array::from_fn(|i| self.frame.legs[i].target);
+        let end =
+            std::array::from_fn(|i| body.origin.xy() + self.rig.legs[i].home.rotate(body.yaw));
+        let first = self.swing.map_or(self.next_group, |swing| swing.group);
+        for group in [first, first ^ 1] {
+            if self.swing.is_some_and(|swing| swing.group != group) {
+                continue;
+            }
+            let plant = start.map(Vec3::xy);
+            let old = self.swing.map_or(plant, |swing| swing.end);
+            for end in [end, std::array::from_fn(|i| old[i].lerp(end[i], 0.5)), old] {
+                for lift in [0.55, 0.25, 0.08, 0.0] {
+                    if lift == 0.0 && self.swing.is_none() {
+                        continue;
+                    }
+                    let candidate = Swing {
+                        group,
+                        start,
+                        end,
+                        progress: 0.0,
+                        cadence: 0.0,
+                        recovery_lift: Some(self.profile.lift * lift),
+                    };
+                    if (1..=8).all(|step| {
+                        let swing = Swing {
+                            progress: f64::from(step) / 8.0,
+                            ..candidate
+                        };
+                        let feet = self.recovery_feet(swing);
+                        self.solve_pose(body.origin, body.yaw.rem_euclid(TAU), feet, Some(swing))
+                            .is_some()
+                    }) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn recovery_feet(&self, swing: Swing) -> [Vec3; 8] {
+        std::array::from_fn(|i| {
+            if self.group[i] == swing.group {
+                swing.foot(i, self.profile.lift)
+            } else {
+                self.frame.legs[i].target
+            }
+        })
+    }
+
+    fn recovery_tick(&mut self, mut swing: Swing) -> Result<&Frame3D, String> {
+        swing.progress = (swing.progress + 0.125).min(1.0);
+        let body = self.frame.body;
+        let feet = self.recovery_feet(swing);
+        let stance = std::array::from_fn(|i| self.group[i] != swing.group || swing.progress == 1.0);
+        let (geometry, clearance) = self
+            .solve_pose(body.origin, body.yaw.rem_euclid(TAU), feet, Some(swing))
+            .ok_or("gait recovery lost its validated support")?;
+        self.install_pose(body, feet, stance, geometry, clearance);
+        self.filtered = GroundCommand::default();
+        self.actual = GroundCommand::default();
+        self.limited = true;
+        self.swing = (swing.progress < 1.0).then_some(swing);
+        self.until_step = 0.0;
+        self.next_group = swing.group ^ 1;
+        Ok(&self.frame)
+    }
+
+    fn install_pose(
+        &mut self,
+        body: spider_core::biomechanics::BodyPose3D,
+        feet: [Vec3; 8],
+        stance: [bool; 8],
+        geometry: [LegGeometry; 8],
+        clearance: f64,
+    ) {
+        self.frame.tick += 1;
+        self.frame.body = body;
+        self.frame.min_reach_margin = geometry.iter().map(|g| g.reach_margin).reduce(f64::min);
+        self.frame.min_capsule_clearance = Some(clearance);
+        self.frame.max_foot_speed = 0.0;
+        self.frame.max_segment_delta_rad = 0.0;
+        for (i, leg) in self.frame.legs.iter_mut().enumerate() {
+            self.frame.max_foot_speed =
+                self.frame.max_foot_speed.max(leg.target.dist(feet[i]) / DT);
+            self.frame.max_segment_delta_rad = self.frame.max_segment_delta_rad.max(
+                leg.geometry
+                    .as_ref()
+                    .map_or(0.0, |old| segment_delta(old, &geometry[i])),
+            );
+            leg.target = feet[i];
+            leg.stance = stance[i];
+            leg.geometry = Ok(geometry[i]);
+        }
     }
 
     fn supports(&self, group: usize, feet: &[Vec2; 8], com: Vec2) -> bool {
