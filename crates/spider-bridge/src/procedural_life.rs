@@ -23,7 +23,7 @@ pub struct Vitality {
 }
 
 impl Vitality {
-    fn advance(&mut self, needs: Needs, dt: f64) {
+    pub(crate) fn advance(&mut self, needs: Needs, dt: f64) {
         if self.death.is_some() {
             return;
         }

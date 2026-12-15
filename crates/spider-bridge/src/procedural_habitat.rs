@@ -40,6 +40,14 @@ impl Water {
         Ok(())
     }
 
+    pub(crate) fn synchronize(&mut self, ready_at: f64) {
+        self.ready_at = ready_at;
+    }
+
+    pub(crate) fn ready_at(&self) -> f64 {
+        self.ready_at
+    }
+
     pub fn take(&mut self, clock: f64) -> f64 {
         if !self.available(clock) {
             return 0.0;

@@ -33,6 +33,7 @@ mod procedural_senses;
 pub mod procedural_web;
 pub mod research_rig;
 pub mod scale;
+pub mod shared_life;
 pub mod spatial_audit;
 pub mod spatial_guard;
 pub mod spatial_runtime;

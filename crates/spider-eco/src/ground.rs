@@ -101,6 +101,15 @@ impl Prey {
         }
     }
 
+    /// Convert spatial quantities only; behavioral clocks and direction are unchanged.
+    pub fn rescaled(&self, factor: f64) -> Self {
+        let mut prey = self.clone();
+        prey.position = prey.position * factor;
+        prey.velocity = prey.velocity * factor;
+        prey.size *= factor;
+        prey
+    }
+
     pub fn heading(&self) -> f64 {
         self.direction.angle()
     }
@@ -139,6 +148,20 @@ impl Prey {
     }
 
     pub fn handle(&mut self, dt: f64, grasp: Vec3, reach: f64, feed: bool) -> Option<Event> {
+        self.handle_for(dt, grasp, reach, feed, 0.6)
+    }
+
+    pub fn handle_for(
+        &mut self,
+        dt: f64,
+        grasp: Vec3,
+        reach: f64,
+        feed: bool,
+        feeding_seconds: f64,
+    ) -> Option<Event> {
+        if !feeding_seconds.is_finite() || feeding_seconds <= 0.0 {
+            return None;
+        }
         let close = self.position.dist(grasp) <= reach + self.size;
         match self.state {
             PreyState::Held if !close => self.escape(),
@@ -149,7 +172,7 @@ impl Prey {
                     .then(|| self.enter(PreyState::Immobilized, Event::Immobilized))
             }
             PreyState::Immobilized if feed && close => {
-                self.nutrition = (self.nutrition + dt / 0.6).min(1.0);
+                self.nutrition = (self.nutrition + dt / feeding_seconds).min(1.0);
                 (self.nutrition >= 1.0).then(|| self.enter(PreyState::Consumed, Event::Consumed))
             }
             _ => None,
@@ -160,8 +183,23 @@ impl Prey {
         &mut self,
         dt: f64,
         hunter: Vec2,
+        clear: impl FnMut(Vec2, Vec2) -> bool,
+    ) -> Option<Event> {
+        self.advance_scaled(dt, hunter, 1.0, clear)
+    }
+
+    /// Explicit speed conversion for a shared physical world, without changing
+    /// the legacy canonical-speed laboratory.
+    pub fn advance_scaled(
+        &mut self,
+        dt: f64,
+        hunter: Vec2,
+        speed_factor: f64,
         mut clear: impl FnMut(Vec2, Vec2) -> bool,
     ) -> Option<Event> {
+        if !dt.is_finite() || dt <= 0.0 || !speed_factor.is_finite() || speed_factor <= 0.0 {
+            return None;
+        }
         if matches!(
             self.state,
             PreyState::Held | PreyState::Immobilized | PreyState::Consumed
@@ -194,7 +232,7 @@ impl Prey {
             Kind::Cricket => self.kind.speed() * 0.16,
             _ => self.kind.speed() * 0.6,
         };
-        let proposed = from + self.direction * (speed * dt);
+        let proposed = from + self.direction * (speed * speed_factor * dt);
         let to = if clear(from, proposed) {
             proposed
         } else {

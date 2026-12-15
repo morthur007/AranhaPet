@@ -18,6 +18,8 @@ use spider_eco::ground::{Event, Kind, Prey, PreyState};
 use spider_world::{arena::Arena, Rect};
 use std::{f64::consts::PI, path::Path};
 
+// Real-time skills are unchanged. Only the reduced metabolic clock is scaled.
+pub(crate) const SHARED_METABOLISM: f64 = 0.12;
 const STALK_TIME: f64 = 0.18;
 const LUNGE_ACCELERATION: f64 = 0.045;
 const LAND_TIME: f64 = 0.085;
@@ -57,6 +59,13 @@ struct Leap {
     gravity: f64,
 }
 
+struct SharedContext {
+    event: Option<Event>,
+    visits: Vec<f64>,
+    goal: Option<usize>,
+    peers: Vec<(Vec2, Vec2, f64)>,
+}
+
 pub struct Hunt {
     species: Species,
     motor: ProceduralGait,
@@ -85,6 +94,7 @@ pub struct Hunt {
     travel_time: f64,
     prey_age: f64,
     meals: u64,
+    shared: Option<SharedContext>,
 }
 
 impl Hunt {
@@ -132,6 +142,7 @@ impl Hunt {
             travel_time: 0.0,
             prey_age: 0.0,
             meals: 0,
+            shared: None,
         })
     }
 
@@ -230,9 +241,12 @@ impl Hunt {
     fn ground(&mut self, command: GroundCommand) -> Result<(), String> {
         let clearance = self.motor.rig().r_max;
         let arena = &self.arena;
+        let peers = self.shared.as_ref().map_or(&[][..], |s| s.peers.as_slice());
         self.frame = self
             .motor
-            .step_lab_in(command, |a, b| arena.clear(a, b, clearance))?
+            .step_lab_in(command, |a, b| {
+                arena.clear(a, b, clearance) && Self::peers_clear(peers, a, b)
+            })?
             .clone();
         Ok(())
     }
@@ -372,7 +386,12 @@ impl Hunt {
             && self.leap_duration(offset.len()).is_some()
             && self
                 .arena
-                .clear(from, from + offset, self.motor.rig().r_max))
+                .clear(from, from + offset, self.motor.rig().r_max)
+            && Self::peers_clear(
+                self.shared.as_ref().map_or(&[][..], |s| s.peers.as_slice()),
+                from,
+                from + offset,
+            ))
         .then_some(offset)
     }
 
@@ -513,6 +532,143 @@ impl Hunt {
         self
     }
 
+    /// Attach to a common arena expressed in this rig's canonical coordinates.
+    /// The shared population owns free prey movement; this controller owns skills.
+    pub(crate) fn in_shared_world(
+        mut self,
+        arena: Arena,
+        origin: Vec2,
+        water: Option<Vec2>,
+    ) -> Result<Self, String> {
+        if !arena.clear(origin, origin, self.motor.rig().r_max) {
+            return Err("shared hunter spawn outside usable arena".into());
+        }
+        self.arena = arena;
+        self.motor
+            .translate_ground(origin - self.motor.frame().body.origin.xy());
+        self.frame = self.motor.frame().clone();
+        self.prey.clear();
+        self.continuous = true;
+        self.water = water.map(Water::new);
+        self.shared = Some(SharedContext {
+            event: None,
+            visits: vec![-100.0; self.arena.interests().len()],
+            goal: None,
+            peers: Vec::new(),
+        });
+        Ok(self)
+    }
+
+    pub(crate) fn shared_target(&mut self, source: Option<Prey>, event: Option<Event>) {
+        if let Some(shared) = &mut self.shared {
+            shared.event = event;
+        }
+        if let Some(mut prey) = source {
+            if let Some(local) = self.prey.first() {
+                // Detection and attack intent are individual, never global.
+                if matches!(prey.state, PreyState::Free | PreyState::Escaped)
+                    && matches!(local.state, PreyState::Detected | PreyState::Attacked)
+                {
+                    prey.state = local.state;
+                }
+            } else {
+                self.prey_age = 0.0;
+                self.perception.forget_target(0);
+            }
+            self.prey.clear();
+            self.prey.push(prey);
+        } else if !self.prey.is_empty() {
+            let phase = self.phase;
+            self.clear_prey();
+            if matches!(phase, HuntPhase::Rest | HuntPhase::Drink) {
+                self.enter(phase);
+            }
+        }
+    }
+
+    pub(crate) fn shared_peers(&mut self, peers: Vec<(Vec2, Vec2, f64)>) {
+        if let Some(shared) = &mut self.shared {
+            shared.peers = peers;
+        }
+    }
+
+    pub(crate) fn shared_corridor(&self) -> (Vec2, Vec2) {
+        self.leap.as_ref().map_or_else(
+            || {
+                let p = self.frame.body.origin.xy();
+                (p, p)
+            },
+            |leap| {
+                (
+                    leap.base.body.origin.xy(),
+                    leap.base.body.origin.xy() + leap.offset,
+                )
+            },
+        )
+    }
+
+    fn peers_clear(peers: &[(Vec2, Vec2, f64)], a: Vec2, b: Vec2) -> bool {
+        peers
+            .iter()
+            .all(|&(p, q, radius)| Self::peer_clear(p, q, radius, a, b))
+    }
+
+    fn peer_clear(p: Vec2, q: Vec2, radius: f64, a: Vec2, b: Vec2) -> bool {
+        let point = |v| Vec3::from_xy(v, 0.0);
+        let gap =
+            spider_core::biomechanics::segment_distance(point(a), point(b), point(p), point(q));
+        // A stationary command must always be legal. Permit retreat if a
+        // conservative moving corridor newly surrounds the body.
+        if a.dist(b) < 1e-9 {
+            return true;
+        }
+        let before = spider_core::geometry::point_segment_distance(a, p, q);
+        let after = spider_core::geometry::point_segment_distance(b, p, q);
+        gap >= radius || (before < radius && after > before + 1e-9 && gap >= before - 1e-8)
+    }
+
+    pub(crate) fn shared_water(&mut self, ready_at: f64) {
+        if let Some(water) = &mut self.water {
+            water.synchronize(ready_at);
+        }
+    }
+
+    pub(crate) fn shared_water_ready(&self) -> Option<f64> {
+        self.water.as_ref().map(Water::ready_at)
+    }
+
+    fn metabolic_dt(&self, dt: f64) -> f64 {
+        if self.shared.is_some() {
+            dt * SHARED_METABOLISM
+        } else {
+            dt
+        }
+    }
+
+    fn food_value(&self, prey: &Prey) -> f64 {
+        if self.shared.is_none() {
+            return 1.0;
+        }
+        // A fraction of an adult meal; explicit engineering hypothesis.
+        let ratio = prey.radius() / (0.09 * self.motor.rig().body_length_u);
+        let quality = match prey.kind {
+            Kind::Ant => 0.72,
+            Kind::Fly => 0.95,
+            Kind::Cricket => 1.0,
+            Kind::Caterpillar => 0.83,
+        };
+        (quality * ratio.powi(2)).clamp(0.12, 1.0)
+    }
+
+    pub(crate) fn hunt_motivation(&self, cue: Evidence) -> bool {
+        let n = self.needs();
+        let hunt = n.hunger * (0.5 + 0.5 * cue.confidence) * (0.5 + 0.5 * n.energy) - 0.35 * n.fear;
+        let rest = 0.65 * n.fatigue + 0.35 * (1.0 - n.energy);
+        self.physiology.wants_food()
+            && self.physiology.can_strike()
+            && (self.shared.is_none() || (hunt > rest && n.hydration > 0.30))
+    }
+
     pub(crate) fn admit_prey(&mut self, kind: Kind, lane: usize) {
         if !self.prey.is_empty() {
             return;
@@ -542,6 +698,9 @@ impl Hunt {
     }
 
     fn idle_in_habitat(&mut self, now: f64, dt: f64, hunter: Vec2, l: f64) -> Result<(), String> {
+        if self.shared.is_some() {
+            return self.idle_shared(now, dt, hunter, l);
+        }
         let before = self.frame.body;
         let drinking = self
             .water
@@ -600,6 +759,94 @@ impl Hunt {
         Ok(())
     }
 
+    fn idle_shared(&mut self, now: f64, dt: f64, hunter: Vec2, l: f64) -> Result<(), String> {
+        let before = self.frame.body;
+        let n = self.needs();
+        let drinking = self
+            .water
+            .as_ref()
+            .filter(|w| n.hydration < 0.55 && w.available(now))
+            .map(|w| w.point);
+        let rest = 0.65 * n.fatigue + 0.35 * (1.0 - n.energy);
+        let explore =
+            (0.30 * n.curiosity + 0.50 * n.hunger + 0.12 * n.energy) * (1.0 - 0.6 * n.fear);
+        if self.physiology.needs_rest()
+            || (self.phase == HuntPhase::Rest && !self.physiology.rested())
+        {
+            self.phase = HuntPhase::Rest;
+            self.ground(GroundCommand::default())?;
+        } else if let Some(point) = drinking {
+            self.phase = HuntPhase::Drink;
+            self.drive(point, 0.48, 0.10 * l)?;
+            if self.frame.body.origin.xy().dist(point) < 0.23 * l {
+                let portion = self.water.as_mut().ok_or("missing shared water")?.take(now);
+                self.physiology.drink(portion)?;
+                self.enter(HuntPhase::Observe);
+            }
+        } else if explore > rest.max(0.22) {
+            let shared = self.shared.as_mut().ok_or("missing shared exploration")?;
+            if let Some(id) = shared.goal {
+                let goal = self.arena.interests()[id];
+                if hunter.dist(goal) < 0.38 * l || self.travel_time > 9.0 {
+                    shared.visits[id] = now;
+                    if hunter.dist(goal) < 0.38 * l {
+                        self.perception
+                            .remember_place(LandmarkKind::Interest, id, goal);
+                    }
+                    shared.goal = None;
+                    self.travel_time = 0.0;
+                }
+            }
+            if shared.goal.is_none() {
+                let margin = self.motor.rig().r_max;
+                shared.goal = self
+                    .arena
+                    .interests()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        hunter.dist(**p) > 0.5 * l
+                            && self.arena.waypoint(hunter, **p, margin).is_some()
+                    })
+                    .max_by(|(a, pa), (b, pb)| {
+                        let score = |id: usize, p: Vec2| {
+                            ((now - shared.visits[id]) / 25.0).min(2.0) - 0.10 * hunter.dist(p) / l
+                        };
+                        score(*a, **pa).total_cmp(&score(*b, **pb))
+                    })
+                    .map(|(id, _)| id);
+                self.travel_time = 0.0;
+            }
+            if let Some(id) = shared.goal {
+                let goal = self.arena.interests()[id];
+                self.phase = HuntPhase::Explore;
+                self.travel_time += dt;
+                let waypoint = self
+                    .arena
+                    .waypoint(hunter, goal, self.motor.rig().r_max)
+                    .unwrap_or(goal);
+                let facing = Vec2::from_angle(before.yaw)
+                    .dot((waypoint - hunter).normalized_or_zero())
+                    > 0.90;
+                self.drive(goal, if facing { 0.24 } else { 0.0 }, 0.25 * l)?;
+            } else {
+                self.phase = HuntPhase::Observe;
+                self.ground(GroundCommand::default())?;
+            }
+        } else {
+            self.phase = HuntPhase::Observe;
+            self.ground(GroundCommand::default())?;
+        }
+        let effort = procedural_needs::effort(&self.motor, before, self.frame.body);
+        self.physiology.advance(
+            dt * SHARED_METABOLISM,
+            effort,
+            matches!(self.phase, HuntPhase::Rest | HuntPhase::Observe),
+        )?;
+        self.frame.tick = self.tick;
+        Ok(())
+    }
+
     pub fn step(&mut self) -> Result<(), String> {
         if self.phase == HuntPhase::Done && !self.continuous {
             return Ok(());
@@ -614,7 +861,11 @@ impl Hunt {
         let mut visual = Vec::new();
         for (id, prey) in self.prey.iter_mut().enumerate() {
             let margin = prey.radius();
-            let event = prey.advance(dt, hunter, |a, b| self.arena.clear(a, b, margin));
+            let event = if let Some(shared) = &mut self.shared {
+                shared.event.take()
+            } else {
+                prey.advance(dt, hunter, |a, b| self.arena.clear(a, b, margin))
+            };
             if event == Some(Event::Vibration) {
                 pulses.push(GroundPulse {
                     id: id as u64,
@@ -662,7 +913,8 @@ impl Hunt {
             }
             self.prey_age += dt;
             if self.phase == HuntPhase::Done
-                || self.prey_age > 13.0
+                || !self.prey.is_empty()
+                    && self.prey_age > 13.0
                     && matches!(
                         self.phase,
                         HuntPhase::Observe
@@ -685,9 +937,13 @@ impl Hunt {
             );
             if self.prey.is_empty()
                 || at_liberty
-                    && (self.perception.live(0).is_none()
-                        || !self.physiology.wants_food()
-                        || !self.physiology.can_strike()
+                    && (self
+                        .perception
+                        .live(0)
+                        .is_none_or(|cue| !self.hunt_motivation(cue))
+                        || (self.shared.is_some()
+                            && self.phase == HuntPhase::Rest
+                            && !self.physiology.rested())
                         || self.needs().hydration < 0.46
                             && self
                                 .water
@@ -776,9 +1032,8 @@ impl Hunt {
             }
             HuntPhase::Observe => {
                 self.ground(halted)?;
-                if let Some(live) = live.filter(|_| {
-                    self.physiology.wants_food()
-                        && self.physiology.can_strike()
+                if let Some(live) = live.filter(|cue| {
+                    self.hunt_motivation(*cue)
                         && self.phase_time >= self.physiology.observation_seconds()
                 }) {
                     self.start_pursuit(live);
@@ -912,6 +1167,7 @@ impl Hunt {
             HuntPhase::Lunge => {
                 let arena = &self.arena;
                 let clearance = self.motor.rig().r_max;
+                let peers = self.shared.as_ref().map_or(&[][..], |s| s.peers.as_slice());
                 let burst = GroundCommand {
                     velocity: self.lunge_direction * (self.motor.profile().max_speed * 0.90),
                     yaw_rate: 0.0,
@@ -919,7 +1175,7 @@ impl Hunt {
                 self.frame = self
                     .motor
                     .step_skill_in(burst, LUNGE_ACCELERATION, |a, b| {
-                        arena.clear(a, b, clearance)
+                        arena.clear(a, b, clearance) && Self::peers_clear(peers, a, b)
                     })?
                     .clone();
                 let grasp = self.grasp();
@@ -969,11 +1225,18 @@ impl Hunt {
             HuntPhase::Done | HuntPhase::Explore | HuntPhase::Drink => {}
         }
         let grasp = self.grasp();
-        self.events.extend(self.prey[0].handle(
+        let food_value = self.food_value(&self.prey[0]);
+        let feeding_seconds = if self.shared.is_some() {
+            1.0 + 3.0 * food_value
+        } else {
+            0.6
+        };
+        self.events.extend(self.prey[0].handle_for(
             dt,
             grasp,
             reach * 1.5,
             self.phase == HuntPhase::Feed,
+            feeding_seconds,
         ));
         let measured = procedural_needs::effort(&self.motor, body, self.frame.body);
         let skill_load: f64 = match action {
@@ -986,15 +1249,21 @@ impl Hunt {
             action,
             HuntPhase::Rest | HuntPhase::Observe | HuntPhase::Recover
         ) && measured < 0.06;
+        let metabolic_dt = self.metabolic_dt(dt);
         self.physiology
-            .advance(dt, measured.max(skill_load), rest)?;
-        self.physiology.meal(self.prey[0].nutrition - food_before)?;
+            .advance(metabolic_dt, measured.max(skill_load), rest)?;
+        self.physiology
+            .meal((self.prey[0].nutrition - food_before) * food_value)?;
         if self.events.contains(&Event::Escaped) {
             self.physiology.alarm(0.27)?;
         }
         self.brain.advance(dt, measured.max(skill_load));
         if self.prey[0].state == PreyState::Consumed {
-            if self.brain.finish(true, self.prey[0].nutrition).is_some() {
+            if self
+                .brain
+                .finish(true, self.prey[0].nutrition * food_value)
+                .is_some()
+            {
                 self.meals += 1;
             }
         } else if self.phase != HuntPhase::Search && self.events.contains(&Event::Escaped) {
