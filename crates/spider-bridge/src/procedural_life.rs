@@ -1,5 +1,5 @@
 //! Continuous procedural habitat with independent individuals and a shared ecology clock.
-use crate::procedural_habitat::WaterMemory;
+use crate::{planar_web::PlanarWebSession, procedural_habitat::WaterMemory};
 use crate::{procedural_gait::Species, procedural_hunt::Hunt, procedural_web::WebSession};
 use serde::{Deserialize, Serialize};
 use spider_brain::{experience::Experience, physiology::Needs};
@@ -54,6 +54,8 @@ pub struct Habitat {
     pub prey: bool,
     pub prey_spacing: u8,
     pub water: bool,
+    #[serde(default)]
+    pub legacy_web: bool,
 }
 
 impl Default for Habitat {
@@ -63,6 +65,7 @@ impl Default for Habitat {
             prey: true,
             prey_spacing: 1,
             water: true,
+            legacy_web: false,
         }
     }
 }
@@ -70,6 +73,7 @@ impl Default for Habitat {
 pub enum Controller {
     Hunt(Box<Hunt>),
     Web(Box<WebSession>),
+    PlanarWeb(Box<PlanarWebSession>),
 }
 
 impl Controller {
@@ -78,9 +82,12 @@ impl Controller {
             Species::Phidippus | Species::Trochosa => Self::Hunt(Box::new(
                 Hunt::load(root, species, Kind::Ant)?.continuous(habitat.water),
             )),
-            Species::Latrodectus => {
+            Species::Latrodectus if habitat.legacy_web => {
                 Self::Web(Box::new(WebSession::load(root)?.continuous(habitat.water)))
             }
+            Species::Latrodectus => Self::PlanarWeb(Box::new(
+                PlanarWebSession::load(root, habitat.seed)?.continuous(habitat.water),
+            )),
         })
     }
 
@@ -88,6 +95,7 @@ impl Controller {
         match self {
             Self::Hunt(hunt) => hunt.needs(),
             Self::Web(web) => web.needs(),
+            Self::PlanarWeb(web) => web.needs(),
         }
     }
 
@@ -95,6 +103,7 @@ impl Controller {
         match self {
             Self::Hunt(hunt) => hunt.brain().experience(),
             Self::Web(web) => web.brain().experience(),
+            Self::PlanarWeb(web) => web.brain().experience(),
         }
     }
 
@@ -102,6 +111,7 @@ impl Controller {
         match self {
             Self::Hunt(hunt) => hunt.motor().lab_tick_seconds(),
             Self::Web(web) => web.motor().lab_tick_seconds(),
+            Self::PlanarWeb(web) => web.motor().lab_tick_seconds(),
         }
     }
 
@@ -109,6 +119,7 @@ impl Controller {
         match self {
             Self::Hunt(hunt) => hunt.meals(),
             Self::Web(web) => u64::from(web.feeds()),
+            Self::PlanarWeb(web) => u64::from(web.feeds()),
         }
     }
 
@@ -116,6 +127,7 @@ impl Controller {
         match self {
             Self::Hunt(hunt) => hunt.admit_prey(kind, lane),
             Self::Web(web) => web.admit_visitor(lane),
+            Self::PlanarWeb(web) => web.admit(kind),
         }
     }
 
@@ -123,6 +135,7 @@ impl Controller {
         match self {
             Self::Hunt(hunt) => hunt.step(),
             Self::Web(web) => web.step(),
+            Self::PlanarWeb(web) => web.step(),
         }
     }
 
@@ -130,6 +143,7 @@ impl Controller {
         match self {
             Self::Hunt(hunt) => hunt.perception().interests().collect(),
             Self::Web(web) => web.perception().interests().collect(),
+            Self::PlanarWeb(web) => web.perception().interests().collect(),
         }
     }
 
@@ -137,6 +151,7 @@ impl Controller {
         match self {
             Self::Hunt(hunt) => hunt.water_memory(),
             Self::Web(web) => web.water_memory(),
+            Self::PlanarWeb(web) => web.water_memory(),
         }
     }
 
@@ -157,6 +172,14 @@ impl Controller {
                 web.restore_water(memory.water)?;
                 web.restore_interests(&memory.interests)?;
                 Self::Web(Box::new(web))
+            }
+            Self::PlanarWeb(web) => {
+                let mut web = web
+                    .with_initial_needs(memory.needs)?
+                    .with_experience(memory.experience.clone());
+                web.restore_water(memory.water)?;
+                web.restore_interests(&memory.interests)?;
+                Self::PlanarWeb(Box::new(web))
             }
         })
     }
@@ -268,14 +291,18 @@ impl Life {
                 let wave_time = wave_time(self.habitat, region, animal.wave);
                 if self.habitat.prey && animal.simulated >= wave_time {
                     let variation = mix(self.habitat.seed ^ animal.wave ^ ((region as u64) << 32));
-                    let kinds = match animal.species {
-                        Species::Phidippus => [Kind::Fly, Kind::Ant],
-                        _ => [Kind::Cricket, Kind::Caterpillar],
+                    let kind = match animal.species {
+                        Species::Phidippus => {
+                            [Kind::Fly, Kind::Ant][(variation >> 12 & 1) as usize]
+                        }
+                        Species::Trochosa => {
+                            [Kind::Cricket, Kind::Caterpillar][(variation >> 12 & 1) as usize]
+                        }
+                        Species::Latrodectus => {
+                            Kind::ALL[(variation >> 12) as usize % Kind::ALL.len()]
+                        }
                     };
-                    animal.controller.admit(
-                        (variation % 6) as usize,
-                        kinds[(variation >> 12 & 1) as usize],
-                    );
+                    animal.controller.admit((variation % 6) as usize, kind);
                     animal.wave += 1;
                 }
                 animal.controller.step()?;

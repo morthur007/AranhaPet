@@ -114,11 +114,29 @@ def read_web(web):
                 or not finite_vector([item.get("radius"), item.get("nutrition")], 2)
                 or item["radius"] <= 0 or not 0 <= item["nutrition"] <= 1):
             raise ValueError("invalid visitor")
-        visitors.append({key: item[key] for key in ("kind", "state", "position", "radius",
-                                                    "nutrition", "lane", "visible")})
+        row = {key: item[key] for key in ("kind", "state", "position", "radius",
+                                                    "nutrition", "lane", "visible")}
+        if "heading" in item:
+            if not finite_vector([item["heading"]], 1):
+                raise ValueError("invalid prey heading")
+            row["heading"] = item["heading"]
+        if "wrapping" in item:
+            if not finite_vector([item["wrapping"]], 1) or item["wrapping"] < 0:
+                raise ValueError("invalid wrapping length")
+            row["wrapping"] = item["wrapping"]
+        visitors.append(row)
     drawing = web.get("drawing")
+    planar = web.get("planar", False)
+    anchors = web.get("anchors", [])
+    if type(planar) is not bool or not isinstance(anchors, list):
+        raise ValueError("invalid planar web topology")
+    for node in anchors:
+        if (not isinstance(node, dict) or not finite_vector(node.get("position"), 2)
+                or node.get("role") not in {"Fixed", "Mobile", "Sacrificial", "Released"}):
+            raise ValueError("invalid silk node")
     return {"phase": web["phase"], "silk": web["silk"], "events": web["events"], "strands": strands,
-            "visitors": visitors, "drawing": None if drawing is None else strand(drawing)}
+            "visitors": visitors, "drawing": None if drawing is None else strand(drawing),
+            "planar": planar, "anchors": anchors}
 
 
 def read_senses(senses):

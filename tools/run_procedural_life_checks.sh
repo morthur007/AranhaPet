@@ -10,11 +10,11 @@ cargo test --locked -p spider-bridge --lib --test procedural_gait --test procedu
 python3 -m unittest discover -s tools/spatial_viewer
 cargo build --locked --release -p spider-bridge --example procedural_life
 runner=(cargo run --locked --release -p spider-bridge --example procedural_life --)
-"${runner[@]}" "$out/recursos" 120 --replay &
+"${runner[@]}" "$out/recursos" 120 --replay --legacy-web &
 fed=$!
-"${runner[@]}" "$out/escassez" 135 --no-prey --replay &
+"${runner[@]}" "$out/escassez" 135 --no-prey --replay --legacy-web &
 scarce=$!
-"${runner[@]}" "$out/presas-raras" 125 --prey-spacing 4 &
+"${runner[@]}" "$out/presas-raras" 125 --prey-spacing 4 --legacy-web &
 sparse=$!
 status=0
 wait "$fed" || status=$?

@@ -181,13 +181,26 @@ if(f.web){
         const [a,b]=f.web.drawing.points.map(p=>[...p,.5]);
         if(Math.hypot(...sub(a,b))>1e-7)tube(a,b,diagnostic?1.04:.42,diagnostic?[.91,.64,.35]:[.68,.70,.73]);
     }
+    if(diagnostic && f.web.planar){
+        for(const node of f.web.anchors ?? []){
+            const p=[...node.position,1.3];
+            const c={Fixed:[.5,.55,.62],Mobile:[.3,.65,.85],Sacrificial:[.95,.6,.2],Released:[.2,.85,.5]}[node.role];
+            ellipsoid(p,[3,3,1.3],identity,c,8,5);
+        }
+    }
     for(const visitor of f.web.visitors){
         if(!visitor.visible)continue;
         const [a,b]=visitor.lane, path=sub(b,a);
-        if(diagnostic)for(let i=0;i<12;i++){
+        if(diagnostic && !f.web.planar)for(let i=0;i<12;i++){
             tube(add(a,mul(path,i/12)),add(a,mul(path,(i+.49)/12)),.51,[.45,.43,.59]);
         }
-        drawPrey(visitor,f.tick/(f.tickRate ?? 60),true);
+        drawPrey(visitor,f.tick/(f.tickRate ?? 60),!f.web.planar);
+        if(f.web.planar && visitor.wrapping>0){
+            const turns=Math.min(4,visitor.wrapping/(2*Math.PI*visitor.radius));
+            const steps=Math.ceil(turns*24), center=visitor.position;
+            const at=t=>[center[0]+visitor.radius*Math.cos(t*2*Math.PI),center[1]+visitor.radius*.66*Math.sin(t*2*Math.PI),visitor.radius*.4+t*visitor.radius*.15];
+            for(let i=0;i<steps;i++)tube(at(i*turns/steps),at((i+1)*turns/steps),.45,[.68,.70,.73]);
+        }
     }
     gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.DYNAMIC_DRAW);gl.drawArrays(gl.TRIANGLES,0,vertices.length/9);
 }

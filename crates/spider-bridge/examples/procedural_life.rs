@@ -9,6 +9,8 @@ use std::{
 
 #[path = "common/hunt_trace.rs"]
 mod hunt_trace;
+#[path = "common/planar_web_trace.rs"]
+mod planar_web_trace;
 #[path = "common/procedural_perception.rs"]
 mod procedural_perception;
 #[path = "common/procedural_pose.rs"]
@@ -21,7 +23,7 @@ const REPLAY_HZ: u32 = 60;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let output = PathBuf::from(args.next().ok_or(
-        "usage: procedural_life OUTPUT SECONDS [--no-prey] [--no-water] [--seed N] [--prey-spacing N] [--resume FILE] [--replay]",
+        "usage: procedural_life OUTPUT SECONDS [--no-prey] [--no-water] [--seed N] [--prey-spacing N] [--resume FILE] [--replay] [--legacy-web]",
     )?);
     let duration = args
         .next()
@@ -38,6 +40,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(option) = args.next() {
         match option.to_str() {
             Some("--replay") => replay = true,
+            Some("--legacy-web") => {
+                habitat.legacy_web = true;
+                configured = true;
+            }
             Some("--no-prey") => {
                 habitat.prey = false;
                 configured = true;
@@ -126,6 +132,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Controller::Web(web) => {
                     web_trace::pose(out, web, u64::from(frame), web.events(), 1, &extra)?
+                }
+                Controller::PlanarWeb(web) => {
+                    planar_web_trace::pose(out, web, u64::from(frame), 1, &extra)?
                 }
             }
         }

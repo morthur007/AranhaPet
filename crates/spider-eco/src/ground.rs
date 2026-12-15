@@ -76,6 +76,11 @@ pub struct Prey {
 
 impl Prey {
     pub fn new(kind: Kind, position: Vec2, direction: Vec2, body_length: f64) -> Self {
+        Self::sized(kind, position, direction, 0.09 * body_length)
+    }
+
+    /// Shared ground entity with an explicitly selected ecological body radius.
+    pub fn sized(kind: Kind, position: Vec2, direction: Vec2, radius: f64) -> Self {
         Self {
             kind,
             position: Vec3::from_xy(position, 0.0),
@@ -85,7 +90,14 @@ impl Prey {
             age: 0.0,
             stage_time: 0.0,
             direction: direction.normalized_or_zero(),
-            size: 0.09 * body_length,
+            size: radius,
+        }
+    }
+
+    /// Change the intended travel direction, without moving the entity.
+    pub fn redirect(&mut self, direction: Vec2) {
+        if direction.is_finite() && direction.len() > 1e-8 {
+            self.direction = direction.normalized_or_zero();
         }
     }
 

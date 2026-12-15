@@ -22,6 +22,7 @@ pub mod jump_runtime;
 pub mod jump_world;
 pub mod morphology;
 pub mod motor_model;
+pub mod planar_web;
 pub mod preview;
 pub mod procedural_gait;
 mod procedural_habitat;

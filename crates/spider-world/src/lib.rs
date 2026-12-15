@@ -3,6 +3,7 @@
 
 pub mod arena;
 pub mod continuous;
+pub mod elastic_silk;
 pub mod free_navigation;
 pub mod geometry;
 pub mod graph;
