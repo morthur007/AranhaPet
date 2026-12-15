@@ -5,14 +5,16 @@ use crate::{
     spatial_audit::AuditLimits,
 };
 use spider_core::{
-    biomechanics::{capsule_ellipsoid_gap, segment_distance, solve_leg, Frame3D, LegGeometry},
+    biomechanics::{
+        capsule_ellipsoid_gap, segment_distance, solve_leg, BodyPose3D, Frame3D, LegGeometry,
+    },
     geometry::{convex_hull, point_in_convex_polygon},
     vec3::Vec3,
     Vec2,
 };
 use std::{f64::consts::TAU, path::Path};
 
-pub const DT: f64 = 1.0 / 60.0;
+pub const DT: f64 = 1.0 / 240.0;
 pub const LAB_ACCELERATION_S: f64 = 0.2;
 const CREEP_FRACTION: f64 = 0.20;
 const EPS: f64 = 1e-8;
@@ -30,9 +32,9 @@ impl Species {
 
     pub const fn top_speed_bl_s(self) -> f64 {
         match self {
-            Self::Phidippus => 3.4,
-            Self::Trochosa => 13.8,
-            Self::Latrodectus => 5.22,
+            Self::Phidippus => 2.4,
+            Self::Trochosa => 5.8,
+            Self::Latrodectus => 1.8,
         }
     }
 
@@ -45,35 +47,35 @@ impl Species {
     }
 
     fn profile(self) -> GaitProfile {
-        // Functional lab settings at L=164 u. They do not encode A5 certificates
-        // or claim measured speeds, duty factors or stride lengths.
+        // Functional, provisional rates in canonical units per REAL second.
+        // A5/A6 remain research references, not a mandatory speed target.
         match self {
             Self::Phidippus => GaitProfile::new(
-                72.0,
-                0.55,
-                Vec2::new(42.0, 10.0),
+                self.top_speed_bl_s() * REFERENCE_L,
+                2.6,
+                Vec2::new(38.0, 10.0),
                 0.62,
                 9.0,
                 Vec2::new(35.0, 7.5),
-                12.0,
+                (12.0, 14.0, 0.50),
             ),
             Self::Trochosa => GaitProfile::new(
-                280.0,
-                1.05,
+                self.top_speed_bl_s() * REFERENCE_L,
+                3.8,
                 Vec2::new(57.5, 37.0),
                 0.54,
                 7.5,
                 Vec2::new(43.0, 26.0),
-                9.5,
+                (9.5, 18.0, 0.60),
             ),
             Self::Latrodectus => GaitProfile::new(
-                85.0,
-                0.37,
+                self.top_speed_bl_s() * REFERENCE_L,
+                1.6,
                 Vec2::new(76.8, 23.0),
                 0.61,
                 12.0,
                 Vec2::new(64.0, 17.0),
-                8.2,
+                (8.2, 8.0, 0.45),
             ),
         }
     }
@@ -88,6 +90,8 @@ pub struct GaitProfile {
     pub lift: f64,
     pub excursion: Vec2,
     turn_step_deg: f64,
+    pub max_cadence_hz: f64,
+    lateral_ratio: f64,
 }
 
 impl GaitProfile {
@@ -104,8 +108,9 @@ impl GaitProfile {
         duty_factor: f64,
         lift: f64,
         excursion: Vec2,
-        turn_step_deg: f64,
+        turn: (f64, f64, f64),
     ) -> Self {
+        let (turn_step_deg, max_cadence_hz, lateral_ratio) = turn;
         Self {
             max_speed,
             max_yaw,
@@ -114,6 +119,8 @@ impl GaitProfile {
             lift,
             excursion,
             turn_step_deg,
+            max_cadence_hz,
+            lateral_ratio,
         }
     }
 }
@@ -136,9 +143,20 @@ struct Swing {
 
 impl Swing {
     fn foot(self, leg: usize, lift: f64) -> Vec3 {
-        let t = self.progress.min(1.0);
+        let phase = self.progress.min(1.0);
+        // Slight pair-specific timing within swing, without changing contact
+        // onset or touchdown. Recovery retains its original checked curve.
+        let (stagger, amplitude) = if self.recovery_lift.is_some() {
+            (0.0, 1.0)
+        } else {
+            (
+                [-0.12, -0.04, 0.04, 0.12][leg % 4],
+                [0.94, 1.04, 1.06, 0.96][leg % 4],
+            )
+        };
+        let t = phase + stagger * phase * (1.0 - phase);
         let ease = t * t * (3.0 - 2.0 * t);
-        let arch = 4.0 * t * (1.0 - t);
+        let arch = 4.0 * t * (1.0 - t) * amplitude;
         Vec3::from_xy(
             self.start[leg].xy().lerp(self.end[leg], ease),
             self.start[leg].z * (1.0 - ease) + self.recovery_lift.unwrap_or(lift) * arch * arch,
@@ -148,7 +166,6 @@ impl Swing {
 
 pub struct ProceduralGait {
     rig: ResearchRig,
-    clock_scale: f64,
     diagonal_cadence_boost: f64,
     profile: GaitProfile,
     group: [usize; 8],
@@ -189,9 +206,7 @@ impl ProceduralGait {
             .map(|leg| leg.home.len())
             .fold(0.0, f64::max);
         let profile = species.profile();
-        let clock_scale = species.top_speed_bl_s() * rig.body_length_u / profile.max_speed;
         Ok(Self {
-            clock_scale,
             diagonal_cadence_boost: if species == Species::Phidippus {
                 0.4
             } else {
@@ -239,11 +254,10 @@ impl ProceduralGait {
 
     /// Duration of one laboratory tick in elapsed seconds.
     pub fn lab_tick_seconds(&self) -> f64 {
-        DT / self.clock_scale
+        DT
     }
 
-    /// One tick of the laboratory. The motor retains its original geometric
-    /// time step while the laboratory runs that clock at the species' rate.
+    /// One physical tick, identical for all species and callers.
     pub fn step_lab(&mut self, command: GroundCommand) -> Result<&Frame3D, String> {
         self.step_lab_in(command, |_, _| true)
     }
@@ -262,7 +276,7 @@ impl ProceduralGait {
         acceleration_s: f64,
         clear: impl Fn(Vec2, Vec2) -> bool,
     ) -> Result<&Frame3D, String> {
-        self.advance(command, acceleration_s * self.clock_scale, clear)
+        self.advance(command, acceleration_s, clear)
     }
 
     /// Rebase a settled gait after the airborne controller lands.
@@ -281,6 +295,15 @@ impl ProceduralGait {
         self.advance(command, 0.25, |_, _| true)
     }
 
+    /// Directional speed envelope; translation stays independent of yaw.
+    pub fn velocity_limit(&self, direction: Vec2) -> f64 {
+        let p = self.profile;
+        let d = direction.normalized_or_zero().rotate(-self.frame.body.yaw);
+        let longitudinal = if d.x < 0.0 { 0.75 } else { 1.0 };
+        let fraction = (d.x / longitudinal).hypot(d.y / p.lateral_ratio);
+        p.max_speed / fraction.max(1.0)
+    }
+
     fn advance(
         &mut self,
         command: GroundCommand,
@@ -297,8 +320,11 @@ impl ProceduralGait {
         if let Some(swing) = self.swing.filter(|swing| swing.recovery_lift.is_some()) {
             return self.recovery_tick(swing);
         }
-        let target =
-            command.velocity.normalized_or_zero() * command.velocity.len().min(p.max_speed);
+        let target = command.velocity.normalized_or_zero()
+            * command
+                .velocity
+                .len()
+                .min(self.velocity_limit(command.velocity));
         let velocity_delta = target - self.filtered.velocity;
         let yaw_delta = command.yaw_rate.clamp(-p.max_yaw, p.max_yaw) - self.filtered.yaw_rate;
         // The same vector acceleration limit applies to changes in direction.
@@ -316,6 +342,13 @@ impl ProceduralGait {
                 + yaw_delta.clamp(-4.0 * p.max_yaw * DT, 4.0 * p.max_yaw * DT),
         };
         let equivalent_speed = filtered.velocity.len() + filtered.yaw_rate.abs() * self.turn_radius;
+        if self.swing.is_none()
+            && equivalent_speed <= EPS
+            && target.len() <= EPS
+            && command.yaw_rate.abs() <= EPS
+        {
+            return Ok(self.idle_tick());
+        }
         let old = self.frame.body;
         let local_velocity = filtered.velocity.rotate(-old.yaw);
         let direction = local_velocity.normalized_or_zero();
@@ -346,7 +379,8 @@ impl ProceduralGait {
             forward_cadence.hypot(lateral_cadence + tangential_speed / p.wavelength.y);
         let diagonal_weight = diagonal * (1.0 - 2.5 * yaw_speed / p.max_yaw).max(0.0);
         let travel_cadence = travel_cadence + (diagonal_cadence - travel_cadence) * diagonal_weight;
-        let cadence = (travel_cadence + (turn_cadence - travel_cadence) * pivot).min(10.0);
+        let cadence =
+            (travel_cadence + (turn_cadence - travel_cadence) * pivot).min(p.max_cadence_hz);
         let mut until_step = (self.until_step - cadence * DT).max(0.0);
         let mut swing = self.swing.map(|mut s| {
             s.progress += cadence.max(s.cadence * 0.5) * DT / (1.0 - p.duty_factor);
@@ -416,7 +450,6 @@ impl ProceduralGait {
             }
             body.yaw = old.yaw + filtered.yaw_rate * DT * scale;
             // Keep heading continuous for downstream odometry and turn tests.
-            let yaw = body.yaw.rem_euclid(TAU);
             let feet = std::array::from_fn(|i| match swing {
                 Some(s) if self.group[i] == s.group => s.foot(i, p.lift),
                 _ => self.frame.legs[i].target,
@@ -424,7 +457,37 @@ impl ProceduralGait {
             let stance: [bool; 8] = std::array::from_fn(|i| {
                 swing.is_none_or(|s| self.group[i] != s.group || s.progress >= 1.0)
             });
-            let Some((geometry, clearance)) = self.solve_pose(body.origin, yaw, feet, swing) else {
+            // Very small suspension motion, validated by the same IK and
+            // contacts. Keep a neutral fallback at the same velocity.
+            let activity = swing.map_or(0.0, |s| {
+                let t = s.progress.clamp(0.0, 1.0);
+                4.0 * t * (1.0 - t)
+            });
+            let side = if swing.is_some_and(|s| s.group == 1) {
+                -1.0
+            } else {
+                1.0
+            };
+            let intensity = (filtered.velocity.len() / p.max_speed
+                + filtered.yaw_rate.abs() / p.max_yaw)
+                .clamp(0.0, 1.0)
+                * scale;
+            let blend = 1.0 - (-DT / 0.025).exp();
+            let mut expressive = body;
+            expressive.origin.z += blend
+                * (self.rig.height + self.rig.body_length_u * 0.003 * activity * intensity
+                    - body.origin.z);
+            expressive.pitch += blend * (0.008 * activity * intensity - body.pitch);
+            expressive.roll += blend * (0.012 * side * activity * intensity - body.roll);
+            body.origin.z = self.rig.height;
+            body.pitch = 0.0;
+            body.roll = 0.0;
+            let Some((body, geometry, clearance)) =
+                [expressive, body].into_iter().find_map(|pose| {
+                    self.solve_pose(pose, feet, swing)
+                        .map(|(geometry, clearance)| (pose, geometry, clearance))
+                })
+            else {
                 continue;
             };
             self.install_pose(body, feet, stance, geometry, clearance);
@@ -450,6 +513,32 @@ impl ProceduralGait {
             self.rig.scientific_name,
             self.frame.tick + 1
         ))
+    }
+
+    fn idle_tick(&mut self) -> &Frame3D {
+        self.filtered = GroundCommand::default();
+        self.actual = GroundCommand::default();
+        self.until_step = 0.0;
+        self.limited = false;
+        // Slow postural movement, with all eight targets anchored. A failed
+        // pose is skipped, never shown as a fictitious change of contact.
+        if self.frame.tick.is_multiple_of(4) {
+            let time = self.frame.tick as f64 * DT;
+            let mut body = self.frame.body;
+            body.origin.z =
+                self.rig.height + self.rig.body_length_u * 0.0018 * (TAU * 0.7 * time).sin();
+            body.pitch = 0.004 * (TAU * 0.7 * time).sin();
+            body.roll = 0.0025 * (TAU * 0.47 * time).sin();
+            let feet = std::array::from_fn(|i| self.frame.legs[i].target);
+            if let Some((geometry, clearance)) = self.solve_pose(body, feet, None) {
+                self.install_pose(body, feet, [true; 8], geometry, clearance);
+                return &self.frame;
+            }
+        }
+        self.frame.tick += 1;
+        self.frame.max_foot_speed = 0.0;
+        self.frame.max_segment_delta_rad = 0.0;
+        &self.frame
     }
 
     fn plan_recovery(&self) -> Option<Swing> {
@@ -483,8 +572,7 @@ impl ProceduralGait {
                             ..candidate
                         };
                         let feet = self.recovery_feet(swing);
-                        self.solve_pose(body.origin, body.yaw.rem_euclid(TAU), feet, Some(swing))
-                            .is_some()
+                        self.solve_pose(body, feet, Some(swing)).is_some()
                     }) {
                         return Some(candidate);
                     }
@@ -510,7 +598,7 @@ impl ProceduralGait {
         let feet = self.recovery_feet(swing);
         let stance = std::array::from_fn(|i| self.group[i] != swing.group || swing.progress == 1.0);
         let (geometry, clearance) = self
-            .solve_pose(body.origin, body.yaw.rem_euclid(TAU), feet, Some(swing))
+            .solve_pose(body, feet, Some(swing))
             .ok_or("gait recovery lost its validated support")?;
         self.install_pose(body, feet, stance, geometry, clearance);
         self.filtered = GroundCommand::default();
@@ -580,12 +668,14 @@ impl ProceduralGait {
 
     fn solve_pose(
         &self,
-        origin: Vec3,
-        yaw: f64,
+        mut body: BodyPose3D,
         feet: [Vec3; 8],
         swing: Option<Swing>,
     ) -> Option<([LegGeometry; 8], f64)> {
-        let com = origin.xy() + self.rig.com.rotate(yaw);
+        body.yaw = body.yaw.rem_euclid(TAU);
+        let origin = body.origin;
+        let yaw = body.yaw;
+        let com = body.transform(Vec3::from_xy(self.rig.com, 0.0)).xy();
         // Keep the next support tetrad viable as well. A stop or reversal can
         // otherwise strand the body on the wrong side of the planted feet.
         let landing = std::array::from_fn(|i| {
@@ -608,9 +698,9 @@ impl ProceduralGait {
                 return None;
             }
             let geometry = solve_leg(
-                origin + leg.root.rotate(0.0, 0.0, yaw),
+                body.transform(leg.root),
                 feet[i],
-                Vec3::from_xy((leg.home - leg.root.xy()).rotate(yaw), 0.0),
+                Vec3::from_xy(leg.home - leg.root.xy(), 0.0).rotate(body.roll, body.pitch, yaw),
                 Vec3::UP,
                 leg.anatomy,
             )
@@ -620,7 +710,12 @@ impl ProceduralGait {
             }
             poses.push(geometry);
         }
-        let clearance = self.clearance(&poses, |joint| (joint - origin).rotate(0.0, 0.0, -yaw))?;
+        let clearance = self.clearance(&poses, |joint| {
+            (joint - origin)
+                .rotate(0.0, 0.0, -yaw)
+                .rotate(0.0, -body.pitch, 0.0)
+                .rotate(-body.roll, 0.0, 0.0)
+        })?;
         Some((poses.try_into().ok()?, clearance))
     }
 
@@ -657,9 +752,12 @@ impl ProceduralGait {
                 }
                 for (j, other) in poses.iter().enumerate().skip(i + 1) {
                     for (l, pair) in other.joints.windows(2).enumerate() {
-                        let gap = segment_distance(segment[0], segment[1], pair[0], pair[1])
-                            - radius
-                            - self.rig.legs[j].anatomy.radii[l];
+                        let radii = radius + self.rig.legs[j].anatomy.radii[l];
+                        if aabb_gap(segment[0], segment[1], pair[0], pair[1]) - radii >= minimum {
+                            continue;
+                        }
+                        let gap =
+                            segment_distance(segment[0], segment[1], pair[0], pair[1]) - radii;
                         if gap <= 0.0 {
                             return None;
                         }
@@ -670,6 +768,15 @@ impl ProceduralGait {
         }
         Some(minimum)
     }
+}
+
+fn aabb_gap(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> f64 {
+    let axis =
+        |a: f64, b: f64, c: f64, d: f64| (a.min(b) - c.max(d)).max(c.min(d) - a.max(b)).max(0.0);
+    let x = axis(a.x, b.x, c.x, d.x);
+    let y = axis(a.y, b.y, c.y, d.y);
+    let z = axis(a.z, b.z, c.z, d.z);
+    (x * x + y * y + z * z).sqrt()
 }
 
 fn segment_delta(old: &LegGeometry, new: &LegGeometry) -> f64 {

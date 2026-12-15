@@ -339,13 +339,37 @@ impl Hunt {
         }
     }
 
+    // Level-ground ballistic plan. 0.97 m/s is an engineering ceiling
+    // informed by the supplied P. regius single-individual reference, not a
+    // universal species limit. Prefer a low trajectory, then 45 degrees.
+    fn leap_duration(&self, distance: f64) -> Option<f64> {
+        let units = &self.motor.rig().units;
+        let gravity = units.mm_to_u(9806.65).ok()?;
+        let limit = units.mm_to_u(970.0).ok()?;
+        if !distance.is_finite() || distance <= 0.0 {
+            return None;
+        }
+        [25.0_f64, 45.0].into_iter().find_map(|degrees| {
+            let angle = degrees.to_radians();
+            let duration = (2.0 * distance * angle.tan() / gravity).sqrt();
+            let speed = (distance / duration).hypot(0.5 * gravity * duration);
+            (speed <= limit).then_some(duration)
+        })
+    }
+
     fn leap_offset(&self, l: f64, target: Evidence) -> Option<Vec2> {
         let base = self.motor.frame().body;
         let from = base.origin.xy();
-        let goal = target.position + target.velocity.unwrap_or_default() * 0.135;
-        let heading = Vec2::from_angle(base.yaw);
-        let offset = goal - from - heading * self.motor.rig().mouth.x;
+        let mouth = self.motor.rig().mouth.rotate(base.yaw);
+        let velocity = target.velocity.unwrap_or_default();
+        let mut offset = target.position - from - mouth;
+        // Estimate flight time from distance and include preparation/impulse.
+        for _ in 0..2 {
+            let duration = self.leap_duration(offset.len())?;
+            offset = target.position + velocity * (0.100 + duration) - from - mouth;
+        }
         (offset.len() <= 2.5 * l
+            && self.leap_duration(offset.len()).is_some()
             && self
                 .arena
                 .clear(from, from + offset, self.motor.rig().r_max))
@@ -356,7 +380,9 @@ impl Hunt {
         let base = self.motor.frame().clone();
         // Gravity uses the same canonical units as the feet.
         let gravity = self.motor.rig().units.mm_to_u(9806.65)?;
-        let duration = 0.075;
+        let duration = self
+            .leap_duration(offset.len())
+            .ok_or("unreachable ballistic target")?;
         self.leap = Some(Leap {
             base,
             offset,
@@ -901,7 +927,7 @@ impl Hunt {
                 if (self.prey[0].position.xy() - self.frame.body.origin.xy()).dot(front) > 0.0 {
                     self.events.extend(self.prey[0].contact(grasp, reach));
                 }
-                if self.prey[0].state == PreyState::Held || self.phase_time > 0.095 {
+                if self.prey[0].state == PreyState::Held || self.phase_time > 0.24 {
                     self.enter(HuntPhase::Recover);
                 }
             }

@@ -15,7 +15,7 @@ mod procedural_pose;
 #[path = "common/web_trace.rs"]
 mod web_trace;
 
-const STRIDE: u32 = 5;
+const STRIDE: u32 = 4;
 
 fn run_trial(
     mut session: WebSession,
@@ -32,7 +32,7 @@ fn run_trial(
     writeln!(log, "seconds\tphase\tevent\tstrands\tsilk_remaining")?;
     web_trace::pose(&mut poses, &session, 0, &[], STRIDE, "")?;
     let mut events = Vec::new();
-    for tick in 1..=30_000_u64 {
+    for tick in 1..=(180.0 / dt).ceil() as u64 {
         session.step()?;
         for &event in session.events() {
             writeln!(

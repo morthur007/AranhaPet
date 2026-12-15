@@ -16,7 +16,7 @@ mod procedural_pose;
 #[path = "common/web_trace.rs"]
 mod web_trace;
 
-const REPLAY_HZ: u32 = 10;
+const REPLAY_HZ: u32 = 60;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
@@ -92,11 +92,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Vec::new()
     };
     let sample_rate = if replay { REPLAY_HZ } else { 1 };
+    let mut previous = vec![None; life.individuals().len()];
     for frame in 0..=duration * sample_rate {
         if frame > 0 {
             life.advance(1.0 / f64::from(sample_rate))?;
         }
-        for (out, animal) in traces.iter_mut().zip(life.individuals()) {
+        for (id, (out, animal)) in traces.iter_mut().zip(life.individuals()).enumerate() {
             let vitality = animal.vitality();
             let death = match vitality.death {
                 Some(cause) => format!("\"{cause:?}\""),
@@ -107,14 +108,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 life.elapsed(), vitality.health, animal.meals(),
             );
             match animal.controller() {
-                Controller::Hunt(hunt) => hunt_trace::write(
-                    out,
-                    hunt,
-                    animal.species(),
-                    u64::from(frame),
-                    hunt.motor().actual().velocity.len() / hunt.motor().rig().body_length_u,
-                    &extra,
-                )?,
+                Controller::Hunt(hunt) => {
+                    let point = hunt.frame().body.origin.xy();
+                    let speed = previous[id]
+                        .map_or(0.0, |before: spider_core::Vec2| before.dist(point))
+                        * f64::from(sample_rate)
+                        / hunt.motor().rig().body_length_u;
+                    previous[id] = Some(point);
+                    hunt_trace::write(
+                        out,
+                        hunt,
+                        animal.species(),
+                        u64::from(frame),
+                        speed,
+                        &extra,
+                    )?;
+                }
                 Controller::Web(web) => {
                     web_trace::pose(out, web, u64::from(frame), web.events(), 1, &extra)?
                 }

@@ -1,9 +1,9 @@
 <!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AranhaPet — Spatial Replay</title>
 <style>body{margin:0;background:#161a20;color:#e9edf2;font:14px system-ui}header{padding:12px 16px;background:#242a33;display:flex;gap:12px;align-items:center;flex-wrap:wrap}#experience-panel{padding:6px 16px;background:#26303b;color:#d1dae3}#experience-candidates,#experience-outcome{display:inline-block;margin:4px 16px 3px 0}#needs-panel{padding:6px 16px;background:#1e252f;color:#cad3df}#needs-grid{display:flex;gap:8px 18px;flex-wrap:wrap;margin:5px 0 2px}#needs-grid label{display:grid;grid-template-columns:5.7rem 4.2rem 2.3rem;align-items:center;gap:4px;font-size:12px}#needs-grid label[hidden]{display:none}#needs-grid meter{width:100%;accent-color:#8acfc7}#needs-grid output{text-align:right;font-variant-numeric:tabular-nums}canvas{width:100%;height:calc(100vh - 160px);min-height:280px;display:block;touch-action:none}button,select{background:#303845;color:inherit;border:1px solid #596473;border-radius:5px;padding:7px}input[type=range]{flex:1;min-width:120px}footer{padding:10px 16px;color:#aab7c7}#status{font-variant-numeric:tabular-nums}#error{color:#ff8e86}#hunt-cues{display:flex;gap:6px;flex-wrap:wrap}#hunt-cues[hidden]{display:none}#hunt-cues button[aria-current="step"]{border-color:#e6ab65;color:#ffcf94}</style>
-<header><strong>AranhaPet · replay 3D</strong><button id="play">Pausar</button><button id="prev" title="Tick anterior">−1</button><button id="next" title="Próximo tick">+1</button><input id="seek" type="range" min="0" value="0"><select id="speed"><option value=".25">0,25×</option><option value=".5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option></select><select id="projection"><option value="orbit">Câmera livre</option><option value="desktop">Desktop oblíquo</option><option value="top">Superior</option></select><label><input id="follow" type="checkbox" checked> Seguir corpo</label><label><input id="shadow" type="checkbox" checked> Sombra</label><label><input id="hiprig" type="checkbox"> Encaixes reais</label><button id="reset">Recentrar</button><label id="sense-toggle" hidden><input id="senses" type="checkbox" checked> Percepção</label><span id="status"></span><nav id="hunt-cues" aria-label="Etapas do replay" hidden></nav></header>
+<header><strong>AranhaPet · replay 3D</strong><button id="play">Pausar</button><button id="prev" title="Tick anterior">−1</button><button id="next" title="Próximo tick">+1</button><input id="seek" type="range" min="0" value="0"><select id="speed"><option value=".25">0,25×</option><option value=".5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option></select><select id="projection"><option value="orbit">Câmera livre</option><option value="desktop">Desktop oblíquo</option><option value="top">Superior</option></select><label><input id="follow" type="checkbox" checked> Seguir corpo</label><label><input id="shadow" type="checkbox" checked> Sombra</label><label><input id="diagnostic" type="checkbox"> Diagnóstico</label><label><input id="hiprig" type="checkbox"> Encaixes reais</label><button id="reset">Recentrar</button><label id="sense-toggle" hidden><input id="senses" type="checkbox" checked> Percepção</label><span id="status"></span><nav id="hunt-cues" aria-label="Etapas do replay" hidden></nav></header>
 <details id="needs-panel" open hidden><summary>Necessidades</summary><div id="needs-grid"><label id="need-row-hunger">Fome<meter id="need-meter-hunger" min="0" max="1"></meter><output id="need-value-hunger"></output></label><label id="need-row-energy">Energia<meter id="need-meter-energy" min="0" max="1"></meter><output id="need-value-energy"></output></label><label id="need-row-fatigue">Fadiga<meter id="need-meter-fatigue" min="0" max="1"></meter><output id="need-value-fatigue"></output></label><label id="need-row-hydration">Hidratação<meter id="need-meter-hydration" min="0" max="1"></meter><output id="need-value-hydration"></output></label><label id="need-row-curiosity">Curiosidade<meter id="need-meter-curiosity" min="0" max="1"></meter><output id="need-value-curiosity"></output></label><label id="need-row-fear">Medo<meter id="need-meter-fear" min="0" max="1"></meter><output id="need-value-fear"></output></label><label id="need-row-silk">Seda<meter id="need-meter-silk" min="0" max="1"></meter><output id="need-value-silk"></output></label></div></details>
 <details id="experience-panel" open hidden><summary>Decisão e experiência</summary><strong id="experience-strategy"></strong><div><span id="experience-candidates"></span><span id="experience-outcome"></span></div></details>
-<canvas id="view"></canvas><footer>Arraste para orbitar; roda para zoom. Verde: stance; âmbar: swing; vermelho: IK inválida. Geometria real dos ticks Rust; corpo e sombras são aproximações gráficas. Replay offline, não simulação ao vivo. Encaixes reais: linhas do centro corporal aos quadris resolvidos, não uma malha anatômica. <span id="error"></span></footer>
+<canvas id="view"></canvas><footer>Arraste para orbitar; roda para zoom. Modo Diagnóstico: verde = apoio, âmbar = balanço, vermelho = IK inválida. Modo natural: interpolação visual entre poses, sem alterar a física. Geometria real dos ticks Rust; corpo e sombras são aproximações gráficas. Replay offline, não simulação ao vivo. Encaixes reais: linhas do centro corporal aos quadris resolvidos, não uma malha anatômica. <span id="error"></span></footer>
 <script id="poses" type="application/json">__POSE_DATA__</script>
 <script>
 'use strict';
@@ -27,7 +27,7 @@ gl.enable(gl.DEPTH_TEST);gl.clearColor(.09,.115,.145,1);
 const add=(a,b)=>a.map((x,i)=>x+b[i]), sub=(a,b)=>a.map((x,i)=>x-b[i]), mul=(a,k)=>a.map(x=>x*k), dot=(a,b)=>a.reduce((s,x,i)=>s+x*b[i],0), cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]], unit=a=>mul(a,1/Math.max(1e-12,Math.hypot(...a))), up=[0,0,1];
 function rotate(p,r,pitch,y){const [x,b,z]=p, a=[x,Math.cos(r)*b-Math.sin(r)*z,Math.sin(r)*b+Math.cos(r)*z], c=[Math.cos(pitch)*a[0]+Math.sin(pitch)*a[2],a[1],-Math.sin(pitch)*a[0]+Math.cos(pitch)*a[2]];return [Math.cos(y)*c[0]-Math.sin(y)*c[1],Math.sin(y)*c[0]+Math.cos(y)*c[1],c[2]]}
 let vertices=[];function vertex(p,n,c){vertices.push(...p,...n,...c)}function tri(a,b,c,n,col){vertex(a,n,col);vertex(b,n,col);vertex(c,n,col)}
-function tube(a,b,r,col){const d=unit(sub(b,a)), v=unit(cross(d,Math.abs(dot(d,up))>.95?[1,0,0]:up)), w=cross(d,v), n=10;for(let i=0;i<n;i++){const normal=j=>add(mul(v,Math.cos(j*2*Math.PI/n)),mul(w,Math.sin(j*2*Math.PI/n))), u=normal(i), q=normal(i+1), A=add(a,mul(u,r)), B=add(a,mul(q,r)), C=add(b,mul(q,r)), D=add(b,mul(u,r));vertex(A,u,col);vertex(B,q,col);vertex(C,q,col);vertex(A,u,col);vertex(C,q,col);vertex(D,u,col);tri(a,B,A,mul(d,-1),col);tri(b,D,C,d,col)}}
+function tube(a,b,r,col,endRadius=r){const d=unit(sub(b,a)), v=unit(cross(d,Math.abs(dot(d,up))>.95?[1,0,0]:up)), w=cross(d,v), n=10;for(let i=0;i<n;i++){const normal=j=>add(mul(v,Math.cos(j*2*Math.PI/n)),mul(w,Math.sin(j*2*Math.PI/n))), u=normal(i), q=normal(i+1), A=add(a,mul(u,r)), B=add(a,mul(q,r)), C=add(b,mul(q,endRadius)), D=add(b,mul(u,endRadius));vertex(A,u,col);vertex(B,q,col);vertex(C,q,col);vertex(A,u,col);vertex(C,q,col);vertex(D,u,col);tri(a,B,A,mul(d,-1),col);tri(b,D,C,d,col)}}
 function ellipsoid(center,radii,rot,col,n=18,m=10){const sample=(i,j)=>{const t=2*Math.PI*i/n,p=Math.PI*j/m,s=[Math.sin(p)*Math.cos(t),Math.sin(p)*Math.sin(t),Math.cos(p)];return [add(center,rot(s.map((x,k)=>x*radii[k]))),unit(rot(s.map((x,k)=>x/radii[k])))]};for(let j=0;j<m;j++)for(let i=0;i<n;i++){const a=sample(i,j),b=sample(i+1,j),c=sample(i+1,j+1),d=sample(i,j+1);for(const k of [a,b,c,a,c,d])vertex(k[0],k[1],col)}}
 function drawPrey(prey, time, signedAltitude=false){
     const [x,y,z]=prey.position, r=prey.radius, yaw=prey.heading ?? 0;
@@ -74,8 +74,20 @@ const webPhase={Drink:'Buscar água',Rest:'Descansar',Survey:'Procurar ancoragen
 const webEvents={Laid:'Fio colocado',Crossed:'Cruzou o plano',Bypassed:'Cruzou sem tocar na teia',Snared:'Presa retida',Escaped:'Presa escapou',Broken:'Fio rompeu',Vibration:'Vibração chegou ao centro',Repaired:'Fio reparado',Immobilized:'Presa imobilizada',Fed:'Presa consumida'};
 const visitorState={Crossing:'em trânsito',Bypassed:'passou fora dos fios',Escaped:'escapou',Retained:'retida no plano',Immobilized:'imobilizada',Consumed:'consumida'};
 const events={Landed:'Pouso da presa',TookOff:'Decolagem da presa',Vibration:'Vibração',Detected:'Detecção',Attacked:'Ataque',Held:'Retenção',Escaped:'Fuga',Immobilized:'Imobilização',Consumed:'Consumo'};
-function draw(){dirty=false;const f=frames[index], [yaw,pitch,roll,ap,ay]=f.angles, rot=p=>rotate(p,roll,pitch,yaw), center=$('follow').checked?[f.body[0],f.body[1],0]:[...fixedCenter,0];
-const W=Math.max(1,Math.round(canvas.clientWidth*Math.min(devicePixelRatio,2))),H=Math.max(1,Math.round(canvas.clientHeight*Math.min(devicePixelRatio,2)));if(canvas.width!==W||canvas.height!==H){canvas.width=W;canvas.height=H}gl.viewport(0,0,W,H);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+// Only the presentation is interpolated; pause/diagnostics use exact Rust poses.
+function presentation(a,b,t){
+    if(!b || t<=0 || a.life?.death || b.life?.death || a.rig?.id!==b.rig?.id) return a;
+    const lerp=(p,q)=>p.map((x,i)=>x+(q[i]-x)*t);
+    const legs=a.legs.map((leg,i)=>{
+        const next=b.legs[i];
+        if(!leg.joints || !next?.joints) return leg;
+        return {...leg,target:lerp(leg.target,next.target),joints:leg.joints.map((p,j)=>lerp(p,next.joints[j]))};
+    });
+    return {...a,body:lerp(a.body,b.body),angles:lerp(a.angles,b.angles),legs};
+}
+function draw(){dirty=false;const diagnostic=$('diagnostic').checked;
+const f=presentation(frames[index],frames[index+1],playing&&!diagnostic?Math.max(0,Math.min(1,carry)):0), [yaw,pitch,roll,ap,ay]=f.angles, rot=p=>rotate(p,roll,pitch,yaw), center=$('follow').checked?[f.body[0],f.body[1],0]:[...fixedCenter,0];
+const W=Math.max(1,Math.round(canvas.clientWidth*Math.min(devicePixelRatio,2))),H=Math.max(1,Math.round(canvas.clientHeight*Math.min(devicePixelRatio,2)));if(canvas.width!==W||canvas.height!==H){canvas.width=W;canvas.height=H}gl.viewport(0,0,W,H);gl.clearColor(...(diagnostic?[.09,.115,.145,1]:[.70,.69,.64,1]));gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
 const mode=$('projection').value, el=mode==='top'?Math.PI/2:elev, a=mode==='top'?0:az, right=[Math.cos(a),Math.sin(a),0], view=[-Math.sin(a)*Math.cos(el),Math.cos(a)*Math.cos(el),Math.sin(el)], screenUp=cross(right,view);gl.uniform3fv(loc('uCenter'),center);gl.uniform3fv(loc('uRight'),right);gl.uniform3fv(loc('uUp'),screenUp);gl.uniform3fv(loc('uDepth'),mul(view,-1));gl.uniform1i(loc('uMode'),mode==='desktop'?1:0);const scale=zoom/Math.max(180,(f.rig?.extent ?? 300)*1.1);gl.uniform2f(loc('uScale'),scale*Math.min(1,H/W),scale*Math.min(1,W/H));gl.uniform1f(loc('uDepthScale'),1/Math.max(10000,Math.hypot(...sub(f.body,center))+1000));
 vertices=[];
 const palettes={
@@ -84,15 +96,58 @@ const palettes={
     latrodectus_occidentalis:[[.24,.24,.31],[.41,.39,.48],[.16,.15,.20]]
 };
 const [color,light,dark]=palettes[f.rig?.id] ?? [[.42,.28,.17],[.58,.40,.25],[.29,.20,.14]];
-const joint=f.rig?color:[.50,.33,.20];
+const naturalPalettes={
+    phidippus_regius:[[.22,.20,.23],[.36,.33,.37],[.11,.10,.12]],
+    trochosa_ruricola:[[.33,.22,.12],[.48,.34,.19],[.25,.17,.10]],
+    latrodectus_occidentalis:[[.10,.095,.115],[.15,.14,.16],[.055,.05,.065]]
+};
+const [legColor,legLight,abdColor]=diagnostic?[color,light,dark]:(naturalPalettes[f.rig?.id]??[color,light,dark]);
+const joint=f.rig?legColor:[.50,.33,.20];
 const [prosomaCenter,prosomaRadii]=f.rig?.prosoma ?? [[0,0,0],[45,38,23]];
 const [abdomenCenter,abdomenRadii]=f.rig?.abdomen ?? [[-66,0,0],[53,34,25]];
 const prosoma=add(f.body,rot(prosomaCenter)), abdomen=add(f.body,rot(abdomenCenter));
 // Ground shadow: flattened projections of actual segments, not a contact solver.
 if($('shadow').checked){const flatten=p=>[p[0]+.23*p[2],p[1]+.30*p[2],-.5];for(const l of f.legs)if(l.joints)for(let i=0;i<7;i++){const x=flatten(l.joints[i]),y=flatten(l.joints[i+1]);const d=unit(sub(y,x)),v=mul([-d[1],d[0],0],l.radii[i]+1.3), c=[.13,.15,.18];tri(add(x,v),sub(x,v),sub(y,v),up,c);tri(add(x,v),sub(y,v),add(y,v),up,c)}if(f.rig){for(const [center,radii] of [[prosoma,prosomaRadii],[abdomen,abdomenRadii]])ellipsoid(flatten(center),[radii[0],radii[1],.1],p=>rotate(p,0,0,yaw),[.13,.15,.18]);}else ellipsoid(flatten(f.body),[80,43,.1],p=>rotate(p,0,0,yaw),[.13,.15,.18])}
-for(const l of f.legs){if(l.joints){for(let i=0;i<7;i++){tube(l.joints[i],l.joints[i+1],l.radii[i],i%2?light:color);if(i>0)ellipsoid(l.joints[i],[l.radii[i],l.radii[i],l.radii[i]],identity,joint,8,5)}}ellipsoid(add(l.target,[0,0,1]),[3.1,3.1,1.4],identity,!l.joints?[1,.08,.08]:l.stance?[.10,.8,.48]:[1,.66,.1]);if(!l.joints)tube(l.target,add(l.target,[0,0,16]),1.4,[1,.08,.08])}
-ellipsoid(prosoma,prosomaRadii,rot,f.rig?color:[.43,.29,.19]);
-ellipsoid(abdomen,abdomenRadii,p=>rot(rotate(p,0,ap,ay)),dark);
+for(const l of f.legs){
+    if(l.joints){for(let i=0;i<7;i++){
+        const r=l.radii[i], end=diagnostic?r:Math.min(r,l.radii[Math.min(6,i+1)])*.92;
+        tube(l.joints[i],l.joints[i+1],diagnostic?r:r*.96,i%2?legLight:legColor,end);
+        if(i>0)ellipsoid(l.joints[i],[r,r,r],identity,joint,8,5);
+    }}
+    if(diagnostic||!l.joints)ellipsoid(add(l.target,[0,0,1]),[3.1,3.1,1.4],identity,!l.joints?[1,.08,.08]:l.stance?[.10,.8,.48]:[1,.66,.1]);
+    if(!l.joints)tube(l.target,add(l.target,[0,0,16]),1.4,[1,.08,.08]);
+}
+ellipsoid(prosoma,prosomaRadii,rot,f.rig?legColor:[.43,.29,.19]);
+const abdomenRot=p=>rot(rotate(p,0,ap,ay));
+ellipsoid(abdomen,abdomenRadii,abdomenRot,abdColor);
+// Approximate species-specific surface details, intentionally not collision geometry.
+if(f.rig&&!diagnostic){
+    const [rx,ry,rz]=prosomaRadii, id=f.rig.id, jumper=id==='phidippus_regius', wolf=id==='trochosa_ruricola';
+    for(const side of [-1,1]){
+        const eyes=jumper?[[.30,.20,.16],[.65,.23,.09],[.78,.48,.045],[.55,.70,.045]]:
+            wolf?[[.28,.48,.105],[.63,.56,.065],[.13,.19,.050],[.47,.14,.045]]:
+            [[.22,.30,.052],[.47,.32,.047],[.65,.43,.045],[.79,.51,.042]];
+        for(const [y,z,size] of eyes){
+            const r=Math.min(rx,ry,rz)*size;
+            const x=Math.sqrt(Math.max(0,1-y*y-z*z));
+            const p=add(prosoma,rot([rx*x,side*ry*y,rz*z]));
+            ellipsoid(p,[r,r,r],rot,[.015,.018,.025],12,8);
+            ellipsoid(add(p,rot([r*.7,-side*r*.22,r*.25])),[r*.28,r*.23,r*.20],rot,[.46,.54,.59],8,5);
+        }
+        const root=add(prosoma,rot([rx*.86,side*ry*.42,-rz*.18]));
+        const mid=add(prosoma,rot([rx*1.10,side*ry*.58,-rz*.33]));
+        const tip=add(prosoma,rot([rx*1.27,side*ry*.39,-rz*.48]));
+        tube(root,mid,ry*.055,legColor,ry*.047);tube(mid,tip,ry*.047,legLight,ry*.032);
+    }
+    if(id==='latrodectus_occidentalis'){
+        // Ventral hourglass only: never paint a dorsal red hourglass.
+        const [x,y,z]=abdomenRadii;
+        const surface=(a,b)=>add(abdomen,abdomenRot([x*a,y*b,-z*Math.sqrt(1-a*a-b*b)*1.006]));
+        const n=abdomenRot([0,0,-1]), red=[.63,.035,.025];
+        tri(surface(-.20,-.18),surface(-.20,.18),surface(0,0),n,red);
+        tri(surface(.20,.18),surface(.20,-.18),surface(0,0),n,red);
+    }
+}
 if(!f.rig)for(const s of [-1,1]){ellipsoid(add(f.body,rot([34,s*11,13])),[6,6,6],rot,[.025,.035,.045]);ellipsoid(add(f.body,rot([44,s*13,-5])),[10,6,6],rot,[.38,.24,.16])}
 gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.DYNAMIC_DRAW);gl.drawArrays(gl.TRIANGLES,0,vertices.length/9);
 // The arena and ecological markers are projected from canonical Rust coordinates.
@@ -114,22 +169,22 @@ if(f.web){
         const [from,to]=strand.points.map(p=>[...p,.35]);
         const color=strand.material==='capture'?[.36,.76,.67]:[.64,.67,.77];
         if(strand.condition<=0){
-            tube(from,add(from,mul(sub(to,from),.36)),.66,[.79,.31,.27]);
-            tube(to,add(to,mul(sub(from,to),.36)),.66,[.79,.31,.27]);
+            tube(from,add(from,mul(sub(to,from),.36)),diagnostic?.66:.42,diagnostic?[.79,.31,.27]:[.68,.70,.73]);
+            tube(to,add(to,mul(sub(from,to),.36)),diagnostic?.66:.42,diagnostic?[.79,.31,.27]:[.68,.70,.73]);
         }else{
             const load=Math.min(1,strand.load);
             const tint=color.map((c,i)=>c*(1-load)+[1,.62,.25][i]*load);
-            tube(from,to,strand.material==='capture'?1.06:.7,tint);
+            tube(from,to,diagnostic?(strand.material==='capture'?1.06:.7):.42,diagnostic?tint:[.68,.70,.73]);
         }
     }
     if(f.web.drawing){
         const [a,b]=f.web.drawing.points.map(p=>[...p,.5]);
-        if(Math.hypot(...sub(a,b))>1e-7)tube(a,b,1.04,[.91,.64,.35]);
+        if(Math.hypot(...sub(a,b))>1e-7)tube(a,b,diagnostic?1.04:.42,diagnostic?[.91,.64,.35]:[.68,.70,.73]);
     }
     for(const visitor of f.web.visitors){
         if(!visitor.visible)continue;
         const [a,b]=visitor.lane, path=sub(b,a);
-        for(let i=0;i<12;i++){
+        if(diagnostic)for(let i=0;i<12;i++){
             tube(add(a,mul(path,i/12)),add(a,mul(path,(i+.49)/12)),.51,[.45,.43,.59]);
         }
         drawPrey(visitor,f.tick/(f.tickRate ?? 60),true);
@@ -137,9 +192,9 @@ if(f.web){
     gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.DYNAMIC_DRAW);gl.drawArrays(gl.TRIANGLES,0,vertices.length/9);
 }
 // Ground grid at z=0, drawn with depth testing so it never covers the body.
-vertices=[];const step=50,gx=Math.floor(center[0]/step)*step,gy=Math.floor(center[1]/step)*step;for(let i=-12;i<=12;i++){const col=[.23,.26,.31];vertex([gx+i*step,gy-600,-1],up,col);vertex([gx+i*step,gy+600,-1],up,col);vertex([gx-600,gy+i*step,-1],up,col);vertex([gx+600,gy+i*step,-1],up,col)}gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.DYNAMIC_DRAW);gl.drawArrays(gl.LINES,0,vertices.length/9);
+if(diagnostic){vertices=[];const step=50,gx=Math.floor(center[0]/step)*step,gy=Math.floor(center[1]/step)*step;for(let i=-12;i<=12;i++){const col=[.23,.26,.31];vertex([gx+i*step,gy-600,-1],up,col);vertex([gx+i*step,gy+600,-1],up,col);vertex([gx-600,gy+i*step,-1],up,col);vertex([gx+600,gy+i*step,-1],up,col)}gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.DYNAMIC_DRAW);gl.drawArrays(gl.LINES,0,vertices.length/9);}
 // Approximate sensory positions are drawn independently of the true prey geometry.
-if(f.senses && $('senses').checked){
+if(diagnostic && f.senses && $('senses').checked){
     vertices=[];
     for(const place of f.senses.places){
         const [x,y]=place.position, tint=[.39,.66,.76];
@@ -234,6 +289,6 @@ if(frames[0].hunt || frames[0].web){
         }
     }
 }
-function loop(now){const dt=last===null?0:Math.max(0,Math.min(.2,(now-last)/1000));last=now;if(playing){carry+=dt*(frames[index].tickRate ?? 60)*Number($('speed').value);const n=Math.floor(carry);if(n>0){carry-=n;if((frames[0].hunt || frames[0].web) && index+n>=frames.length){index=frames.length-1;playing=false;$('play').textContent='Repetir';}else index=(index+n)%frames.length;dirty=true}}if(dirty)draw();requestAnimationFrame(loop)}
-$('play').onclick=()=>{if((frames[0].hunt || frames[0].web) && !playing && index===frames.length-1){index=0;carry=0;dirty=true;}playing=!playing;$('play').textContent=playing?'Pausar':'Reproduzir'};$('seek').oninput=()=>{index=Number($('seek').value);carry=0;dirty=true};function step(n){playing=false;$('play').textContent='Reproduzir';index=Math.max(0,Math.min(frames.length-1,index+n));carry=0;dirty=true}$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);for(const id of ['projection','follow','shadow','hiprig','senses'])$(id).onchange=()=>{dirty=true};$('reset').onclick=()=>{az=-.8;elev=.85;zoom=frames[0].hunt ? 0.55 : 1;dirty=true};let drag=null;canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId)};canvas.onpointerup=canvas.onpointercancel=()=>{drag=null};canvas.onpointermove=e=>{if(drag){az+=(e.clientX-drag[0])*.008;elev=Math.max(.08,Math.min(1.55,elev+(e.clientY-drag[1])*.008));drag=[e.clientX,e.clientY];dirty=true}};canvas.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.08,Math.min(8,zoom*Math.exp(-e.deltaY*.001)));dirty=true},{passive:false});window.addEventListener('resize',()=>dirty=true);requestAnimationFrame(loop);
+function loop(now){const dt=last===null?0:Math.max(0,Math.min(.2,(now-last)/1000));last=now;if(playing){carry+=dt*(frames[index].tickRate ?? 60)*Number($('speed').value);const n=Math.floor(carry);if(n>0){carry-=n;if((frames[0].hunt || frames[0].web) && index+n>=frames.length){index=frames.length-1;playing=false;$('play').textContent='Repetir';}else index=(index+n)%frames.length;dirty=true}}if(playing&&!$('diagnostic').checked&&index+1<frames.length)dirty=true;if(dirty)draw();requestAnimationFrame(loop)}
+$('play').onclick=()=>{if((frames[0].hunt || frames[0].web) && !playing && index===frames.length-1){index=0;carry=0;dirty=true;}playing=!playing;$('play').textContent=playing?'Pausar':'Reproduzir'};$('seek').oninput=()=>{index=Number($('seek').value);carry=0;dirty=true};function step(n){playing=false;$('play').textContent='Reproduzir';index=Math.max(0,Math.min(frames.length-1,index+n));carry=0;dirty=true}$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);for(const id of ['projection','follow','shadow','hiprig','senses','diagnostic'])$(id).onchange=()=>{dirty=true};$('reset').onclick=()=>{az=-.8;elev=.85;zoom=frames[0].hunt ? 0.55 : 1;dirty=true};let drag=null;canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId)};canvas.onpointerup=canvas.onpointercancel=()=>{drag=null};canvas.onpointermove=e=>{if(drag){az+=(e.clientX-drag[0])*.008;elev=Math.max(.08,Math.min(1.55,elev+(e.clientY-drag[1])*.008));drag=[e.clientX,e.clientY];dirty=true}};canvas.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.08,Math.min(8,zoom*Math.exp(-e.deltaY*.001)));dirty=true},{passive:false});window.addEventListener('resize',()=>dirty=true);requestAnimationFrame(loop);
 </script></html>

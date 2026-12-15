@@ -318,7 +318,7 @@ impl WebSession {
     }
 
     fn spinneret(&self) -> Vec2 {
-        self.frame().body.origin.xy() + self.motor.rig().spinneret
+        self.frame().body.origin.xy() + self.motor.rig().spinneret.rotate(self.frame().body.yaw)
     }
 
     pub fn drawing(&self) -> Option<(Vec2, Vec2, Material)> {
@@ -342,28 +342,87 @@ impl WebSession {
         }
     }
 
-    fn walk(&mut self, goal: Vec2, throttle: f64) -> Result<bool, String> {
-        let origin = self.frame().body.origin.xy();
+    fn heading_to(&self, point: Vec2) -> f64 {
+        let body = self.frame().body;
+        let delta = point - body.origin.xy();
+        if delta.len() < 6.0 {
+            body.yaw
+        } else {
+            delta.angle()
+        }
+    }
+
+    /// Choose a reachable body pose without changing the requested contact point.
+    /// Candidate headings are ordered by deviation from the preferred heading.
+    fn contact_pose(&self, point: Vec2, local: Vec2, preferred: f64) -> Option<(Vec2, f64)> {
         let radius = self.motor.rig().r_max;
-        let arrived = origin.dist(goal) < 6.0;
-        let waypoint = self.arena.waypoint(origin, goal, radius);
-        let velocity = if !arrived {
-            waypoint.map_or(Vec2::ZERO, |p| {
-                let delta = p - origin;
-                delta.normalized_or_zero()
-                    * (self.motor.profile().max_speed * throttle * (delta.len() / 78.0).min(1.0))
+        [0.0_f64, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0]
+            .into_iter()
+            .find_map(|offset| {
+                let heading = preferred + offset.to_radians();
+                let goal = point - local.rotate(heading);
+                self.arena
+                    .clear(goal, goal, radius)
+                    .then_some((goal, heading))
             })
+    }
+
+    fn walk_contact(
+        &mut self,
+        point: Vec2,
+        local: Vec2,
+        heading: f64,
+        throttle: f64,
+    ) -> Result<bool, String> {
+        let (goal, heading) = self
+            .contact_pose(point, local, heading)
+            .ok_or_else(|| format!("no admissible body pose for web contact {point:?}"))?;
+        let settled = self.walk(goal, throttle, Some(heading))?;
+        let body = self.frame().body;
+        Ok(settled && (body.origin.xy() + local.rotate(body.yaw)).dist(point) < 9.0)
+    }
+
+    fn walk(&mut self, goal: Vec2, throttle: f64, heading: Option<f64>) -> Result<bool, String> {
+        let body = self.frame().body;
+        let origin = body.origin.xy();
+        let radius = self.motor.rig().r_max;
+        let arrived = origin.dist(goal) < 4.0;
+        // A missing route is an explicit error, never an endless zero command.
+        let waypoint = self.arena.waypoint(origin, goal, radius).ok_or_else(|| {
+            format!("no web route from {origin:?} to {goal:?} (margin {radius:.2})")
+        })?;
+        let desired = heading.unwrap_or_else(|| {
+            if arrived {
+                body.yaw
+            } else {
+                self.heading_to(waypoint)
+            }
+        });
+        let angle_error = |yaw: f64| (desired - yaw).sin().atan2((desired - yaw).cos());
+        let error = angle_error(body.yaw);
+        let p = self.motor.profile();
+        let velocity = if !arrived && error.abs() < 0.4 {
+            let delta = waypoint - origin;
+            delta.normalized_or_zero() * (p.max_speed * throttle * (delta.len() / 78.0).min(1.0))
         } else {
             Vec2::ZERO
         };
         self.motor.step_lab_in(
             GroundCommand {
                 velocity,
-                yaw_rate: 0.0,
+                yaw_rate: if error.abs() < 0.03 {
+                    0.0
+                } else {
+                    (error * 5.0).clamp(-p.max_yaw, p.max_yaw)
+                },
             },
             |from, to| self.arena.clear(from, to, radius),
         )?;
-        Ok(arrived)
+        let body = self.frame().body;
+        Ok(body.origin.xy().dist(goal) < 4.0
+            && angle_error(body.yaw).abs() < 0.065
+            && self.motor.actual().velocity.len() < p.max_speed * 0.02
+            && self.motor.actual().yaw_rate.abs() < 0.10)
     }
 
     fn rest_until(&mut self, silk: f64) {
@@ -374,11 +433,16 @@ impl WebSession {
     fn visit(&mut self) -> Result<(), String> {
         let Some(visit) = self.visits.get(self.next_visit).copied() else {
             self.phase = WebPhase::Watch;
-            self.first_watch = Some(self.clock);
             return Ok(());
         };
         let at = self.node_point(visit.node);
-        if self.walk(at - self.motor.rig().spinneret, 0.46)? {
+        let from = self.node_point(self.last_node);
+        let heading = if self.next_visit + 1 == self.visits.len() {
+            0.0 // Last visit returns to the observation posture at the hub.
+        } else {
+            (at - from).angle()
+        };
+        if self.walk_contact(at, self.motor.rig().spinneret, heading, 0.60)? {
             if let Some(material) = visit.material {
                 let from = self.nodes[self.last_node].ok_or("silk source not installed")?;
                 let length = self.web.nodes()[from].dist(at);
@@ -612,7 +676,7 @@ impl WebSession {
                 WebPhase::Respond | WebPhase::Wrap | WebPhase::Feed
             ) && self.active.is_some_and(|response| {
                 self.visitors[response.prey].state == VisitorState::Escaped
-                    || self.clock - self.response_started > 12.0
+                    || self.clock - self.response_started > 18.0
             }) {
                 if let Some(response) = self.active.take() {
                     self.visitors[response.prey].release();
@@ -626,7 +690,7 @@ impl WebSession {
         match action {
             WebPhase::Drink => {
                 let point = self.water.as_ref().ok_or("missing water source")?.point;
-                if self.walk(point, 0.43)? {
+                if self.walk(point, 0.43, None)? {
                     let portion = self
                         .water
                         .as_mut()
@@ -652,7 +716,7 @@ impl WebSession {
                 if self.layout.is_none() {
                     self.choose_layout();
                 }
-                if self.walk(self.site - self.motor.rig().spinneret, 0.42)? {
+                if self.walk_contact(self.site, self.motor.rig().spinneret, 0.0, 0.50)? {
                     let hub = self.web.anchor(self.site)?;
                     self.nodes[0] = Some(hub);
                     self.perception
@@ -662,7 +726,11 @@ impl WebSession {
             }
             WebPhase::Weave => self.visit()?,
             WebPhase::Watch => {
-                let settled = self.walk(self.site - self.motor.rig().spinneret, 0.44)?;
+                let settled =
+                    self.walk_contact(self.site, self.motor.rig().spinneret, 0.0, 0.50)?;
+                if settled && self.first_watch.is_none() {
+                    self.first_watch = Some(self.clock);
+                }
                 if settled && self.layout_outcome.is_none() {
                     let cue = self.signals.iter().find_map(|signal| {
                         if signal.due > self.clock {
@@ -738,9 +806,13 @@ impl WebSession {
                 let edge = self.active.ok_or("missing repair signal")?.cue.edge;
                 let strand = self.web.threads()[edge];
                 let endpoint = strand.ends[usize::from(self.repair_end)];
-                if self.walk(
-                    self.web.nodes()[endpoint] - self.motor.rig().spinneret,
-                    0.50,
+                let heading =
+                    (self.web.nodes()[strand.ends[1]] - self.web.nodes()[strand.ends[0]]).angle();
+                if self.walk_contact(
+                    self.web.nodes()[endpoint],
+                    self.motor.rig().spinneret,
+                    heading,
+                    0.60,
                 )? {
                     if self.repair_end {
                         if self.physiology.spend_silk(strand.length) {
@@ -761,7 +833,9 @@ impl WebSession {
             }
             WebPhase::Respond => {
                 let response = self.active.ok_or("missing capture signal")?;
-                let goal = response.cue.position - self.motor.rig().mouth;
+                let goal = response.cue.position;
+                let heading =
+                    (response.cue.position - (self.site - self.motor.rig().spinneret)).angle();
                 let speed = if self
                     .brain
                     .decision()
@@ -771,16 +845,25 @@ impl WebSession {
                 } else {
                     0.42
                 };
-                if self.walk(goal, speed)? {
+                if self.walk_contact(goal, self.motor.rig().mouth, heading, speed)? {
                     self.phase = WebPhase::Wrap;
                 }
             }
             WebPhase::Wrap | WebPhase::Feed => {
                 let response = self.active.ok_or("missing feeding signal")?;
                 let id = response.prey;
-                let goal = response.cue.position - self.motor.rig().mouth;
-                let reached = self.walk(goal, 0.12)?;
-                let mouth = self.frame().body.origin.xy() + self.motor.rig().mouth;
+                let goal = self
+                    .perception
+                    .live(id as u64)
+                    .filter(|evidence| {
+                        evidence.uncertainty <= 0.15 * self.motor.rig().body_length_u
+                    })
+                    .map_or(response.cue.position, |evidence| evidence.position);
+                let heading =
+                    (response.cue.position - (self.site - self.motor.rig().spinneret)).angle();
+                let reached = self.walk_contact(goal, self.motor.rig().mouth, heading, 0.12)?;
+                let body = self.frame().body;
+                let mouth = body.origin.xy() + self.motor.rig().mouth.rotate(body.yaw);
                 if reached
                     && mouth.dist(self.visitors[id].position.xy())
                         < 0.15 * self.motor.rig().body_length_u
@@ -835,11 +918,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rotated_spinneret_contact_avoids_inflated_obstacle() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let session = WebSession::load(&root).unwrap();
+        let local = session.motor.rig().spinneret;
+        let radius = session.motor.rig().r_max;
+        // Recorded stall after the seventh strand: node 6 -> node 2.
+        let point = session.node_point(2);
+        let heading = (point - session.node_point(6)).angle();
+        let old_goal = point - local.rotate(heading);
+        assert!(!session.arena.clear(old_goal, old_goal, radius));
+        let (goal, yaw) = session
+            .contact_pose(point, local, heading)
+            .expect("alternate heading");
+        assert!(session.arena.clear(goal, goal, radius));
+        assert!((goal + local.rotate(yaw)).dist(point) < 1e-8);
+        assert!(session
+            .arena
+            .waypoint(Vec2::new(249.64, -49.96), goal, radius)
+            .is_some());
+        // Every prescribed approach has a legal endpoint in either legacy layout.
+        for (&site, strategy) in session
+            .arena
+            .interests()
+            .iter()
+            .zip([Strategy::WideWeb, Strategy::FocusedWeb])
+        {
+            let mut from = site;
+            for (node, _) in TOUR.into_iter().chain(LINK) {
+                let point = site + WebSession::offset(node, strategy);
+                let preferred = (point - from).angle();
+                let (goal, yaw) = session
+                    .contact_pose(point, local, preferred)
+                    .expect("reachable web anchor");
+                assert!(session.arena.clear(goal, goal, radius));
+                assert!((goal + local.rotate(yaw)).dist(point) < 1e-8);
+                from = point;
+            }
+        }
+    }
+
+    #[test]
     fn empty_capture_window_records_only_layout_failure() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut first = WebSession::load(&root).unwrap();
         first.next_wave = WAVES.len();
-        for _ in 0..30_000 {
+        for _ in 0..43_200 {
             first.step().unwrap();
             if first.phase() == WebPhase::Done {
                 break;

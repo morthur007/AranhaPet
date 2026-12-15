@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let dt = hunt.motor().lab_tick_seconds();
             let body_length = hunt.motor().rig().body_length_u;
             hunt_trace::write(&mut trace, &hunt, species, tick, 0.0, "")?;
-            while hunt.phase() != HuntPhase::Done && tick < (12.0 / dt) as u64 {
+            while hunt.phase() != HuntPhase::Done && tick < (30.0 / dt) as u64 {
                 let previous = hunt.frame().body.origin.xy();
                 hunt.step()?;
                 let speed = previous.dist(hunt.frame().body.origin.xy()) / (dt * body_length);

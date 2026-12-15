@@ -37,14 +37,20 @@ fn widow_builds_captures_repairs_and_feeds() {
     let mut phases = Vec::new();
     let mut events = Vec::new();
     let ground_height = session.frame().body.origin.z;
-    for _ in 0..30_000 {
+    let mut turned = false;
+    for _ in 0..43_200 {
         session.step().expect("web scenario");
         duplicate.step().expect("same web scenario");
+        turned |= session.frame().body.yaw.abs() > 0.3;
         assert_eq!(session.phase(), duplicate.phase());
         assert_eq!(session.frame(), duplicate.frame());
         assert_eq!(session.web().threads(), duplicate.web().threads());
         assert_eq!(session.visitors(), duplicate.visitors());
-        assert_eq!(session.frame().body.origin.z, ground_height);
+        assert!(
+            (session.frame().body.origin.z - ground_height).abs()
+                < 0.01 * session.motor().rig().body_length_u
+        );
+        // A foot remains a contact on the ground, not a flight or climbing pose.
         for visitor in session.visitors() {
             if matches!(
                 visitor.state,
@@ -61,27 +67,26 @@ fn widow_builds_captures_repairs_and_feeds() {
             break;
         }
     }
+    assert!(turned, "the widow must turn towards construction targets");
     assert_eq!(session.phase(), WebPhase::Done, "{phases:?}");
     assert!(phases.contains(&WebPhase::Weave));
     assert!(phases.contains(&WebPhase::Repair));
     assert!(phases.contains(&WebPhase::Feed));
-    let mut order = events.iter();
-    for expected in [
-        WebEvent::Bypassed,
-        WebEvent::Broken,
-        WebEvent::Escaped,
-        WebEvent::Vibration,
-        WebEvent::Repaired,
-        WebEvent::Snared,
-        WebEvent::Vibration,
-        WebEvent::Immobilized,
-        WebEvent::Fed,
-    ] {
-        assert!(
-            order.any(|event| *event == expected),
-            "missing {expected:?} in sequence"
-        );
-    }
+    // With physical-time locomotion, another prey can hit an intact thread
+    // during repair. Preserve causality of each branch, not their old timing.
+    let index = |event: WebEvent| {
+        events
+            .iter()
+            .position(|&seen| seen == event)
+            .unwrap_or_else(|| panic!("missing {event:?}"))
+    };
+    assert!(index(WebEvent::Bypassed) < index(WebEvent::Broken));
+    assert!(index(WebEvent::Broken) < index(WebEvent::Escaped));
+    assert!(index(WebEvent::Broken) < index(WebEvent::Repaired));
+    assert!(index(WebEvent::Snared) < index(WebEvent::Immobilized));
+    assert!(index(WebEvent::Immobilized) < index(WebEvent::Fed));
+    assert!(index(WebEvent::Repaired) < index(WebEvent::Fed));
+    assert!(events.iter().filter(|&&e| e == WebEvent::Vibration).count() >= 2);
     assert!(session.web().threads().iter().all(|thread| thread.intact()));
     assert_eq!(
         session
